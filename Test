@@ -773,6 +773,108 @@ def selection_for(type_name, post, level=0, limit=None, seen=None, prefix=""):
     return " ".join(parts)
 
 
+#: The discovered plan for fetching a raw record, or False once the schema has
+#: been read and found not to offer one. None means "not looked yet".
+_RAW_PLAN = None
+
+
+def raw_data_plan(post):
+    """Work out, from the schema, how to ask this console for a raw record.
+
+    Nothing here is guessed: a root query is accepted only if it takes a
+    single required id-shaped argument and its return type actually carries
+    one of RAW_DATA_FIELDS. If no such pair exists, the console does not serve
+    the record through this endpoint and the run says so once.
+    """
+    global _RAW_PLAN
+    if _RAW_PLAN is not None:
+        return _RAW_PLAN or None
+    _RAW_PLAN = False
+    try:
+        roots = type_fields("Query", post)
+    except Exception as error:
+        print("could not read the root Query type ({}); not fetching raw "
+              "records.".format(error))
+        return None
+
+    def id_argument(field):
+        """The single id-shaped argument this query needs, if that is all."""
+        args = field.get("args") or []
+        required = [a for a in args
+                    if (a.get("type") or {}).get("kind") == "NON_NULL"]
+        if len(required) != 1:
+            return None
+        arg = required[0]
+        kind, name = base_type(arg.get("type"))
+        if kind != "SCALAR" or "id" not in (arg.get("name") or "").lower():
+            return None
+        return arg.get("name"), name or "String"
+
+    # Named candidates first, then anything else shaped like one.
+    ordered = sorted(roots, key=lambda f: (
+        SINGLE_ALERT_QUERIES.index(f.get("name"))
+        if f.get("name") in SINGLE_ALERT_QUERIES else len(SINGLE_ALERT_QUERIES)))
+    for field in ordered:
+        argument = id_argument(field)
+        if not argument:
+            continue
+        kind, type_name = base_type(field.get("type"))
+        if kind not in ("OBJECT", "INTERFACE") or not type_name:
+            continue
+        try:
+            candidates = {f.get("name"): f for f in type_fields(type_name, post)}
+        except Exception:
+            continue
+        for wanted in RAW_DATA_FIELDS:
+            if wanted not in candidates:
+                continue
+            raw_kind, raw_type = base_type(candidates[wanted].get("type"))
+            if raw_kind in ("SCALAR", "ENUM"):
+                body = wanted            # a JSON scalar: select it bare
+            else:
+                inner = selection_for(raw_type, post, 0, AUTO_QUERY_DEPTH)
+                if not inner:
+                    continue
+                body = "{} {{ {} }}".format(wanted, inner)
+            _RAW_PLAN = {
+                "query": field["name"], "arg": argument[0],
+                "argType": argument[1], "field": wanted, "body": body,
+            }
+            print("raw record: {}({}: ${}) {{ {} }} - fetching it per alert."
+                  .format(field["name"], argument[0], argument[0], wanted))
+            return _RAW_PLAN
+    print("raw record: no root query on this console takes an alert id and "
+          "returns a raw or OCSF field, so the Raw data tab's record is not "
+          "reachable from this endpoint. The root queries and the matching "
+          "schema fields are listed under DISCOVERY.")
+    return None
+
+
+def fetch_raw_data(alert_id, post):
+    """The raw record for one alert, or None if it cannot be had."""
+    plan = raw_data_plan(post)
+    if not plan or not alert_id:
+        return None
+    query = ("query AlertRaw(${arg}: {argType}!) {{ {query}({arg}: ${arg}) "
+             "{{ {body} }} }}").format(**plan)
+    try:
+        payload = post(query, {plan["arg"]: alert_id})
+    except Exception as error:
+        print("  {}: could not fetch the raw record ({})".format(
+            alert_id, str(error)[:160]))
+        return None
+    holder = (payload.get("data") or {}).get(plan["query"]) or {}
+    raw = holder.get(plan["field"]) if isinstance(holder, dict) else None
+    if isinstance(raw, str):
+        # A JSON scalar comes back as text; parse it so the harvester and the
+        # details field see its structure rather than one long string.
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            pass
+    return raw
+
+
 def schema_tree(type_name, post, budget=3, seen=None, prefix=""):
     """The type's fields as readable lines, for seeing what the console has.
 
@@ -1135,6 +1237,31 @@ def rebuild_shallower():
     return QUERY
 
 
+def attach_raw_data(nodes):
+    """Fetch each alert's raw record and hang it on the node.
+
+    Merged into the node rather than kept beside it, so everything downstream
+    sees it without knowing it arrived separately: the details field renders
+    it with the rest of the alert, and the MITRE harvester - which searches by
+    key name at any depth - finds tactics and techniques in it with no
+    further change.
+    """
+    budget = min(len(nodes), RAW_DATA_MAX_ALERTS)
+    if raw_data_plan(post_graphql) is None:
+        return
+    if len(nodes) > budget:
+        print("raw records: fetching for the first {} of {} alerts "
+              "(RAW_DATA_MAX_ALERTS).".format(budget, len(nodes)))
+    got = 0
+    for node in nodes[:budget]:
+        raw = fetch_raw_data(node.get("id"), post_graphql)
+        if raw in (None, "", {}, []):
+            continue
+        node["rawData"] = raw
+        got += 1
+    print("raw records: {} of {} alert(s) carried one.".format(got, budget))
+
+
 def fetch_alerts():
     """Every alert in the window, following the cursor.
 
@@ -1163,6 +1290,9 @@ def fetch_alerts():
     else:
         print("WARNING: stopped at the {}-page limit; raise max_pages if the "
               "window really holds this many alerts.".format(max_pages))
+
+    if FETCH_RAW_DATA and nodes:
+        attach_raw_data(nodes)
 
     if ONLY_ALERT_ID:
         wanted = [n for n in nodes if str(n.get("id")) == ONLY_ALERT_ID]
@@ -2448,6 +2578,36 @@ def response_values(record, flat, field_names):
 #: Set False once the fields are confirmed working, to keep the task log
 #: short. One alert is traced, not every alert, so the cost is a few lines.
 TRACE_SELECTIONS = True
+
+#: Fetch each alert's raw OCSF record as a second GraphQL call.
+#:
+#: The record behind the console's Raw data tab is not a field on the alert -
+#: a full depth-4 selection with nothing left out does not contain it - but it
+#: is served by the same endpoint, as a per-alert lookup. Palo Alto's
+#: SentinelOne integration exposes it as sentinelone-get-alert-with-raw-
+#: indicators, taking an alert_id and returning "Full OCSF-formatted raw data
+#: object for the alert", so the data is reachable; the field names are not
+#: published, and differ between console versions, so they are discovered from
+#: the schema rather than guessed.
+#:
+#: This costs ONE EXTRA CALL PER ALERT. On a two-hour window of sixty alerts
+#: that is sixty calls on top of the page fetches, which is worth it for a
+#: single alert being investigated and usually not for a scheduled sync. Hence
+#: off by default, and limited when on.
+FETCH_RAW_DATA = False
+
+#: Never fetch the raw record for more than this many alerts in one run, so
+#: turning it on for a wide window cannot quietly make hundreds of calls.
+RAW_DATA_MAX_ALERTS = 25
+
+#: Field names on a single-alert query that may hold the raw record, tried in
+#: order. The first the schema actually has is used.
+RAW_DATA_FIELDS = ("rawData", "rawJson", "raw", "ocsf", "ocsfEvidence",
+                   "evidence", "rawIndicators", "indicators", "observables")
+
+#: Root query names that look like "one alert by id", tried before falling
+#: back to any root query taking a single id-shaped argument.
+SINGLE_ALERT_QUERIES = ("alert", "unifiedAlert", "alertById", "getAlert")
 
 #: Words to hunt for across the whole GraphQL schema, printed with each
 #: match's type and arguments.
