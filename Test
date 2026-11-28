@@ -59,7 +59,7 @@ DETAILS_FORMAT = "both"
 #: Swimlane text fields have a size limit and a very long alert can exceed it.
 #: The text is cut at this length with a line saying so, rather than the write
 #: failing and losing the record.
-DETAILS_MAX_CHARS = 30000
+DETAILS_MAX_CHARS = 120000
 
 #: Alert key -> Swimlane field. The right side is either a display name, a
 #: field key, or a tuple of candidates tried in order - the first one the
@@ -214,11 +214,11 @@ RAW_RESPONSE = True
 
 #: How much of a raw dump to print. The task log truncates eventually; raise
 #: this if an alert is cut off mid-object.
-RAW_CHARS = 20000
+RAW_CHARS = 120000
 
 #: How many "a.b.c = value" lines to print from the response. One alert with
 #: every nested object expanded runs to a few hundred.
-RAW_LINES = 400
+RAW_LINES = 3000
 
 #: SLA targets in minutes, by severity, lowercased. These are policy: nothing
 #: in a SentinelOne alert says what your targets are, so they are declared
@@ -465,11 +465,24 @@ DATE_KEYS = {"detectedAt", "createdAt", "updatedAt", "firstSeenAt", "lastSeenAt"
 #: round trip per missing field. Set False to use STATIC_QUERY_FIELDS below.
 AUTO_QUERY = True
 
-#: How deep to follow object fields when building the selection. 2 covers
-#: assets, detectionSource, process.file and the rest; raising it across the
-#: board multiplies the response for little gain, so use DEEP_FIELDS instead
-#: to follow one branch further.
-AUTO_QUERY_DEPTH = 2
+#: How deep to follow object fields when building the selection. The raw data
+#: field is meant to hold everything the alert carries, and a shallow
+#: selection is the one thing that makes that impossible - a field the query
+#: never asked for cannot appear in the response, in the details field, or in
+#: the discovery listing, and looks exactly like a field the console does not
+#: have. So this asks for everything within reach.
+#:
+#: 4 reaches indicators -> tactics -> techniques -> name, which is the deepest
+#: thing seen on a live tenant. Each level multiplies the query, and a console
+#: may refuse one this large on depth or complexity grounds - so a refusal is
+#: not fatal: AUTO_QUERY_FALLBACKS are tried in turn and the run says which
+#: depth it settled on. Lower this if the response is larger than wanted.
+AUTO_QUERY_DEPTH = 4
+
+#: Depths to try, in order, when the console refuses the query built at
+#: AUTO_QUERY_DEPTH. The last of these is shallow enough that no console has
+#: been seen to refuse it.
+AUTO_QUERY_FALLBACKS = (3, 2, 1)
 
 #: Field name -> how deep to follow that one branch, overriding
 #: AUTO_QUERY_DEPTH from that point down.
@@ -638,18 +651,21 @@ def type_fields(name, post):
     return _type_cache[name]
 
 
-def selection_for(type_name, post, budget=None, seen=None):
-    """Every selectable field on a type, following objects while budget lasts.
+def selection_for(type_name, post, level=0, limit=None, seen=None):
+    """Every selectable field on a type, following objects to a depth limit.
 
     Fields requiring an argument are skipped: they cannot be selected bare, and
     guessing an argument is how a query starts returning the wrong thing.
 
-    budget is how many more levels of objects may be followed, counted down
-    rather than up so that DEEP_FIELDS can top it back up for one branch
-    without affecting its siblings.
+    level is the distance from the root and limit is how far down it may go, so
+    a DEEP_FIELDS entry raises the limit for its branch and the rest of the
+    tree keeps the one it had. Both are absolute. A relative allowance handed
+    down and topped up per field looks equivalent and is not: a chain of named
+    branches tops itself up at every level and never terminates, which is how
+    lowering the depth produced the same query three times over.
     """
-    if budget is None:
-        budget = AUTO_QUERY_DEPTH
+    if limit is None:
+        limit = AUTO_QUERY_DEPTH
     seen = set(seen or ())
     if type_name in seen:
         return ""
@@ -665,18 +681,18 @@ def selection_for(type_name, post, budget=None, seen=None):
             continue
         if kind not in ("OBJECT", "INTERFACE") or not name:
             continue
-        # A named branch gets its own allowance from here down; anything else
-        # spends what is left of its parent's.
-        allowance = DEEP_FIELDS.get(field["name"], budget)
-        if allowance <= 0:
+        # A branch named in DEEP_FIELDS may go deeper than its parent was
+        # allowed, and never shallower.
+        allowed = max(limit, DEEP_FIELDS.get(field["name"], 0))
+        if level >= allowed:
             continue
-        inner = selection_for(name, post, allowance - 1, seen)
+        inner = selection_for(name, post, level + 1, allowed, seen)
         if inner:
             parts.append("{} {{ {} }}".format(field["name"], inner))
     return " ".join(parts)
 
 
-def schema_tree(type_name, post, budget=2, seen=None, prefix=""):
+def schema_tree(type_name, post, budget=3, seen=None, prefix=""):
     """The type's fields as readable lines, for seeing what the console has.
 
     Introspection is the only authority on whether a field exists, and reading
@@ -899,6 +915,17 @@ def fetch_page(after=None):
             variables["after"] = after
         return post_graphql(QUERY, variables)
 
+    # Each of the three recoveries below changes something and asks again, so
+    # the attempt is a loop: a query refused for its size can need more than
+    # one step down, and a run that gives up after the first would report a
+    # console limit as a dead end.
+    while True:
+        try:
+            return call()
+        except RuntimeError as error:
+            if not (any(word in str(error).lower() for word in TOO_BIG)
+                    and rebuild_shallower()):
+                break
     try:
         return call()
     except RuntimeError as error:
@@ -959,10 +986,47 @@ def resolve_query():
         print("Introspection returned no fields for UnifiedAlert; falling back "
               "to the static field list.")
         return build_query(STATIC_QUERY_FIELDS)
-    print("schema: built the selection from UnifiedAlert itself "
+    print("schema: built the selection from UnifiedAlert itself at depth {} "
           "({} characters). No field in it can be undefined."
-          .format(len(selection)))
+          .format(AUTO_QUERY_DEPTH, len(selection)))
     return build_query(selection)
+
+
+#: Signs that the query itself was refused for its size, rather than for
+#: naming something the schema does not have. A rejection of that second kind
+#: must not be retried shallower - it would hide the real cause.
+TOO_BIG = ("depth", "complexity", "too large", "exceeds", "maximum",
+           "cost", "nesting", "limit")
+
+
+def rebuild_shallower():
+    """Rebuild the query one level shallower, or None once out of fallbacks."""
+    global AUTO_QUERY_DEPTH, QUERY
+    remaining = [d for d in AUTO_QUERY_FALLBACKS if d < AUTO_QUERY_DEPTH]
+    if not remaining or not AUTO_QUERY:
+        return None
+    AUTO_QUERY_DEPTH = remaining[0]
+    # DEEP_FIELDS grants a branch its own allowance regardless of the global
+    # one, which is the point of it - but it also means lowering the global
+    # alone leaves the deepest branch exactly as it was, and the console
+    # refuses the same query again. Cap the overrides to the new depth too.
+    for branch in list(DEEP_FIELDS):
+        if DEEP_FIELDS[branch] > AUTO_QUERY_DEPTH:
+            DEEP_FIELDS[branch] = AUTO_QUERY_DEPTH
+    # The type cache is keyed on the type name and the schema has not changed,
+    # so it is still valid; only the depth the walk stops at is different.
+    try:
+        selection = selection_for("UnifiedAlert", post_graphql)
+    except Exception:
+        return None
+    if not selection:
+        return None
+    QUERY = build_query(selection)
+    print("retrying at depth {} ({} characters). Fields below that depth will "
+          "be missing from the response and from the raw data field; lower "
+          "AUTO_QUERY_DEPTH to start here and skip the refused attempt."
+          .format(AUTO_QUERY_DEPTH, len(selection)))
+    return QUERY
 
 
 def fetch_alerts():
