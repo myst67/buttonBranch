@@ -1252,14 +1252,43 @@ def attach_raw_data(nodes):
     if len(nodes) > budget:
         print("raw records: fetching for the first {} of {} alerts "
               "(RAW_DATA_MAX_ALERTS).".format(budget, len(nodes)))
-    got = 0
+    got, printed = 0, 0
     for node in nodes[:budget]:
-        raw = fetch_raw_data(node.get("id"), post_graphql)
+        alert_id = node.get("id")
+        raw = fetch_raw_data(alert_id, post_graphql)
         if raw in (None, "", {}, []):
             continue
         node["rawData"] = raw
         got += 1
-    print("raw records: {} of {} alert(s) carried one.".format(got, budget))
+        # The record is what the console's Raw data tab shows, so print it
+        # the way the response is printed: every leaf as a path, then the
+        # indented JSON. One by default; the alert asked for by id always.
+        wanted = printed < DUMP_RAW_RECORDS or str(alert_id) == ONLY_ALERT_ID
+        if RAW_RESPONSE and wanted:
+            printed += 1
+            dump_raw_record(alert_id, raw)
+    print("raw records: {} of {} alert(s) carried one{}."
+          .format(got, budget,
+                  "; {} printed in full".format(printed) if printed else ""))
+
+
+def dump_raw_record(alert_id, raw):
+    """One alert's raw record, printed so it can be read in the task log."""
+    print("\n=== raw record for alert {}, field by field ===".format(alert_id))
+    shown = 0
+    for line in paths(raw):
+        print("  " + line)
+        shown += 1
+        if shown >= RAW_LINES:
+            print("  ... stopped at {} lines; raise RAW_LINES".format(RAW_LINES))
+            break
+    pretty = json.dumps(raw, indent=2, sort_keys=True, default=str)
+    print("\n=== the same record as indented JSON ===")
+    print(pretty[:RAW_CHARS])
+    if len(pretty) > RAW_CHARS:
+        print("... truncated at {} of {} characters; raise RAW_CHARS"
+              .format(RAW_CHARS, len(pretty)))
+    print("=== end raw record ===\n")
 
 
 def fetch_alerts():
@@ -2594,11 +2623,18 @@ TRACE_SELECTIONS = True
 #: that is sixty calls on top of the page fetches, which is worth it for a
 #: single alert being investigated and usually not for a scheduled sync. Hence
 #: off by default, and limited when on.
-FETCH_RAW_DATA = False
+FETCH_RAW_DATA = True
 
-#: Never fetch the raw record for more than this many alerts in one run, so
-#: turning it on for a wide window cannot quietly make hundreds of calls.
-RAW_DATA_MAX_ALERTS = 25
+#: Never fetch the raw record for more than this many alerts in one run, so a
+#: wide window cannot quietly make hundreds of calls. Raise it if a sync must
+#: carry the record for every alert; the cost is one call each.
+RAW_DATA_MAX_ALERTS = 100
+
+#: How many raw records to print in full in the task log. The field on the
+#: record holds all of them regardless - this is only about what is readable
+#: in the log, where a hundred OCSF documents would bury everything else. The
+#: alert named by ONLY_ALERT_ID is always printed, however this is set.
+DUMP_RAW_RECORDS = 1
 
 #: Field names on a single-alert query that may hold the raw record, tried in
 #: order. The first the schema actually has is used.
