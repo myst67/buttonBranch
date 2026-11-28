@@ -109,6 +109,13 @@ FIELD_MAP = {
     "assetType": ("Asset Type", "asset-type"),
     "assetOsType": ("Asset Os Type", "Asset OS Type", "asset-os-type"),
     "assetStatus": ("Asset Status", "asset-status"),
+    "assetSubcategory": ("Asset Subcategory", "asset-subcategory"),
+    "assetOsVersion": ("Asset Os Version", "Asset OS Version",
+                       "asset-os-version"),
+    "assetLastUser": ("Asset Last User", "asset-last-user",
+                      "Last Logged In User", "last-logged-in-user"),
+    "assetConnectivity": ("Asset Connectivity", "asset-connectivity"),
+    "assetTags": ("Asset Tags", "asset-tags", "Tags", "tags"),
 
     # Clock fields. The two timestamps go in as datetimes; the durations are
     # numbers in DURATION_UNIT.
@@ -1262,6 +1269,17 @@ def mitre_values(node):
     }
 
 
+def first_present(source, *keys):
+    """The first of these keys that the object actually carries a value for."""
+    if not isinstance(source, dict):
+        return None
+    for key in keys:
+        value = source.get(key)
+        if value not in (None, "", []):
+            return value
+    return None
+
+
 def flatten(node):
     """One alert as a flat dict of scalars, ready for FIELD_MAP."""
     asset = first_of(node.get("assets"))
@@ -1298,7 +1316,18 @@ def flatten(node):
         "assetOsType": asset.get("osType"),
         "assetStatus": asset.get("status"),
         "assetCategory": asset.get("category"),
-        "assetType": asset.get("type"),
+        # There is no "type" on the asset. The live payload carries
+        # assetTypeClassifier ("Windows desktop") and subcategory ("Desktop"),
+        # so asking for "type" returned null on every alert.
+        "assetType": first_present(asset, "assetTypeClassifier", "type",
+                                   "subcategory"),
+        "assetSubcategory": asset.get("subcategory"),
+        "assetOsVersion": asset.get("osVersion"),
+        "assetLastUser": asset.get("lastLoggedInUser"),
+        "assetConnectivity": asset.get("connectivityToConsole"),
+        # Tags are on the asset, not on the alert - which is why selecting
+        # "tags" at the top level was rejected as an undefined field.
+        "assetTags": asset.get("tags"),
         "agentUuid": asset.get("agentUuid"),
         "agentVersion": asset.get("agentVersion"),
         "detectionEngine": source.get("engine"),
@@ -1701,6 +1730,43 @@ def describe(alerts, app):
     rule = ("ONLY_SEVERITIES = {}".format(sorted(ONLY_SEVERITIES)) if ONLY_SEVERITIES
             else "EXCLUDE_SEVERITIES = {}".format(sorted(EXCLUDE_SEVERITIES) or "nothing"))
     print("  {} keeps {} of {} alert(s)".format(rule, keeping, len(flats)))
+
+    if LIST_ROOT_QUERIES:
+        print("\n=== every query this console exposes ===")
+        try:
+            roots = type_fields("Query", post_graphql)
+        except Exception as error:
+            roots = []
+            print("  could not read the root Query type ({})".format(error))
+        for field in sorted(roots, key=lambda f: f.get("name") or ""):
+            kind, name = base_type(field.get("type"))
+            args = ", ".join(
+                "{}: {}".format(a.get("name"), base_type(a.get("type"))[1]
+                                or base_type(a.get("type"))[0])
+                for a in field.get("args") or [])
+            print("  {:<34} -> {:<28} ({})".format(
+                field.get("name"), name or kind, args or "no arguments"))
+        if roots:
+            print("  this script uses 'alerts' only. A raw or OCSF record, if "
+                  "the console serves one at all, comes from one of the "
+                  "others - name it and it can be fetched per alert.")
+
+    print("\n=== schema fields matching {} ===".format(
+        ", ".join(FIND_IN_SCHEMA)))
+    try:
+        hunted = list(schema_tree("UnifiedAlert", post_graphql, budget=4))
+    except Exception as error:
+        hunted = []
+        print("  could not read the schema ({})".format(error))
+    matched = [line for line in hunted
+               if any(word in line.lower() for word in FIND_IN_SCHEMA)]
+    if matched:
+        for line in matched[:120]:
+            print("  " + line)
+        print("  a match needing an argument is fetchable once the argument "
+              "is supplied; say which and it can be added.")
+    else:
+        print("  none. Nothing on UnifiedAlert carries the raw record.")
 
     print("\n=== UnifiedAlert, as the schema describes it ===")
     try:
@@ -2314,6 +2380,25 @@ def response_values(record, flat, field_names):
 #: Set False once the fields are confirmed working, to keep the task log
 #: short. One alert is traced, not every alert, so the cost is a few lines.
 TRACE_SELECTIONS = True
+
+#: Words to hunt for across the whole GraphQL schema, printed with each
+#: match's type and arguments.
+#:
+#: This exists because the console's Raw data tab and the unified alert are
+#: two different documents. The tab shows an OCSF record - snake_case, with
+#: finding_info, related_events and attacks[].tactic - while the alert is
+#: camelCase with analytics, assets and attackPaths. The MITRE detail is in
+#: the first and simply is not in the second, so no depth setting on
+#: UnifiedAlert will ever reach it. What it needs is a different field, or a
+#: different root query, and this names the candidates rather than guessing.
+FIND_IN_SCHEMA = ("raw", "ocsf", "evidence", "json", "finding", "event",
+                  "indicator", "attack", "tactic", "technique", "mitre",
+                  "threat", "payload", "detail")
+
+#: Introspect the root Query type and print every query the console offers,
+#: with its arguments. "alerts" is the only one this script uses, and if the
+#: raw record is reachable at all it is reachable through one of the others.
+LIST_ROOT_QUERIES = True
 
 #: Field names or keys whose raw definition is printed, exactly as the SDK
 #: reports it. This is the one thing that settles a dropdown that will not
