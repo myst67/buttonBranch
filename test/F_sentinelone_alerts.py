@@ -23,6 +23,7 @@ max_pages         default 10, a stop on runaway paging (optional)
 """
 
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -121,6 +122,13 @@ FIELD_MAP = {
     "slaResolveMinutes": ("SLA Time Resolve", "sla-time-resolve"),
     "sevTag": ("Sev Tag", "sev-tag"),
     "rbpMax": ("rbp-max", "RBP Max", "Rbp Max"),
+    # MITRE ATT&CK, as the console's Raw Data tab shows it. Three shapes so a
+    # tenant can use whichever it has: the two lists separately, or one line.
+    "mitreTactics": ("mitre-tactics", "MITRE Tactics", "Mitre Tactics"),
+    "mitreTechniques": ("mitre-techniques", "MITRE Techniques",
+                        "Mitre Techniques"),
+    "mitre": ("mitre-attack", "MITRE Attack", "Mitre Attack"),
+
     # The console's severity again, for a dropdown rather than a text field.
     # Three fields carry the same fact in different shapes: severity as the
     # console sends it, sevTag and severityDropdown as options. They are kept
@@ -458,9 +466,32 @@ DATE_KEYS = {"detectedAt", "createdAt", "updatedAt", "firstSeenAt", "lastSeenAt"
 AUTO_QUERY = True
 
 #: How deep to follow object fields when building the selection. 2 covers
-#: assets, detectionSource, process.file and the rest; deeper risks a very
-#: large response for little gain.
+#: assets, detectionSource, process.file and the rest; raising it across the
+#: board multiplies the response for little gain, so use DEEP_FIELDS instead
+#: to follow one branch further.
 AUTO_QUERY_DEPTH = 2
+
+#: Field name -> how deep to follow that one branch, overriding
+#: AUTO_QUERY_DEPTH from that point down.
+#:
+#: This is what MITRE needs. The console's Raw Data tab shows tactics and
+#: techniques, but they are not alert fields - they hang off the indicators,
+#: three or four levels down (indicators -> tactics -> techniques -> name), so
+#: a selection that stops at 2 never asks for them and the response looks as
+#: though the console does not have them.
+#:
+#: Only branches named here go deeper, so the query grows where it needs to
+#: and nowhere else. A name that is not on this schema is ignored.
+DEEP_FIELDS = {
+    "indicators": 4,
+    "indicator": 4,
+    "tactics": 4,
+    "techniques": 3,
+    "mitre": 4,
+    "mitreAttack": 4,
+    "attackTechniques": 3,
+    "analytics": 3,
+}
 
 #: Used only when AUTO_QUERY is False, or introspection is not permitted.
 STATIC_QUERY_FIELDS = """
@@ -607,12 +638,18 @@ def type_fields(name, post):
     return _type_cache[name]
 
 
-def selection_for(type_name, post, depth=0, seen=None):
-    """Every selectable field on a type, following objects to AUTO_QUERY_DEPTH.
+def selection_for(type_name, post, budget=None, seen=None):
+    """Every selectable field on a type, following objects while budget lasts.
 
     Fields requiring an argument are skipped: they cannot be selected bare, and
     guessing an argument is how a query starts returning the wrong thing.
+
+    budget is how many more levels of objects may be followed, counted down
+    rather than up so that DEEP_FIELDS can top it back up for one branch
+    without affecting its siblings.
     """
+    if budget is None:
+        budget = AUTO_QUERY_DEPTH
     seen = set(seen or ())
     if type_name in seen:
         return ""
@@ -625,11 +662,45 @@ def selection_for(type_name, post, depth=0, seen=None):
         kind, name = base_type(field.get("type"))
         if kind in ("SCALAR", "ENUM"):
             parts.append(field["name"])
-        elif kind in ("OBJECT", "INTERFACE") and depth < AUTO_QUERY_DEPTH and name:
-            inner = selection_for(name, post, depth + 1, seen)
-            if inner:
-                parts.append("{} {{ {} }}".format(field["name"], inner))
+            continue
+        if kind not in ("OBJECT", "INTERFACE") or not name:
+            continue
+        # A named branch gets its own allowance from here down; anything else
+        # spends what is left of its parent's.
+        allowance = DEEP_FIELDS.get(field["name"], budget)
+        if allowance <= 0:
+            continue
+        inner = selection_for(name, post, allowance - 1, seen)
+        if inner:
+            parts.append("{} {{ {} }}".format(field["name"], inner))
     return " ".join(parts)
+
+
+def schema_tree(type_name, post, budget=2, seen=None, prefix=""):
+    """The type's fields as readable lines, for seeing what the console has.
+
+    Introspection is the only authority on whether a field exists, and reading
+    it directly settles a question like "where did the MITRE data go" that no
+    amount of looking at a response can: a field absent from the response may
+    be absent from the schema, or merely deeper than the selection reached.
+    """
+    seen = set(seen or ())
+    if type_name in seen or budget < 0:
+        return
+    seen.add(type_name)
+    try:
+        fields = type_fields(type_name, post)
+    except Exception as error:
+        yield "{}  (could not read {}: {})".format(prefix, type_name, error)
+        return
+    for field in fields:
+        kind, name = base_type(field.get("type"))
+        note = " [needs an argument, so it is skipped]" if needs_arguments(field) else ""
+        path = "{}.{}".format(prefix, field["name"]) if prefix else field["name"]
+        yield "{:<58} {}{}".format(path, name or kind, note)
+        if kind in ("OBJECT", "INTERFACE") and name and budget > 0 and not note:
+            for line in schema_tree(name, post, budget - 1, seen, path):
+                yield line
 
 
 #: The raw dump is worth seeing once, not once per page and not for the
@@ -960,6 +1031,93 @@ def first_of(value):
     return value or {}
 
 
+#: Key names that carry MITRE ATT&CK detail, and the keys inside them that
+#: hold the readable value. The shape differs between console versions -
+#: indicators -> tactics -> techniques on some, a flat mitreAttack list on
+#: others - so the payload is searched by name rather than by a fixed path.
+MITRE_TACTIC_KEYS = ("tactics", "tactic", "mitreTactics")
+MITRE_TECHNIQUE_KEYS = ("techniques", "technique", "attackTechniques",
+                        "mitreTechniques")
+MITRE_NAME_KEYS = ("name", "title", "value", "techniqueName", "displayName")
+
+#: Set False once the MITRE fields are mapped, to stop printing where they
+#: were found. Until then it is the only way to see which shape this console
+#: uses without reading the whole raw dump.
+REPORT_MITRE_PATHS = True
+
+#: path -> the values found there, collected across the run.
+MITRE_PATHS = {}
+
+
+def harvest(node, wanted, prefix="", found=None):
+    """Every readable value under any key named in `wanted`, at any depth.
+
+    A fixed path would have to be right about a shape that differs between
+    versions. Searching by key name finds indicators[0].tactics[1].name and a
+    top-level mitreAttack[0].technique alike, and finds nothing rather than
+    crashing when neither is there.
+    """
+    found = [] if found is None else found
+    if isinstance(node, dict):
+        for key, value in node.items():
+            path = "{}.{}".format(prefix, key) if prefix else key
+            if key in wanted:
+                for text, where in readable(value, path):
+                    found.append((text, where))
+            else:
+                harvest(value, wanted, path, found)
+    elif isinstance(node, list):
+        for index, item in enumerate(node):
+            harvest(item, wanted, "{}[{}]".format(prefix, index), found)
+    return found
+
+
+def readable(value, path):
+    """The display strings inside a MITRE entry, with where each came from."""
+    if isinstance(value, str):
+        if value.strip():
+            yield value.strip(), path
+    elif isinstance(value, dict):
+        for key in MITRE_NAME_KEYS:
+            if isinstance(value.get(key), str) and value[key].strip():
+                yield value[key].strip(), "{}.{}".format(path, key)
+                return
+        # No recognised name key: fall through to whatever is nested inside,
+        # so a wrapper object does not hide the values it holds.
+        for key in sorted(value):
+            for text, where in readable(value[key],
+                                        "{}.{}".format(path, key)):
+                yield text, where
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            for text, where in readable(item, "{}[{}]".format(path, index)):
+                yield text, where
+
+
+def mitre_values(node):
+    """tactics, techniques and a combined line, from anywhere in the alert."""
+    tactics = harvest(node, set(MITRE_TACTIC_KEYS))
+    techniques = harvest(node, set(MITRE_TECHNIQUE_KEYS))
+    if REPORT_MITRE_PATHS:
+        for _, where in tactics + techniques:
+            # The index is dropped so a hundred alerts do not print a hundred
+            # variations of the same path.
+            MITRE_PATHS.setdefault(
+                re.sub(r"\[\d+\]", "[]", where), set()).add(node.get("id"))
+    names = lambda pairs: sorted({text for text, _ in pairs})
+    tactic_names, technique_names = names(tactics), names(techniques)
+    combined = []
+    if tactic_names:
+        combined.append("Tactics: " + ", ".join(tactic_names))
+    if technique_names:
+        combined.append("Techniques: " + ", ".join(technique_names))
+    return {
+        "mitreTactics": ", ".join(tactic_names) or None,
+        "mitreTechniques": ", ".join(technique_names) or None,
+        "mitre": " | ".join(combined) or None,
+    }
+
+
 def flatten(node):
     """One alert as a flat dict of scalars, ready for FIELD_MAP."""
     asset = first_of(node.get("assets"))
@@ -985,6 +1143,10 @@ def flatten(node):
         "updatedAt", "firstSeenAt", "lastSeenAt", "noteExists", "fileHash",
         "fileName", "exclusionHash", "ticketId", "result", "attackPathExists",
         "availableActionIds", "aiInvestigationStatus", "primaryIndicatorType")}
+
+    # Searched over the whole node, so a console that nests MITRE under
+    # indicators and one that puts it at the top level both work.
+    flat.update(mitre_values(node))
 
     flat.update({
         "assetId": asset.get("id"),
@@ -1395,6 +1557,36 @@ def describe(alerts, app):
     rule = ("ONLY_SEVERITIES = {}".format(sorted(ONLY_SEVERITIES)) if ONLY_SEVERITIES
             else "EXCLUDE_SEVERITIES = {}".format(sorted(EXCLUDE_SEVERITIES) or "nothing"))
     print("  {} keeps {} of {} alert(s)".format(rule, keeping, len(flats)))
+
+    print("\n=== UnifiedAlert, as the schema describes it ===")
+    try:
+        lines = list(schema_tree("UnifiedAlert", post_graphql, budget=3))
+    except Exception as error:
+        lines = []
+        print("  could not read the schema ({})".format(error))
+    shown = 0
+    for line in lines:
+        print("  " + line)
+        shown += 1
+        if shown >= 400:
+            print("  ... stopped at 400 lines")
+            break
+    if lines:
+        hits = [l for l in lines
+                if any(word in l.lower()
+                       for word in ("mitre", "tactic", "technique", "attack",
+                                    "indicator"))]
+        print("\n=== anything MITRE-shaped in that tree ===")
+        if hits:
+            for line in hits[:60]:
+                print("  " + line)
+            print("  a branch listed here but missing from the response was "
+                  "not followed deep enough: add its name to DEEP_FIELDS.")
+        else:
+            print("  nothing. This console does not carry tactics or "
+                  "techniques on the alert itself - the Raw Data tab is "
+                  "showing the underlying threat, which is a different API "
+                  "(/web/api/v2.1/threats) and a separate call.")
 
     print("\n=== FilterInput accepts ===")
     try:
@@ -2228,6 +2420,17 @@ def main():
         # FIELD_MAP, or add them to the application.
         print("the application does not have: {}"
               .format(", ".join(sorted(UNKNOWN_FIELDS))))
+    if MITRE_PATHS:
+        print("MITRE detail was found at:")
+        for where, ids in sorted(MITRE_PATHS.items()):
+            print("  {:<52} on {} alert(s)".format(where, len(ids)))
+        print("  set REPORT_MITRE_PATHS = False once the fields are mapped")
+    elif REPORT_MITRE_PATHS and FIELD_MAP.get("mitre"):
+        print("no MITRE detail anywhere in the response. Either this console "
+              "does not expose tactics on the alert - they may be on the "
+              "threat rather than the alert - or the branch holding them was "
+              "not followed: run with DISCOVERY = True, read the schema tree "
+              "it prints, and add the branch to DEEP_FIELDS.")
     if RETITLED:
         print("options could not be read, so these were retitled as a guess:")
         for field, pairs in sorted(RETITLED.items()):
