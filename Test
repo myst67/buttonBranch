@@ -1320,10 +1320,10 @@ def fetch_alerts():
         print("WARNING: stopped at the {}-page limit; raise max_pages if the "
               "window really holds this many alerts.".format(max_pages))
 
-    if FETCH_RAW_DATA and nodes:
-        attach_raw_data(nodes)
-
     if ONLY_ALERT_ID:
+        # Narrow BEFORE fetching raw records. Where the console refuses to
+        # filter on id the window is fetched whole, and attaching first would
+        # spend a call per alert in it to keep one.
         wanted = [n for n in nodes if str(n.get("id")) == ONLY_ALERT_ID]
         if not wanted:
             print("alert {!r} was not returned. {}".format(
@@ -1335,7 +1335,12 @@ def fetch_alerts():
         elif not _id_filter_ok:
             print("picked alert {!r} out of {} fetched for the window."
                   .format(ONLY_ALERT_ID, len(nodes)))
+        if FETCH_RAW_DATA and wanted:
+            attach_raw_data(wanted)
         return wanted
+
+    if FETCH_RAW_DATA and nodes:
+        attach_raw_data(nodes)
 
     print("window {} to {} ({}h): API reports {} alert(s), {} fetched over {} page(s)"
           .format(start_time.isoformat(timespec="seconds"),
