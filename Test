@@ -116,6 +116,20 @@ FIELD_MAP = {
                       "Last Logged In User", "last-logged-in-user"),
     "assetConnectivity": ("Asset Connectivity", "asset-connectivity"),
     "assetTags": ("Asset Tags", "asset-tags", "Tags", "tags"),
+    "assetIpV4": ("Asset Ip V4", "Asset IPv4", "asset-ipv4", "IP Address",
+                  "ip-address"),
+    "assetIpV6": ("Asset Ip V6", "Asset IPv6", "asset-ipv6"),
+    "assetDomain": ("Asset Domain", "asset-domain"),
+    "assetOsName": ("Asset Os Name", "Asset OS Name", "asset-os-name"),
+    "assetOsRevision": ("Asset Os Revision", "asset-os-revision"),
+    "assetPolicy": ("Asset Policy", "asset-policy"),
+    "assetConsoleIp": ("Asset Console Ip", "asset-console-ip"),
+    # The nearest thing this alert has to an indicator: one line of prose
+    # naming the behaviour that fired. The Indicators tab in the console is
+    # not on this API, so this is what stands in for it.
+    "primaryIndicatorType": ("Primary Indicator Type",
+                             "primary-indicator-type", "Indicator"),
+    "labels": ("Labels", "labels"),
 
     # Clock fields. The two timestamps go in as datetimes; the durations are
     # numbers in DURATION_UNIT.
@@ -330,10 +344,15 @@ SELECTION_VALUES = {
         "suspicious": "Suspicious",
         "malicious": "Malicious",
     },
+    # UNMITIGATED is what a live alert actually carries, and the table had no
+    # entry for it; Unmitigated is matched by spelling where the dropdown has
+    # it, and these remain for the values that are decisions.
     "result": {
         "benign": "Benign",
         "malicious": "Malicious",
         "mitigated": "Mitigated",
+        "unmitigated": "Unmitigated",
+        "not_mitigated": "Unmitigated",
         "undefined": None,
     },
     # Critical, High, Medium and Low differ from the console's CRITICAL, HIGH,
@@ -1269,6 +1288,16 @@ def mitre_values(node):
     }
 
 
+def first_of_value(*values):
+    """The first non-empty of these, taking a list's first entry."""
+    for value in values:
+        if isinstance(value, (list, tuple)):
+            value = next((v for v in value if v not in (None, "")), None)
+        if value not in (None, "", []):
+            return value
+    return None
+
+
 def first_present(source, *keys):
     """The first of these keys that the object actually carries a value for."""
     if not isinstance(source, dict):
@@ -1296,7 +1325,36 @@ def flatten(node):
     analytics = node.get("analytics") or {}
     detection_time = node.get("detectionTime") or {}
     attacker = (detection_time.get("attacker") or {}) if isinstance(detection_time, dict) else {}
-    cloud_scope = (attacker.get("scope") or {}) if isinstance(attacker, dict) else {}
+    # The scope hangs off detectionTime itself. It was being read from
+    # detectionTime.attacker.scope, and attacker is null on a live alert, so
+    # the account, group and site names were empty on every record. realTime
+    # carries the same scope in a nested shape, as a second source.
+    real_time = node.get("realTime") or {}
+    cloud_scope = {}
+    for candidate in (detection_time.get("scope") if isinstance(detection_time, dict) else None,
+                      (attacker.get("scope") if isinstance(attacker, dict) else None),
+                      first_of(detection_time.get("assets")
+                               if isinstance(detection_time, dict) else None).get("scope")):
+        if isinstance(candidate, dict) and candidate:
+            cloud_scope = candidate
+            break
+    if not cloud_scope and isinstance(real_time.get("scope"), dict):
+        # realTime.scope.account.id / .name rather than accountId / accountName.
+        nested = real_time["scope"]
+        for part in ("account", "group", "site"):
+            block = nested.get(part) or {}
+            if isinstance(block, dict):
+                cloud_scope["{}Id".format(part)] = block.get("id")
+                cloud_scope["{}Name".format(part)] = block.get("name")
+
+    # The detection-time asset carries the network and OS detail that the
+    # alert's own assets block does not.
+    dt_asset = (detection_time.get("asset") or {}) if isinstance(detection_time, dict) else {}
+    if not dt_asset:
+        dt_asset = first_of(detection_time.get("assets")
+                            if isinstance(detection_time, dict) else None).get("asset") or {}
+    if not isinstance(dt_asset, dict):
+        dt_asset = {}
 
     flat = {key: node.get(key) for key in (
         "id", "name", "description", "status", "severity", "analystVerdict",
@@ -1330,6 +1388,16 @@ def flatten(node):
         "assetTags": asset.get("tags"),
         "agentUuid": asset.get("agentUuid"),
         "agentVersion": asset.get("agentVersion"),
+        # From detectionTime.asset, which the alert's own assets block omits.
+        "assetIpV4": first_of_value(dt_asset.get("ipV4"),
+                                    dt_asset.get("ipV4Addresses")),
+        "assetIpV6": first_of_value(dt_asset.get("ipV6"),
+                                    dt_asset.get("ipV6Addresses")),
+        "assetDomain": dt_asset.get("domain"),
+        "assetOsName": dt_asset.get("osName"),
+        "assetOsRevision": dt_asset.get("osRevision"),
+        "assetPolicy": dt_asset.get("policy"),
+        "assetConsoleIp": dt_asset.get("consoleIpAddress"),
         "detectionEngine": source.get("engine"),
         "detectionProduct": source.get("product"),
         "detectionVendor": source.get("vendor"),
