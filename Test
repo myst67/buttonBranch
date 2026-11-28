@@ -609,10 +609,12 @@ INTROSPECT = """
 query IntrospectType($name: String!) {
   __type(name: $name) {
     name
+    kind
+    possibleTypes { kind name }
     fields {
       name
       args { name type { kind name ofType { kind name } } }
-      type { kind name ofType { kind name ofType { kind name ofType { kind name } } } }
+      type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }
     }
   }
 }
@@ -643,15 +645,38 @@ def needs_arguments(field):
 _type_cache = {}
 
 
-def type_fields(name, post):
+def type_info(name, post):
+    """The introspected record for a type: its kind, fields and members."""
     if name not in _type_cache:
         payload = post(INTROSPECT, {"name": name})
-        info = (payload.get("data") or {}).get("__type") or {}
-        _type_cache[name] = info.get("fields") or []
+        _type_cache[name] = (payload.get("data") or {}).get("__type") or {}
     return _type_cache[name]
 
 
-def selection_for(type_name, post, level=0, limit=None, seen=None):
+def type_fields(name, post):
+    return type_info(name, post).get("fields") or []
+
+
+def member_types(name, post):
+    """The concrete types a union or interface can actually be.
+
+    A union has no fields of its own - selecting one bare is invalid GraphQL -
+    and an interface has only the fields every member shares. Either way the
+    detail lives on the members and is reachable only through an inline
+    fragment, which is why a field of this kind was coming back empty or being
+    skipped outright.
+    """
+    members = type_info(name, post).get("possibleTypes") or []
+    return [m.get("name") for m in members
+            if isinstance(m, dict) and m.get("name")]
+
+
+#: reason -> the field paths left out of the selection for it. The honest
+#: answer to "is everything being fetched": these are what is not, and why.
+SKIPPED = {}
+
+
+def selection_for(type_name, post, level=0, limit=None, seen=None, prefix=""):
     """Every selectable field on a type, following objects to a depth limit.
 
     Fields requiring an argument are skipped: they cannot be selected bare, and
@@ -673,20 +698,50 @@ def selection_for(type_name, post, level=0, limit=None, seen=None):
 
     parts = []
     for field in type_fields(type_name, post):
-        if needs_arguments(field):
-            continue
+        path = "{}.{}".format(prefix, field["name"]) if prefix else field["name"]
         kind, name = base_type(field.get("type"))
+        if needs_arguments(field):
+            SKIPPED.setdefault("needs an argument", set()).add(path)
+            continue
         if kind in ("SCALAR", "ENUM"):
             parts.append(field["name"])
             continue
-        if kind not in ("OBJECT", "INTERFACE") or not name:
+        if kind not in ("OBJECT", "INTERFACE", "UNION") or not name:
+            SKIPPED.setdefault("unselectable kind {}".format(kind),
+                               set()).add(path)
             continue
         # A branch named in DEEP_FIELDS may go deeper than its parent was
         # allowed, and never shallower.
         allowed = max(limit, DEEP_FIELDS.get(field["name"], 0))
         if level >= allowed:
+            SKIPPED.setdefault(
+                "deeper than {} - raise AUTO_QUERY_DEPTH or add it to "
+                "DEEP_FIELDS".format(allowed), set()).add(path)
             continue
-        inner = selection_for(name, post, level + 1, allowed, seen)
+        if name in seen:
+            SKIPPED.setdefault("{} already on this branch - a cycle"
+                               .format(name), set()).add(path)
+            continue
+        inner = selection_for(name, post, level + 1, allowed, seen, path)
+        # A union has no fields of its own, and an interface only the shared
+        # ones, so each member is asked for by name inside an inline fragment.
+        if kind in ("UNION", "INTERFACE"):
+            fragments = []
+            for member in member_types(name, post):
+                if member in seen:
+                    continue
+                body = selection_for(member, post, level + 1, allowed, seen,
+                                     "{}<{}>".format(path, member))
+                if body:
+                    fragments.append("... on {} {{ {} }}".format(member, body))
+            if fragments:
+                inner = " ".join(filter(None, ["__typename", inner] + fragments))
+            elif kind == "UNION":
+                # Nothing selectable: a bare union field is invalid GraphQL
+                # and would have the whole query refused.
+                SKIPPED.setdefault("union with no readable member",
+                                   set()).add(path)
+                continue
         if inner:
             parts.append("{} {{ {} }}".format(field["name"], inner))
     return " ".join(parts)
@@ -989,7 +1044,30 @@ def resolve_query():
     print("schema: built the selection from UnifiedAlert itself at depth {} "
           "({} characters). No field in it can be undefined."
           .format(AUTO_QUERY_DEPTH, len(selection)))
+    report_skipped()
     return build_query(selection)
+
+
+def report_skipped():
+    """Say what the selection leaves out, and why.
+
+    Without this, "everything the schema exposes" is a claim rather than a
+    fact, and a field missing from the raw data could be any of four things.
+    """
+    if not SKIPPED:
+        print("  nothing on UnifiedAlert was left out of the selection.")
+        return
+    print("  left out of the selection:")
+    for reason, fields in sorted(SKIPPED.items()):
+        shown = sorted(fields)
+        print("    {} ({}):".format(reason, len(shown)))
+        for path in shown[:25]:
+            print("      {}".format(path))
+        if len(shown) > 25:
+            print("      ... and {} more".format(len(shown) - 25))
+    print("  anything in the console's Raw Data tab but not listed here and "
+          "not in the response is not on UnifiedAlert at all - that tab shows "
+          "the underlying threat or event, which is a different API.")
 
 
 #: Signs that the query itself was refused for its size, rather than for
@@ -1015,6 +1093,7 @@ def rebuild_shallower():
             DEEP_FIELDS[branch] = AUTO_QUERY_DEPTH
     # The type cache is keyed on the type name and the schema has not changed,
     # so it is still valid; only the depth the walk stops at is different.
+    SKIPPED.clear()
     try:
         selection = selection_for("UnifiedAlert", post_graphql)
     except Exception:
@@ -1022,6 +1101,7 @@ def rebuild_shallower():
     if not selection:
         return None
     QUERY = build_query(selection)
+    report_skipped()
     print("retrying at depth {} ({} characters). Fields below that depth will "
           "be missing from the response and from the raw data field; lower "
           "AUTO_QUERY_DEPTH to start here and skip the refused attempt."
