@@ -160,6 +160,29 @@ if DETAILS_FIELD:
 #: cleanly and the client-side exclusion does the work regardless.
 SEVERITY_FILTER = {"fieldId": "severity", "stringNotEqual": {"value": "INFO"}}
 
+#: Fetch one named alert and nothing else. Put the alert id here, or pass it
+#: as the alert_id input, which takes precedence and needs no edit to run.
+#:
+#: This is a different question from "the alerts in the last two hours", so it
+#: does not simply add a filter to that one - it replaces it:
+#:
+#:   - the time window is dropped. An alert you name by id is usually one you
+#:     are looking at in the console, and it is as likely as not to be older
+#:     than lookback_hours; a window would quietly return nothing.
+#:   - the severity filter is dropped, server-side and client-side both.
+#:     Asking for one alert and being handed nothing because it happens to be
+#:     INFO is not a useful answer.
+#:   - one page of one alert is fetched.
+#:
+#: If the console will not filter on id - not every FilterInput exposes it -
+#: the window is fetched instead and the alert picked out on this side, which
+#: works only if it falls inside lookback_hours. The run says which happened.
+ONLY_ALERT_ID = ""
+
+#: The FilterInput field that holds the alert id. Discovery prints the list
+#: FilterInput accepts; "id" is the usual name.
+ALERT_ID_FILTER_FIELD = "id"
+
 #: Keep ONLY these severities, matched case-insensitively. An allow-list,
 #: because a severity the console adds later slips through a deny-list.
 #: Empty, as here, falls back to EXCLUDE_SEVERITIES.
@@ -482,6 +505,16 @@ lookback_hours = int(_input("lookback_hours", 2))
 page_size = min(int(_input("page_size", 100)), 1000)
 max_pages = int(_input("max_pages", 10))
 
+# The input wins, so one alert can be fetched without editing the script.
+ONLY_ALERT_ID = str(_input("alert_id", ONLY_ALERT_ID) or "").strip()
+#: Set False if the console turns the id filter down, so the alert is picked
+#: out of the window on this side instead.
+_id_filter_ok = bool(ONLY_ALERT_ID)
+if ONLY_ALERT_ID:
+    print("fetching the single alert {!r}: the time window, the severity "
+          "filter and the severity exclusions are all set aside for it."
+          .format(ONLY_ALERT_ID))
+
 API_URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console_url)
 
 # Printed every run. A 404 here is almost always the URL rather than the
@@ -758,6 +791,11 @@ _server_filter = SEVERITY_FILTER
 
 def build_filters():
     """The filters sent with each page."""
+    if ONLY_ALERT_ID and _id_filter_ok:
+        # On its own: a date range would exclude the very alert being asked
+        # for, and a severity filter would answer "nothing" for an INFO one.
+        return [{"fieldId": ALERT_ID_FILTER_FIELD,
+                 "stringEqual": {"value": ONLY_ALERT_ID}}]
     filters = [{
         "fieldId": "createdAt",
         "dateTimeRange": {
@@ -777,14 +815,14 @@ def fetch_page(after=None):
     it is dropped and the page is fetched again without it. The client-side
     EXCLUDE_SEVERITIES check then does the same job a little later.
     """
-    global _server_filter
+    global _server_filter, _id_filter_ok
 
     def call():
         variables = {
             "filters": build_filters(),
             "sortBy": "createdAt",
             "sortOrder": "DESC",
-            "first": page_size,
+            "first": 1 if (ONLY_ALERT_ID and _id_filter_ok) else page_size,
         }
         if after:
             variables["after"] = after
@@ -794,6 +832,19 @@ def fetch_page(after=None):
         return call()
     except RuntimeError as error:
         text = str(error)
+        if ONLY_ALERT_ID and _id_filter_ok and (
+                ALERT_ID_FILTER_FIELD in text or "fieldId" in text
+                or "FilterInput" in text):
+            # Not every FilterInput exposes the id. Fall back to the window
+            # and pick the alert out on this side - which only finds it if it
+            # was created inside lookback_hours, so say so plainly.
+            print("this console will not filter on {!r} ({}). Fetching the "
+                  "last {}h instead and picking the alert out here - it will "
+                  "only be found if it was created in that window; raise "
+                  "lookback_hours if it was not."
+                  .format(ALERT_ID_FILTER_FIELD, text[:140], lookback_hours))
+            _id_filter_ok = False
+            return call()
         rejected = _server_filter and any(
             word in text for word in ("FilterInput", "fieldId", "severity",
                                       "WrongType", "ValidationError",
@@ -871,6 +922,20 @@ def fetch_alerts():
     else:
         print("WARNING: stopped at the {}-page limit; raise max_pages if the "
               "window really holds this many alerts.".format(max_pages))
+
+    if ONLY_ALERT_ID:
+        wanted = [n for n in nodes if str(n.get("id")) == ONLY_ALERT_ID]
+        if not wanted:
+            print("alert {!r} was not returned. {}".format(
+                ONLY_ALERT_ID,
+                "Check the id - it is the alert's id, not its external or "
+                "storyline id." if _id_filter_ok else
+                "It was not in the last {}h; raise lookback_hours."
+                .format(lookback_hours)))
+        elif not _id_filter_ok:
+            print("picked alert {!r} out of {} fetched for the window."
+                  .format(ONLY_ALERT_ID, len(nodes)))
+        return wanted
 
     print("window {} to {} ({}h): API reports {} alert(s), {} fetched over {} page(s)"
           .format(start_time.isoformat(timespec="seconds"),
@@ -1174,6 +1239,10 @@ def excluded_reason(flat):
     prints what this schema's FilterInput accepts, so it can move server-side
     once the operator name is known.
     """
+    if ONLY_ALERT_ID:
+        # It was asked for by name. Excluding it now would answer a question
+        # nobody asked, and leave no record of the alert being looked at.
+        return None
     severity = str(flat.get("severity") or "").strip().lower()
     if ONLY_SEVERITIES:
         # The allow-list wins: anything not named is dropped, including a
