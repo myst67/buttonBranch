@@ -426,7 +426,10 @@ CONSOLE_BUDGET_SECONDS = 25
 #: comparing by eye.
 #:
 #: Costs one console call, skipped when the task is out of time.
-READ_BACK_AFTER = True
+#: OFF. Adding it lengthened the press and the record stopped updating at
+#: all, which is the wrong trade for a check. Turn it on deliberately once a
+#: press completes reliably.
+READ_BACK_AFTER = False
 
 #: What to read back. Each is a field on the alert.
 READ_BACK_FIELDS = ("status", "analystVerdict", "assignee", "updatedAt")
@@ -1512,8 +1515,14 @@ def console_opened_at():
     return None
 
 
-def opened_at(record):
-    """When the alert arrived - from the record, else from the console."""
+def opened_at(record, ask_console=True):
+    """When the alert arrived - from the record, else from the console.
+
+    ask_console is False while the record is being written. The console call
+    is a round trip, and putting one inside the write means a slow console
+    delays the save - which is how a press came to leave nothing behind at
+    all. The figure is filled in afterwards instead.
+    """
     for candidate in OPENED_FROM:
         field = resolve(candidate)
         if not field:
@@ -1521,6 +1530,8 @@ def opened_at(record):
         value = stored(record, field)
         if value:
             return value
+    if not ask_console:
+        return None
     tried = ", ".join(repr(c) for c in OPENED_FROM[:4])
     print("no opened time on the record (tried {} and others); asking the "
           "console instead.".format(tried))
@@ -1646,7 +1657,7 @@ def claim(app, record, who):
         # wants the email. Both exist on this application.
         if who.get("record") is not None:
             put("assignedTo", who["record"])
-        elif resolve(CLAIM_FIELDS["assignedTo"]):
+        elif DRY_RUN and resolve(CLAIM_FIELDS["assignedTo"]):
             # The field exists and there is no user record to put in it.
             # Saying so beats leaving it quietly empty: it is the field the
             # console and every report read to know who owns the case.
@@ -1690,10 +1701,12 @@ def claim(app, record, who):
                 print("time to respond already recorded as {!r}; left alone."
                       .format(existing))
             else:
-                measured = elapsed(opened_at(record), now)
+                # Not asking the console here: that happens after the save.
+                measured = elapsed(opened_at(record, ask_console=False), now)
                 if measured is None:
-                    skipped.append("{} (no opened time on the record)"
-                                   .format(key))
+                    skipped.append("{} (deferred: no opened time on the "
+                                   "record, asking the console after the "
+                                   "save)".format(key))
                 else:
                     values[field] = measured
 
@@ -1764,11 +1777,7 @@ def main():
             "action attributed to nobody, and a per-user value is better "
             "still if your button can supply one.")
     print("acting as {} <{}>".format(who.get("name"), who.get("email")))
-
-    step("look the user up in the directory")
-    found_user = directory_user(swimlane, who)
-    if found_user is not None:
-        who["record"] = found_user
+    flush()
 
     if PLAN.get("needs_verdict") and not verdict:
         message = ("{} needs a verdict. Bind the verdict input to the Threat "
@@ -1792,8 +1801,63 @@ def main():
                 "time_to_respond": None, "dry_run": DRY_RUN,
                 "message": message}
 
+    # The record is written FIRST, before the directory lookup and before the
+    # console. Everything after this point is a round trip that the task's
+    # timeout can land in the middle of - and when it did, the press left
+    # nothing behind at all. The fields that matter now land first and the
+    # rest are improvements on top.
     step("write the record")
     values, skipped, measured, sla = claim(app, record, who)
+    print("record saved with {} field(s)".format(len(values)))
+    flush()
+
+    # Time to respond, if the record had no opened time of its own. One
+    # console round trip, now that the fields that do not need it are safe.
+    measure = PLAN.get("measure")
+    if measured is None and measure and not out_of_time():
+        step("ask the console when the alert arrived")
+        opened = console_opened_at()
+        measured = elapsed(opened, datetime.now(timezone.utc))
+        key = "timeToRespond" if measure == "respond" else "timeToResolve"
+        field = resolve(CLAIM_FIELDS[key])
+        if measured is not None and field and not DRY_RUN:
+            try:
+                record[field] = measured
+                sla = (sla_outcome(record, measured, values, skipped)
+                       if measure == "respond" else sla)
+                for name, value in values.items():
+                    record[name] = value
+                record.save()
+                values[field] = measured
+                print("  {!r} set to {} {}".format(field, measured,
+                                                   DURATION_UNIT))
+            except Exception as error:
+                skipped.append("{} ({})".format(field, str(error)[:120]))
+        elif measured is None:
+            skipped.append("{} (the console gave no arrival time either)"
+                           .format(key))
+
+    # The Users/Groups assignee needs a directory lookup, which is up to
+    # three round trips, so it is a second and smaller save rather than a
+    # reason to delay the first.
+    if PLAN.get("assign") and not out_of_time():
+        step("look the user up in the directory")
+        found_user = directory_user(swimlane, who)
+        if found_user is not None:
+            who["record"] = found_user
+            field = resolve(CLAIM_FIELDS["assignedTo"])
+            if field and not DRY_RUN:
+                try:
+                    record[field] = found_user
+                    record.save()
+                    values[field] = found_user
+                    print("  {!r} set to the directory user".format(field))
+                except Exception as error:
+                    skipped.append("{} ({})".format(field, str(error)[:120]))
+            elif field:
+                values[field] = found_user
+    elif PLAN.get("assign"):
+        skipped.append("assignedTo (out of time before the directory lookup)")
     print("record: {} {}".format("WOULD write" if DRY_RUN else "wrote",
                                  ", ".join(sorted(values)) or "nothing"))
     for field in sorted(values):
