@@ -1,0 +1,1092 @@
+"""Hold Case - a record-button task for the SentinelOne case application.
+
+Moves the case to On Hold and stamps the moment.
+
+Deliberately does not touch SentinelOne: the console has no On Hold,
+and pushing some other status to stand in for it would be a lie.
+
+----------------------------------------------------------------------
+GENERATED FILE - do not edit here.
+
+The logic lives in test/G_case_actions.py and this is stamped out of it by
+test/make_case_tasks.py, so a fix reaches all four buttons at once. Edit the
+source and regenerate; an edit made here is lost the next time anyone does.
+
+This file is the 'hold' action. The action input does not need binding:
+it is pinned below.
+----------------------------------------------------------------------
+"""
+
+
+import json
+import time
+from datetime import datetime, timezone
+
+import requests
+from swimlane import Swimlane
+from swimlane.core.search import EQ
+
+
+# ======================================================================
+# Settings
+# ======================================================================
+
+#: Go through every step and write nothing, printing what each would have
+#: done. ON by default, deliberately: this task writes to two systems, and
+#: the mutation names it uses for the second are matched against a schema
+#: that has not been seen yet. One dry press shows which mutations your
+#: console actually has, which fields resolve, and what the response time
+#: would be, at no risk to either system.
+#:
+#: Set False once that press looks right. Until then the button is safe to
+#: press as often as you like, and every run says in its first line that it
+#: wrote nothing.
+DRY_RUN = True
+
+#: The application the record lives in.
+APP_NAME = "Test | SentinelOne Case Management Application"
+
+#: The field holding SentinelOne's alert id, used to find the record when
+#: record_id is not supplied and to name the alert to the console.
+KEY_FIELD = "Alert ID"
+
+#: Record fields this task may touch. Each value is a display name, a field
+#: key, or a tuple of candidates tried in order - the first the application
+#: has wins, because a field addressed by the wrong name is written silently
+#: and stays empty.
+CLAIM_FIELDS = {
+    # Two assignee fields, both on the record: one Users/Groups, one text.
+    # The first takes the Swimlane user record, the second the email.
+    "assignedTo": ("Assigned To - User/Groups", "assigned-to-user-groups",
+                   "Assigned To", "assigned-to"),
+    "assignee": ("na.offense-assigned-to", "Offense Assigned To",
+                 "offense-assigned-to"),
+    "assigneeName": ("Assignee Name", "assignee-name"),
+    "status": ("alert-status", "Alert Status"),
+    "claimedAt": ("Claimed Time", "claimed-time", "Responded Time",
+                  "responded-time"),
+    "heldAt": ("Held Time", "held-time", "On Hold Time", "on-hold-time"),
+    "closedAt": ("Closed Time", "closed-time", "Resolved Time",
+                 "resolved-time"),
+    "reopenedAt": ("Reopened Time", "reopened-time", "Reinvestigated Time",
+                   "reinvestigated-time"),
+    "timeToRespond": ("Time To Respond", "time-to-respond"),
+    "timeToResolve": ("Time To Resolve", "time-to-resolve"),
+    "verdict": ("analyst-verdict", "Analyst Verdict", "Ti Tag", "ti-tag"),
+    "notes": ("Case Notes", "case-notes", "Notes", "notes"),
+}
+
+#: What each button does. One script serves all four: the task behind each
+#: button passes its own `action`, and everything else - resolving fields,
+#: the SLA, pushing to the console, the dry run - is shared, so a fifth
+#: button is an entry here rather than a fifth script to keep in step.
+#:
+#:   status            the Swimlane dropdown option to move to
+#:   console_status    what SentinelOne's status becomes; None leaves it
+#:   assign            claim the case for the pressing user
+#:   stamp             which timestamp field records the press
+#:   measure           "respond" or "resolve" - which duration to compute
+#:   needs_unclaimed   refuse when somebody else holds it
+#:   needs_verdict     refuse without a verdict, so a case cannot be closed
+#:                     without saying what it was
+#:   clears            fields emptied by this action
+ACTIONS = {
+    "claim": {
+        "status": "In Progress", "console_status": "IN_PROGRESS",
+        "assign": True, "stamp": "claimedAt", "measure": "respond",
+        "needs_unclaimed": True,
+    },
+    "close": {
+        "status": "Closed", "console_status": "CLOSED",
+        "stamp": "closedAt", "measure": "resolve", "needs_verdict": True,
+    },
+    "hold": {
+        # SentinelOne has no On Hold, so the console is deliberately left as
+        # it is rather than being pushed to something that is not true.
+        "status": "On Hold", "console_status": None, "stamp": "heldAt",
+    },
+    "reinvestigate": {
+        "status": "In Progress", "console_status": "IN_PROGRESS",
+        "assign": True, "stamp": "reopenedAt",
+        "clears": ("closedAt", "timeToResolve"),
+    },
+}
+
+#: Which action this press is. Bind the `action` input on each button's task
+#: to one of the keys above; this is only the default for a task that does
+#: not set it.
+DEFAULT_ACTION = "hold"   # pinned: this file IS the Hold Case button
+
+#: Where the claiming analyst's identity comes from, in order. "context" reads
+#: whichever of these Swimlane exposes for the user who pressed the button;
+#: "input" is the claimed_by input, which a playbook can set explicitly.
+CLAIMER = ("context", "input", "record")
+
+#: Record fields that may name the person who pressed the button, tried in
+#: order when CLAIMER reaches "record".
+#:
+#: This exists because Swimlane does not promise the acting user to a Python
+#: task and there is no record-field token for "whoever is clicking". What a
+#: record does carry is who last touched it, which a button press makes the
+#: presser - so where sw_context exposes nothing and the input cannot be
+#: bound to anything dynamic, this is the remaining honest source.
+#:
+#: It is last for a reason: on some builds the record is read before the
+#: press is written, so this names the PREVIOUS editor. The run prints which
+#: source it used, and a claim attributed to the wrong analyst is worse than
+#: one that stops - so check the dry run before relying on it.
+CLAIMER_RECORD_FIELDS = ("Last Updated By", "last-updated-by",
+                         "Modified By", "modified-by",
+                         "Last Modified By", "last-modified-by")
+
+#: Where on sw_context the acting user has been found, in order. The shape
+#: differs between builds, and some expose nothing at all - which is why the
+#: claimed_by input exists as the fallback rather than the other way round.
+CONTEXT_USER_PATHS = ("user", "current_user", "currentUser", "actor",
+                      "requesting_user", "requestingUser", "triggered_by",
+                      "triggeredBy", "initiator", "run_by")
+
+#: Keys inside that object that hold a display name, an email and an id.
+USER_NAME_KEYS = ("displayName", "display_name", "name", "userName",
+                  "user_name", "fullName", "full_name", "login", "userId")
+USER_EMAIL_KEYS = ("email", "emailAddress", "email_address", "upn",
+                   "userPrincipalName")
+USER_ID_KEYS = ("id", "userId", "user_id", "_id")
+
+#: Look the claimer up in Swimlane's own user directory. A Users/Groups field
+#: will not take a string - it wants the user record - so this is what makes
+#: the difference between the assignee field filling and staying empty when
+#: it is that type rather than text. Costs one lookup per press.
+RESOLVE_SWIMLANE_USER = True
+
+#: Refuse to re-claim a case somebody else already holds. The press then
+#: reports who has it instead of quietly taking it, which is the behaviour an
+#: analyst expects from a claim button. Set False to allow taking over.
+RESPECT_EXISTING_CLAIM = True
+
+#: Measure time to respond from this field, falling back in order. These are
+#: when the alert arrived; the claim is now.
+OPENED_FROM = ("Opened Time", "opened-time", "Created At", "created-at",
+               "Detection Time", "detection-time")
+
+#: severity -> the minutes allowed to respond and to resolve. Must match the
+#: sync script's table, or the two will disagree about the same case.
+SLA_MINUTES = {
+    "critical": {"respond": 15, "resolve": 240},
+    "high": {"respond": 30, "resolve": 480},
+    "medium": {"respond": 120, "resolve": 1440},
+    "low": {"respond": 480, "resolve": 4320},
+    "info": {"respond": None, "resolve": None},
+}
+
+#: Fields holding the SLA outcome of this claim. The response time alone does
+#: not say whether it was late; the target it is measured against is what
+#: makes the number mean something on a report.
+SLA_FIELDS = {
+    "slaRespondMinutes": ("sla-time-respond", "SLA Time Respond",
+                          "Sla Time Respond"),
+    "slaRespondMet": ("sla-respond-met", "SLA Respond Met",
+                      "Sla Respond Met", "Responded Within SLA"),
+    "slaRespondOverBy": ("sla-respond-over-by", "SLA Respond Over By",
+                         "Sla Respond Over By"),
+}
+
+#: Where the severity is read from, to pick the SLA row.
+SEVERITY_FROM = ("Alert Severity", "alert-severity", "Severity", "severity")
+
+#: What a met and a missed SLA are written as. Strings, because the field is
+#: as likely to be a dropdown as a checkbox; an option that does not exist is
+#: reported rather than written, as everywhere else.
+SLA_MET_VALUES = {True: "Yes", False: "No"}
+
+#: minutes | hours | seconds - the unit time to respond is written in. Match
+#: the sync script, or the two will disagree on the same field.
+DURATION_UNIT = "minutes"
+
+#: Never overwrite a response time already measured. The first response is the
+#: one the SLA is about; a second press is not a slower first one.
+KEEP_FIRST_RESPONSE = True
+
+#: Mutation names to look for when telling the console. Discovered from the
+#: schema rather than assumed, because these differ between versions - and a
+#: guessed mutation name is a write that silently does nothing.
+ASSIGN_MUTATIONS = ("assignAlert", "assignAlerts", "updateAlertAssignee",
+                    "setAlertAssignee", "alertAssign")
+STATUS_MUTATIONS = ("updateAlertStatus", "setAlertStatus", "changeAlertStatus",
+                    "updateAlerts", "updateAlert", "alertUpdate")
+
+#: Print the console's mutation list on every run. It is a dozen lines and it
+#: is the only way to see what this token may actually do; set False once the
+#: assign and status mutations are confirmed working.
+LIST_MUTATIONS = True
+
+#: HTTP
+MAX_ATTEMPTS = 4
+BACKOFF_SECONDS = 2
+TIMEOUT = 60
+
+
+# ======================================================================
+# Inputs
+# ======================================================================
+
+def _input(name, default=None, required=False):
+    value = sw_context.inputs.get(name, default)
+    if value in (None, "", []):
+        if required:
+            raise ValueError(
+                "Input '{}' is required but was empty. Add it to the task's "
+                "inputs and bind it.".format(name))
+        return default
+    return value
+
+
+swimlane_user = _input("swimlane_user", required=True)
+swimlane_pwd = _input("swimlane_pwd", required=True)
+api_token = _input("sentinelone_api_token", required=True)
+console_url = str(_input("s1_console_url", required=True)).rstrip("/")
+
+app_name = _input("app_name", APP_NAME)
+record_id = _input("record_id")
+alert_id = _input("alert_id")
+claimed_by_input = _input("claimed_by")
+s1_user_id = _input("s1_user_id")
+action = str(_input("action", DEFAULT_ACTION) or "").strip().lower()
+if action not in ACTIONS:
+    raise ValueError(
+        "action {!r} is not one of {}. Bind the action input on this "
+        "button's task.".format(action, ", ".join(sorted(ACTIONS))))
+PLAN = ACTIONS[action]
+
+claim_status = _input("claim_status", PLAN.get("status"))
+verdict = _input("verdict")
+notes = _input("notes")
+
+if not record_id and not alert_id:
+    raise ValueError(
+        "Bind either record_id or alert_id so the task knows which case is "
+        "being claimed. On a record button, record_id is the reliable one: "
+        "an alert id can be missing from a record that was created by hand.")
+
+API_URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console_url)
+print("POST {}".format(API_URL))
+if API_URL.count("/web/api/") > 1:
+    raise ValueError(
+        "The API path appears twice in {!r}. s1_console_url takes the "
+        "console's base address only.".format(API_URL))
+
+HEADERS = {
+    "Content-Type": "application/json",
+    "Accept": "application/json",
+    "Authorization": "ApiToken {}".format(api_token),
+}
+
+
+# ======================================================================
+# Who is claiming
+# ======================================================================
+
+def read_attr(holder, keys):
+    """The first of these keys the object carries, however it exposes them."""
+    for key in keys:
+        value = (holder.get(key) if isinstance(holder, dict)
+                 else getattr(holder, key, None))
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, (int, float)):
+            return str(value)
+    return None
+
+
+def context_user():
+    """The user who pressed the button, if this build exposes one.
+
+    Swimlane does not promise this to a Python task and the shape varies, so
+    every likely place is tried and what is found is reported - a claim
+    recorded against the wrong person is worse than one that stops and asks.
+    """
+    containers = [sw_context]
+    inputs = getattr(sw_context, "inputs", None)
+    if isinstance(inputs, dict):
+        containers.append(inputs)
+    config = getattr(sw_context, "config", None)
+    if isinstance(config, dict):
+        containers.append(config)
+
+    for container in containers:
+        for path in CONTEXT_USER_PATHS:
+            holder = (container.get(path) if isinstance(container, dict)
+                      else getattr(container, path, None))
+            if holder is None:
+                continue
+            if isinstance(holder, str) and holder.strip():
+                text = holder.strip()
+                print("acting user from sw_context.{}: {!r}".format(path, text))
+                return {"name": text,
+                        "email": text if "@" in text else None, "id": None}
+            name = read_attr(holder, USER_NAME_KEYS)
+            email = read_attr(holder, USER_EMAIL_KEYS)
+            identifier = read_attr(holder, USER_ID_KEYS)
+            if name or email:
+                print("acting user from sw_context.{}: {} <{}>"
+                      .format(path, name, email))
+                return {"name": name or email, "email": email,
+                        "id": identifier}
+    return None
+
+
+def directory_user(swimlane, who):
+    """Look the claimer up in Swimlane's user directory.
+
+    A Users/Groups field will not take a string. Where the assignee field is
+    that type, this record is what fills it; where it is text, the lookup
+    costs one call and the email is written as before.
+    """
+    if not RESOLVE_SWIMLANE_USER:
+        return None
+    users = getattr(swimlane, "users", None)
+    if users is None:
+        return None
+    for key, value in (("email", who.get("email")),
+                       ("display_name", who.get("name")),
+                       ("username", who.get("name"))):
+        if not value:
+            continue
+        try:
+            found = users.get(**{key: value})
+        except Exception:
+            continue
+        if found is not None:
+            print("matched Swimlane user by {}: {!r}".format(key, value))
+            return found
+    print("no Swimlane user matched {!r} / {!r}; the assignee will be written "
+          "as text, which is right for a text field and will store nothing "
+          "for a Users/Groups one."
+          .format(who.get("email"), who.get("name")))
+    return None
+
+
+def record_user(record):
+    """The person a record says last touched it."""
+    if record is None:
+        return None
+    for candidate in CLAIMER_RECORD_FIELDS:
+        field = resolve(candidate)
+        if not field:
+            continue
+        value = stored(record, field)
+        if value in (None, ""):
+            continue
+        name = read_attr(value, USER_NAME_KEYS) if not isinstance(value, str) else None
+        email = read_attr(value, USER_EMAIL_KEYS) if not isinstance(value, str) else None
+        if isinstance(value, str):
+            name, email = value.strip(), (value.strip() if "@" in value else None)
+        if name or email:
+            print("acting user from the record's {!r}: {} <{}>"
+                  .format(field, name, email))
+            return {"name": name or email, "email": email, "id": None}
+    return None
+
+
+def claimer(record=None):
+    """Who is claiming this case, from the sources named in CLAIMER.
+
+    Every source is tried in order and the one used is printed, because an
+    action recorded against the wrong analyst is worse than one that stops
+    and says it could not tell.
+    """
+    for source in CLAIMER:
+        found = None
+        if source == "input" and claimed_by_input:
+            text = str(claimed_by_input).strip()
+            print("acting user from the claimed_by input: {!r}".format(text))
+            found = {"name": text, "email": text if "@" in text else None,
+                     "id": s1_user_id}
+        elif source == "context":
+            found = context_user()
+        elif source == "record":
+            found = record_user(record)
+        if found:
+            found["id"] = found.get("id") or s1_user_id
+            return found
+    return None
+
+
+# ======================================================================
+# Application fields
+# ======================================================================
+
+KEY_NAMES, KNOWN_NAMES, LOOSE_NAMES, OPTIONS = {}, set(), {}, {}
+
+
+def normalised(text):
+    plain = str(text).strip().lower()
+    for character in ("_", "-", "/", "."):
+        plain = plain.replace(character, " ")
+    return " ".join(plain.split())
+
+
+def field_pairs(app):
+    """(display name, key) for every field, however this SDK exposes them."""
+    for attribute in ("field_definitions", "_fields_by_name", "fields"):
+        value = getattr(app, attribute, None)
+        pairs = []
+        if isinstance(value, dict):
+            items = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            items = [(None, d) for d in value]
+        else:
+            continue
+        for name, definition in items:
+            if isinstance(definition, dict):
+                name = name or definition.get("name")
+                key = definition.get("key") or definition.get("id")
+                raw = next((definition[h] for h in
+                            ("values", "options", "selectionValues",
+                             "valuesList", "items", "choices")
+                            if isinstance(definition.get(h), (list, tuple))
+                            and definition[h]), None)
+            else:
+                name = name or getattr(definition, "name", None)
+                key = (getattr(definition, "key", None)
+                       or getattr(definition, "id", None))
+                raw = getattr(definition, "values", None)
+            if not name:
+                continue
+            pairs.append((name, key))
+            if isinstance(raw, (list, tuple)) and raw:
+                chosen = []
+                for option in raw:
+                    if isinstance(option, dict):
+                        text = (option.get("name") or option.get("value")
+                                or option.get("label"))
+                    elif isinstance(option, str):
+                        text = option
+                    else:
+                        text = getattr(option, "name", None)
+                    if text:
+                        chosen.append(str(text))
+                if chosen:
+                    OPTIONS[str(name)] = chosen
+        if pairs:
+            return sorted(pairs)
+    return []
+
+
+def learn_fields(app):
+    """Fill the name lookups once, from the application itself."""
+    global KEY_NAMES, KNOWN_NAMES, LOOSE_NAMES
+    pairs = field_pairs(app)
+    KEY_NAMES = {}
+    loose = {}
+    for name, key in pairs:
+        if key:
+            KEY_NAMES[str(key)] = name
+            KEY_NAMES[str(key).lower()] = name
+        for spelling in (name, key):
+            if spelling:
+                bare = normalised(str(spelling).rsplit(".", 1)[-1])
+                if bare:
+                    loose.setdefault(bare, set()).add(name)
+    KNOWN_NAMES = {name for name, _ in pairs}
+    # An ambiguous reduction is dropped rather than guessed at.
+    LOOSE_NAMES = {bare: next(iter(names)) for bare, names in loose.items()
+                   if len(names) == 1}
+
+
+def resolve(field):
+    """The display name to write under, from a name, a key, or candidates."""
+    candidates = field if isinstance(field, (tuple, list)) else (field,)
+    for candidate in candidates:
+        if candidate in KNOWN_NAMES:
+            return candidate
+        for probe in (candidate, str(candidate).lower()):
+            if probe in KEY_NAMES:
+                return KEY_NAMES[probe]
+        bare = normalised(str(candidate).rsplit(".", 1)[-1])
+        for probe in (bare, bare.rstrip("s"), bare + "s"):
+            if probe and probe in LOOSE_NAMES:
+                return LOOSE_NAMES[probe]
+    return None
+
+
+def for_option(field, value):
+    """The option this value means, or None when the field will not take it."""
+    options = OPTIONS.get(field)
+    if not options or value is None:
+        return value
+    if str(value) in options:
+        return value
+    wanted = normalised(value)
+    for option in options:
+        if normalised(option) == wanted:
+            return option
+    print("  {!r} has no option matching {!r}; it accepts: {}"
+          .format(field, value, ", ".join(options)))
+    return None
+
+
+def stored(record, field):
+    try:
+        return record[field]
+    except Exception:
+        return None
+
+
+# ======================================================================
+# SentinelOne
+# ======================================================================
+
+def post_graphql(query, variables):
+    """One GraphQL call, retrying the transient failures."""
+    body = {"query": query, "variables": variables}
+    last_error = None
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            response = requests.post(API_URL, headers=HEADERS,
+                                     data=json.dumps(body), timeout=TIMEOUT)
+        except requests.RequestException as error:
+            last_error, status = "transport: {}".format(error), 0
+        else:
+            status = response.status_code
+            if 200 <= status < 300:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    raise RuntimeError(
+                        "{} but the body was not JSON: {}"
+                        .format(status, response.text[:300]))
+                if payload.get("errors"):
+                    raise RuntimeError("GraphQL errors: {}".format(
+                        "; ".join(str(e.get("message")) for e in
+                                  payload["errors"])[:400]))
+                return payload
+            if status in (401, 403):
+                raise RuntimeError(
+                    "{} from the console. A claim WRITES to SentinelOne, so "
+                    "the token needs write access to alerts - read access is "
+                    "enough for the sync and not for this.".format(status))
+            if status not in (429, 500, 502, 503, 504):
+                raise RuntimeError("{}: {}".format(status, response.text[:300]))
+            last_error = "{}: {}".format(status, response.text[:200])
+        if attempt < MAX_ATTEMPTS:
+            time.sleep(BACKOFF_SECONDS * attempt)
+    raise RuntimeError("giving up after {} attempts: {}"
+                       .format(MAX_ATTEMPTS, last_error))
+
+
+INTROSPECT_MUTATION = """
+query IntrospectMutation {
+  __schema {
+    mutationType {
+      name
+      fields {
+        name
+        args { name type { kind name ofType { kind name ofType { kind name } } } }
+      }
+    }
+  }
+}
+"""
+
+
+_mutations = None
+
+
+def mutations():
+    """Every mutation this console exposes, by name."""
+    global _mutations
+    if _mutations is not None:
+        return _mutations
+    _mutations = {}
+    try:
+        payload = post_graphql(INTROSPECT_MUTATION, {})
+    except Exception as error:
+        print("could not read the mutation list ({}); the console will not be "
+              "updated.".format(str(error)[:200]))
+        return _mutations
+    root = ((payload.get("data") or {}).get("__schema") or {}).get("mutationType")
+    for field in (root or {}).get("fields") or []:
+        if field.get("name"):
+            _mutations[field["name"]] = field
+    if LIST_MUTATIONS and _mutations:
+        print("\nmutations this console exposes:")
+        for name in sorted(_mutations):
+            args = ", ".join("{}: {}".format(a.get("name"),
+                                             arg_type(a.get("type")))
+                             for a in _mutations[name].get("args") or [])
+            print("  {:<34} ({})".format(name, args or "no arguments"))
+    elif not _mutations:
+        print("this console exposes no mutations to this token, so the claim "
+              "cannot be pushed to SentinelOne. The record is still claimed.")
+    return _mutations
+
+
+def arg_type(node):
+    """A GraphQL argument's type rendered as it must be declared."""
+    if not isinstance(node, dict):
+        return "String"
+    kind, name = node.get("kind"), node.get("name")
+    if kind == "NON_NULL":
+        return "{}!".format(arg_type(node.get("ofType")))
+    if kind == "LIST":
+        return "[{}]".format(arg_type(node.get("ofType")))
+    return name or "String"
+
+
+def pick_mutation(candidates):
+    """The first of these the console actually has."""
+    available = mutations()
+    for name in candidates:
+        if name in available:
+            return available[name]
+    return None
+
+
+def call_mutation(field, values, must_supply=None):
+    """Run a mutation, supplying only the arguments it declares.
+
+    Argument names differ between versions - alertId, ids, id - so each is
+    matched to a value by name rather than by position, and an argument the
+    console wants that nothing here can fill stops the call before it is sent
+    rather than after it has half-worked.
+    """
+    declared = {a.get("name"): a for a in field.get("args") or []}
+    supplied, declarations, arguments = {}, [], []
+    for name, spec in declared.items():
+        value = values.get(name)
+        required = (spec.get("type") or {}).get("kind") == "NON_NULL"
+        if value is None:
+            if required:
+                return None, ("{} needs {!r} and nothing here provides it"
+                              .format(field["name"], name))
+            continue
+        supplied[name] = value
+        declarations.append("${}: {}".format(name, arg_type(spec.get("type"))))
+        arguments.append("{}: ${}".format(name, name))
+    # An optional argument dropped for want of a value is usually harmless.
+    # The one carrying the assignee is not: assignAlert(alertIds:) with no
+    # assignee is a valid call that assigns the alert to nobody, and it
+    # reports success. If none of the arguments that could carry it was
+    # filled, the call is refused rather than sent.
+    if must_supply and not any(name in supplied for name in must_supply):
+        offered = [n for n in declared if n in must_supply]
+        return None, (
+            "{} takes {} and none could be filled - supply the s1_user_id "
+            "input with the console's own id for this analyst, or map their "
+            "email if the console accepts one"
+            .format(field["name"], ", ".join(offered) or "no assignee argument"))
+
+    query = "mutation Claim({}) {{ {}({}) }}".format(
+        ", ".join(declarations), field["name"], ", ".join(arguments))
+    if DRY_RUN:
+        print("  WOULD SEND: {}".format(query))
+        print("         with: {}".format(json.dumps(supplied, default=str)))
+        return field["name"], None
+    try:
+        post_graphql(query, supplied)
+    except RuntimeError as error:
+        text = str(error)
+        if "must have a selection" in text or "subselection" in text.lower():
+            # The mutation returns an object, so it needs a selection set.
+            query = ("mutation Claim({}) {{ {}({}) {{ __typename }} }}"
+                     .format(", ".join(declarations), field["name"],
+                             ", ".join(arguments)))
+            try:
+                post_graphql(query, supplied)
+            except RuntimeError as retry_error:
+                return None, str(retry_error)[:200]
+        else:
+            return None, text[:200]
+    return field["name"], None
+
+
+def tell_console(who):
+    """Assign the alert in SentinelOne and move its status. Never fatal."""
+    done, problems = [], []
+    if not alert_id:
+        return done, ["no alert_id, so the console was not told"]
+
+    ids = {"alertId": alert_id, "alertIds": [alert_id], "id": alert_id,
+           "ids": [alert_id], "alertIdList": [alert_id]}
+
+    assign = pick_mutation(ASSIGN_MUTATIONS) if PLAN.get("assign") else None
+    if not PLAN.get("assign"):
+        pass
+    elif assign:
+        values = dict(ids)
+        values.update({
+            "assignee": who.get("id") or who.get("email") or who.get("name"),
+            "assigneeId": who.get("id"), "userId": who.get("id"),
+            "assigneeEmail": who.get("email"), "email": who.get("email"),
+            "assigneeName": who.get("name"), "user": who.get("id"),
+        })
+        name, problem = call_mutation(
+            assign, values,
+            must_supply={"assignee", "assigneeId", "userId", "assigneeEmail",
+                         "email", "assigneeName", "user"})
+        (done.append("assigned to {} via {}".format(
+            values.get("assignee"), name)) if name
+         else problems.append("assign: {}".format(problem)))
+    else:
+        problems.append("no assign mutation on this console (looked for {})"
+                        .format(", ".join(ASSIGN_MUTATIONS)))
+
+    console_status = PLAN.get("console_status")
+    if console_status:
+        status = pick_mutation(STATUS_MUTATIONS)
+        if status:
+            values = dict(ids)
+            values.update({"status": console_status,
+                           "alertStatus": console_status,
+                           "newStatus": console_status})
+            if verdict:
+                values.update({"analystVerdict": verdict,
+                               "verdict": verdict})
+            name, problem = call_mutation(status, values)
+            (done.append("status set via {}".format(name)) if name
+             else problems.append("status: {}".format(problem)))
+        else:
+            problems.append("no status mutation on this console (looked for "
+                            "{})".format(", ".join(STATUS_MUTATIONS)))
+    return done, problems
+
+
+# ======================================================================
+# Time
+# ======================================================================
+
+def to_datetime(value):
+    """A timestamp from whatever the field holds, or None."""
+    if isinstance(value, datetime):
+        return value
+    if not value:
+        return None
+    text = str(value).strip().replace("Z", "+00:00")
+    for pattern in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
+                    "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S",
+                    "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, pattern)
+        except ValueError:
+            continue
+    return None
+
+
+def aware(value):
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def elapsed(start, end):
+    """end - start in DURATION_UNIT, or None when either is missing."""
+    start, end = aware(to_datetime(start)), aware(to_datetime(end))
+    if not start or not end:
+        return None
+    seconds = (end - start).total_seconds()
+    if seconds < 0:
+        return None
+    divisor = {"seconds": 1, "minutes": 60, "hours": 3600}.get(DURATION_UNIT, 60)
+    return round(seconds / divisor, 2)
+
+
+def opened_at(record):
+    """When the alert arrived, from the first of OPENED_FROM that is set."""
+    for candidate in OPENED_FROM:
+        field = resolve(candidate)
+        if not field:
+            continue
+        value = stored(record, field)
+        if value:
+            return value
+    return None
+
+
+# ======================================================================
+# The claim
+# ======================================================================
+
+def find_record(app):
+    """The record being claimed, by id or by alert id."""
+    if record_id:
+        try:
+            return app.records.get(id=record_id)
+        except Exception as error:
+            print("could not load record {!r} ({}); trying the alert id."
+                  .format(record_id, str(error)[:160]))
+    if alert_id:
+        found = list(app.records.search((KEY_FIELD, EQ, alert_id)))
+        if found:
+            return found[0]
+    return None
+
+
+def already_claimed(record, who):
+    """Who holds this case, if anyone other than the person claiming it."""
+    field = resolve(CLAIM_FIELDS["assignee"])
+    if not field:
+        return None
+    current = stored(record, field)
+    if not current:
+        return None
+    mine = {str(who.get(k) or "").strip().lower()
+            for k in ("email", "name") if who.get(k)}
+    return None if str(current).strip().lower() in mine else current
+
+
+def severity_of(record):
+    """The record's severity, lowercased, for picking the SLA row."""
+    for candidate in SEVERITY_FROM:
+        field = resolve(candidate)
+        if field:
+            value = stored(record, field)
+            if value:
+                return str(value).strip().lower()
+    return ""
+
+
+def sla_outcome(record, measured, values, skipped):
+    """Write what the response time means against the SLA for this severity.
+
+    A duration on its own does not say whether it was late. The target it was
+    measured against is what makes it readable on a report, and storing that
+    target with the outcome means a later change to SLA_MINUTES does not
+    silently rewrite the history of cases already closed.
+    """
+    if measured is None:
+        return None
+    severity = severity_of(record)
+    target = (SLA_MINUTES.get(severity) or {}).get("respond")
+    if target is None:
+        if severity:
+            print("no respond SLA for severity {!r}; outcome not written."
+                  .format(severity))
+        return None
+
+    # measured is in DURATION_UNIT; the table is in minutes.
+    per_minute = {"seconds": 1 / 60.0, "minutes": 1.0, "hours": 60.0}
+    in_minutes = measured * per_minute.get(DURATION_UNIT, 1.0)
+    met = in_minutes <= target
+    over = 0 if met else round(in_minutes - target, 2)
+
+    def put_sla(key, value, as_option=False):
+        field = resolve(SLA_FIELDS[key])
+        if not field:
+            skipped.append("{} (no field matches {!r})"
+                           .format(key, SLA_FIELDS[key]))
+            return
+        if as_option:
+            value = for_option(field, value)
+            if value is None:
+                skipped.append("{} (not one of the field's options)".format(key))
+                return
+        values[field] = value
+
+    put_sla("slaRespondMinutes", target)
+    put_sla("slaRespondMet", SLA_MET_VALUES[met], as_option=True)
+    put_sla("slaRespondOverBy", over)
+    print("SLA: responded in {:.2f} min against a {} min target for {} - {}"
+          .format(in_minutes, target, severity or "unknown severity",
+                  "met" if met else "MISSED by {:.2f} min".format(over)))
+    return {"target_minutes": target, "met": met, "over_by_minutes": over}
+
+
+def claim(app, record, who):
+    """Set the record's fields. Returns what was written and what was not."""
+    now = datetime.now(timezone.utc)
+    values, skipped = {}, []
+
+    def put(key, value, as_option=False):
+        field = resolve(CLAIM_FIELDS[key])
+        if not field:
+            skipped.append("{} (no field matches {!r})"
+                           .format(key, CLAIM_FIELDS[key]))
+            return
+        if as_option:
+            value = for_option(field, value)
+            if value is None:
+                skipped.append("{} (not one of the field's options)".format(key))
+                return
+        values[field] = value
+
+    # The directory record where one was found, so a Users/Groups field takes
+    # it; the email otherwise, which is what a text field wants.
+    if PLAN.get("assign"):
+        # The Users/Groups field wants the directory record; the text field
+        # wants the email. Both exist on this application.
+        if who.get("record") is not None:
+            put("assignedTo", who["record"])
+        put("assignee", who.get("email") or who.get("name"))
+        if who.get("name"):
+            put("assigneeName", who["name"])
+    put("status", claim_status, as_option=True)
+    if PLAN.get("stamp"):
+        put(PLAN["stamp"], now)
+    if verdict:
+        put("verdict", verdict, as_option=True)
+    if notes:
+        put("notes", notes)
+    for key in PLAN.get("clears") or ():
+        field = resolve(CLAIM_FIELDS[key])
+        if field:
+            values[field] = None
+
+    # The duration this press establishes. A press is the moment, so unlike
+    # the sync - which could only bound it by its own interval - the figure
+    # here is exact. Which duration depends on the button: claiming sets the
+    # response, closing sets the resolution.
+    measured = None
+    measure = PLAN.get("measure")
+    if measure:
+        key = "timeToRespond" if measure == "respond" else "timeToResolve"
+        field = resolve(CLAIM_FIELDS[key])
+        if not field:
+            skipped.append("{} (no field matches {!r})"
+                           .format(key, CLAIM_FIELDS[key]))
+        else:
+            existing = stored(record, field)
+            # Only the response is kept at its first value: re-closing a case
+            # that was reopened should record the new resolution time.
+            keep = KEEP_FIRST_RESPONSE and measure == "respond"
+            if existing not in (None, "") and keep:
+                print("time to respond already recorded as {!r}; left alone."
+                      .format(existing))
+            else:
+                measured = elapsed(opened_at(record), now)
+                if measured is None:
+                    skipped.append("{} (no opened time on the record)"
+                                   .format(key))
+                else:
+                    values[field] = measured
+
+    sla = (sla_outcome(record, measured, values, skipped)
+           if measure == "respond" else None)
+
+    if DRY_RUN:
+        return values, skipped, measured, sla
+    for field, value in values.items():
+        try:
+            record[field] = value
+        except Exception as error:
+            skipped.append("{} ({})".format(field, str(error)[:120]))
+    if values:
+        record.save()
+    return values, skipped, measured, sla
+
+
+def publish(result):
+    """Hand the result back, however this build exposes the sink."""
+    try:
+        sink = sw_outputs
+    except NameError:
+        print("\nRESULT: {}".format(json.dumps(result, default=str)))
+        return
+    if isinstance(sink, dict):
+        sink.update(result)
+    elif isinstance(sink, list):
+        sink.append(result)
+    else:
+        print("\nRESULT: {}".format(json.dumps(result, default=str)))
+
+
+def main():
+    if DRY_RUN:
+        print("=" * 68)
+        print("DRY RUN - nothing will be written to Swimlane or SentinelOne.")
+        print("Everything below is what a real press WOULD do. Set "
+              "DRY_RUN = False to arm it.")
+        print("=" * 68)
+    who = claimer()
+    print("action: {} - {}".format(action, PLAN))
+
+    swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
+                        swimlane_user, swimlane_pwd, verify_ssl=False)
+    app = swimlane.apps.get(name=app_name)
+    learn_fields(app)
+
+    record = find_record(app)
+    if record is None:
+        raise ValueError(
+            "No record found for record_id={!r} / {}={!r}. On a record button "
+            "record_id should always be bound."
+            .format(record_id, KEY_FIELD, alert_id))
+
+    # The record is loaded now, so the last source can be consulted.
+    if not who:
+        who = claimer(record)
+    if not who or not (who.get("email") or who.get("name")):
+        raise ValueError(
+            "Could not tell who is acting. This build exposes no user on "
+            "sw_context and no record field named one, so bind the "
+            "claimed_by input - a static service account is better than an "
+            "action attributed to nobody, and a per-user value is better "
+            "still if your button can supply one.")
+    print("acting as {} <{}>".format(who.get("name"), who.get("email")))
+
+    found_user = directory_user(swimlane, who)
+    if found_user is not None:
+        who["record"] = found_user
+
+    if PLAN.get("needs_verdict") and not verdict:
+        message = ("{} needs a verdict. Bind the verdict input to the Threat "
+                   "Detection choice, so a case cannot be closed without "
+                   "saying what it was.".format(action))
+        print(message)
+        return {"action": action, "claimed": False, "record_updated": False,
+                "console_updated": False, "time_to_respond": None,
+                "sla": None, "dry_run": DRY_RUN, "message": message}
+
+    held_by = (already_claimed(record, who)
+               if RESPECT_EXISTING_CLAIM and PLAN.get("needs_unclaimed")
+               else None)
+    if held_by:
+        message = ("already claimed by {} - not taking it over. Set "
+                   "RESPECT_EXISTING_CLAIM = False to allow that."
+                   .format(held_by))
+        print(message)
+        return {"claimed": False, "record_updated": False,
+                "console_updated": False, "held_by": str(held_by),
+                "time_to_respond": None, "dry_run": DRY_RUN,
+                "message": message}
+
+    values, skipped, measured, sla = claim(app, record, who)
+    print("record: {} {}".format("WOULD write" if DRY_RUN else "wrote",
+                                 ", ".join(sorted(values)) or "nothing"))
+    for field in sorted(values):
+        print("    {:<26} {!r}".format(field, values[field]))
+    for line in skipped:
+        print("  not written: {}".format(line))
+    if measured is not None:
+        print("time to respond: {} {}".format(measured, DURATION_UNIT))
+
+    # The console last, and never fatally: the analyst can see the claim has
+    # happened in Swimlane, so failing the task here would be a lie.
+    done, problems = tell_console(who)
+    for line in done:
+        print("console: {}".format(line))
+    for line in problems:
+        print("console NOT updated: {}".format(line))
+
+    return {
+        "action": action,
+        "claimed": bool(values) and not DRY_RUN,
+        "record_updated": bool(values) and not DRY_RUN,
+        "console_updated": bool(done) and not problems,
+        "fields_written": sorted(values),
+        "fields_skipped": skipped,
+        "console_actions": done,
+        "console_problems": problems,
+        "time_to_respond": measured,
+        "sla": sla,
+        "claimed_by": who.get("email") or who.get("name"),
+        "dry_run": DRY_RUN,
+        "message": (
+            "DRY RUN - nothing written; set DRY_RUN = False to arm it"
+            if DRY_RUN else
+            "{} done".format(action) if not problems else
+            "{} done in Swimlane; console not fully updated".format(action)),
+    }
+
+
+publish(main())
