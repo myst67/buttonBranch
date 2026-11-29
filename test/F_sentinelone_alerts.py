@@ -82,6 +82,11 @@ FIELD_MAP = {
     # the same script still works against an app that was not renamed.
     "externalId": ("uid", "external-id", "External ID", "externalId",
                    "External Id"),
+    # The numeric code behind the state. The raw record carries status_code
+    # on some alerts, state_id on all of them (New is 1), and status_id,
+    # which is the result of the detection rather than the workflow - so
+    # that one is last.
+    "statusCode": ("status_code", "Status Code", "status-code", "statusCode"),
     "storylineId": "StoryLine ID",
     "attackSurfaces": "Attack Surfaces",
     "dataSources": "Data Sources",
@@ -168,7 +173,8 @@ FIELD_MAP = {
     # Verdict and outcome, which drive the tags above and are worth storing
     # in their own right.
     "result": ("Result", "result"),
-    "analystVerdict": ("Analyst Verdict", "analyst-verdict"),
+    "analystVerdict": ("analyst_verdict", "Analyst Verdict",
+                       "analyst-verdict", "analystVerdict"),
 }
 
 if DETAILS_FIELD:
@@ -486,6 +492,10 @@ FALLBACKS = {
     # the alert, then from the raw record, then from finding_info.
     "externalId": ("externalId", "uid", "rawUid", "findingUid",
                    "analyticsUid"),
+    # status_code is not on every alert; state_id is, and is the one that
+    # tracks the workflow. status_id is the detection's own result -
+    # Success on every alert we have seen - so it is the last resort.
+    "statusCode": ("statusCode", "stateId", "statusId"),
     "fileName": ("fileName", "processFileName"),
     "fileHash": ("fileHash", "processSha256", "processSha1", "processMd5"),
     "filePath": ("processFilePath",),
@@ -494,7 +504,8 @@ FALLBACKS = {
 #: Keys that exist to feed FALLBACKS rather than to be written anywhere.
 #: Without this they are listed as unmapped on every run, which reads as
 #: something missing when it is the opposite.
-SOURCES_ONLY = {"uid", "rawUid", "findingUid", "analyticsUid"}
+SOURCES_ONLY = {"uid", "rawUid", "findingUid", "analyticsUid",
+                "stateId", "statusId", "rawState"}
 
 #: Keys whose value is an ISO timestamp and must reach Swimlane as a datetime.
 DATE_KEYS = {"detectedAt", "createdAt", "updatedAt", "firstSeenAt", "lastSeenAt",
@@ -1624,7 +1635,13 @@ def flatten(node):
 
     # Searched over the whole node, so a console that nests MITRE under
     # indicators and one that puts it at the top level both work.
-    flat.update({"rawUid": flat_uid, "findingUid": flat_finding_uid})
+    flat.update({
+        "rawUid": flat_uid, "findingUid": flat_finding_uid,
+        "statusCode": raw_record.get("status_code"),
+        "stateId": raw_record.get("state_id"),
+        "statusId": raw_record.get("status_id"),
+        "rawState": raw_record.get("state"),
+    })
 
     flat.update(mitre_values(node))
 
