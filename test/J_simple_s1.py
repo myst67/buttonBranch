@@ -127,11 +127,6 @@ def call(query, variables, label, verbose=False):
 #: What to try setting the status to. Leave empty to only write the note.
 WANT_STATUS = _input("want_status", "IN_PROGRESS")
 
-#: Action ids to try for a status change, in order. The console publishes
-#: none of these: alertTriggerActions names an action by id, the ids are not
-#: in the schema, and the alert's availableActions lists only response
-#: actions. So they are tried, each one named with what it said - a call is
-#: two tenths of a second, which is a cheap way to find a name.
 #: What goes in TriggerActionInput.id.
 #:
 #: TriggerPayloadInput declares addToBlocklist, addToCase, analystVerdict,
@@ -146,50 +141,28 @@ STATUS_IDS = (
     "status", "S1/alert/updateStatus", "S1/alert/status", "updateStatus",
 )
 
-#: state -> state_id, as the raw data pairs them. The payload may want the
-#: number rather than the word, so both are tried.
+#: state -> state_id, as the raw data pairs them. A numeric field wants the
+#: number rather than the word.
 STATE_IDS = {"NEW": 1, "IN_PROGRESS": 2, "IN PROGRESS": 2, "CLOSED": 3,
              "RESOLVED": 3}
 
-
-def payload_variants(fields):
-    """Every shape the payload might want, likeliest first.
-
-    The key is not knowable from the schema when TriggerPayloadInput cannot
-    be read, and the value may be the word or the number - so a handful of
-    shapes are tried against ONE id that the console has already accepted,
-    rather than every shape against every id.
-    """
-    word = status_value(fields)
-    number = STATE_IDS.get(str(WANT_STATUS).upper())
-    shapes = []
-    for key in ("status", "state", "stateId", "state_id", "newStatus",
-                "alertStatus", "value"):
-        if fields and key not in fields:
-            continue
-        shapes.append({key: word})
-        if number is not None and "id" in key.lower():
-            shapes.append({key: number})
-    if not shapes:
-        shapes = [{"status": word}]
-    # Keep the order, drop repeats.
-    seen, unique = set(), []
-    for shape in shapes:
-        token = json.dumps(shape, sort_keys=True)
-        if token not in seen:
-            seen.add(token)
-            unique.append(shape)
-    return unique
+#: Field names that carry the status itself rather than something alongside
+#: it. Used to find the one field in an input object that takes the value.
+STATUS_KEYS = ("status", "state", "value", "newstatus", "alertstatus",
+               "statusid", "stateid", "newvalue")
 
 #: Never tried, whatever they match: these are endpoint actions on a live
 #: EDR and finding a name is not a reason to run one.
 NEVER = ("quarantine", "kill", "isolate", "disconnect", "remediate",
          "rollback", "delete", "remove", "mitigate", "terminate", "shutdown")
 
+#: fields as well as inputFields: the mutation returns an object, so what it
+#: gives back has to be read from the schema before it can be asked for.
 TYPE_QUERY = """
 query T($name: String!) { __type(name: $name) {
   name kind
   enumValues { name }
+  fields { name type { kind name ofType { kind name ofType { kind name } } } }
   inputFields { name type { kind name ofType { kind name ofType { kind name } } } }
 } }
 """
@@ -204,73 +177,139 @@ def type_of(node):
     return None, None
 
 
+def is_required(node):
+    """True if the field cannot be left out."""
+    return isinstance(node, dict) and node.get("kind") == "NON_NULL"
+
+
+_types = {}
 _field_types = {}
 
 
-def enum_values(name):
-    """A type's enum values, if it is an enum."""
+def describe(name):
+    """One introspection per type, remembered."""
+    if name in _types:
+        return _types[name]
     payload, problem = call(TYPE_QUERY, {"name": name},
                             "reading {}".format(name))
-    if problem:
-        return []
-    info = (payload.get("data") or {}).get("__type") or {}
-    values = [v.get("name") for v in info.get("enumValues") or []]
-    if values:
-        say("  {} accepts: {}".format(name, ", ".join(values)))
-    return values
+    info = {} if problem else ((payload.get("data") or {}).get("__type") or {})
+    _types[name] = info
+    return info
 
 
-def status_value(fields):
-    """What to put in payload.status, read from its own type.
-
-    status may be an enum, and an enum takes one of its own names and
-    nothing else - so the type is read and the wanted value matched against
-    it, rather than IN_PROGRESS being assumed to be the spelling.
-    """
-    kind, name = _field_types.get("status", (None, None))
-    if not name:
-        return WANT_STATUS
-    if kind != "ENUM":
-        say("  payload.status is a {} ({}), not an enum".format(kind, name))
-        return WANT_STATUS
-    values = enum_values(name)
-    if not values:
-        return WANT_STATUS
-    wanted = str(WANT_STATUS).replace("_", "").replace(" ", "").lower()
+def enum_match(values, wanted):
+    """IN_PROGRESS against InProgress, IN PROGRESS, in_progress..."""
+    target = str(wanted).replace("_", "").replace(" ", "").lower()
     for value in values:
-        if value.replace("_", "").lower() == wanted:
-            say("  using the enum value {!r}".format(value))
+        if str(value).replace("_", "").replace(" ", "").lower() == target:
             return value
-    say("  {!r} is not one of {} - sending it anyway"
-        .format(WANT_STATUS, ", ".join(values)))
-    return WANT_STATUS
+    return None
 
-STATUS_NOW = """
-query S($filters: [FilterInput!]) { alerts(filters: $filters, first: 1) {
-  edges { node { id status updatedAt } }
-} }
-"""
 
-TRIGGER = """
-mutation T($filter: OrFilterSelectionInput, $actions: [TriggerActionInput!]!) {
-  alertTriggerActions(filter: $filter, actions: $actions)
-}
-"""
+#: What goes in a required field that sits beside the status rather than
+#: carrying it - a reason or a comment the type insists on. The status word
+#: does not belong there.
+FILLER = "Set from Swimlane"
 
-TRIGGER_SELECTED = """
-mutation T($filter: OrFilterSelectionInput, $actions: [TriggerActionInput!]!) {
-  alertTriggerActions(filter: $filter, actions: $actions) { __typename }
-}
-"""
+
+def scalar_for(type_name, field_name, wanted, carries=True):
+    """A plain value for a leaf field.
+
+    `carries` separates the field that holds the status from a field that is
+    merely required alongside it: the first gets the value, the second gets
+    something harmless, because a reason field filled with 'IN_PROGRESS'
+    is wrong even where it is accepted.
+    """
+    if type_name in ("Int", "Float"):
+        if not carries:
+            return None            # a required number is not worth guessing
+        return STATE_IDS.get(str(wanted).upper())
+    if type_name == "Boolean":
+        return True
+    return wanted if carries else FILLER
+
+
+def build_input(name, wanted, trail=()):
+    """The smallest value a type will accept, carrying `wanted` into it.
+
+    payload.status is not an enum - the console said INPUT_OBJECT
+    (AlertUpdateStatusInput) - so a bare string can never be right: GraphQL
+    answers 'Expected type Map but was String' and nothing is written. The
+    shape is read from the schema instead of guessed: every required field
+    is filled, and the field that names the status carries the value.
+    """
+    if name in trail or len(trail) > 4:          # a type that contains itself
+        return None
+    info = describe(name)
+    kind = info.get("kind")
+
+    if kind == "ENUM":
+        values = [v.get("name") for v in info.get("enumValues") or []]
+        say("  {} accepts: {}".format(name, ", ".join(values) or "nothing"))
+        matched = enum_match(values, wanted)
+        if matched:
+            say("  using the enum value {!r}".format(matched))
+            return matched
+        say("  {!r} is not one of them - sending it as given".format(wanted))
+        return wanted
+
+    if kind == "INPUT_OBJECT":
+        declared = info.get("inputFields") or []
+        say("  {} declares: {}".format(name, ", ".join(
+            "{} {}{}".format(f.get("name"), type_of(f.get("type"))[1],
+                             "!" if is_required(f.get("type")) else "")
+            for f in declared) or "nothing"))
+        out = {}
+        for field in declared:
+            fname = field.get("name") or ""
+            node = field.get("type")
+            fkind, ftype = type_of(node)
+            carries = fname.lower() in STATUS_KEYS
+            if not carries and not is_required(node):
+                continue
+            if fkind in ("ENUM", "INPUT_OBJECT"):
+                value = build_input(ftype, wanted, trail + (name,))
+            else:
+                value = scalar_for(ftype, fname, wanted, carries)
+            if value is not None:
+                out[fname] = value
+        return out
+
+    return scalar_for(name, "", wanted)
+
+
+def payload_variants(fields):
+    """Shapes for the payload, built from what status's own type declares."""
+    kind, name = _field_types.get("status", (None, None))
+    shapes = []
+    if name and kind in ("ENUM", "INPUT_OBJECT"):
+        built = build_input(name, WANT_STATUS)
+        if built not in (None, {}, ""):
+            shapes.append({"status": built})
+        if isinstance(built, dict) and len(built) > 1:
+            # The same, stripped to the one field that carries the value:
+            # a required field filled with a guess can be what is refused.
+            for key in built:
+                if key.lower() in STATUS_KEYS:
+                    shapes.append({"status": {key: built[key]}})
+                    break
+    if kind != "INPUT_OBJECT":
+        # Only worth sending a bare word when status is not an object.
+        shapes.append({"status": WANT_STATUS})
+    if not shapes:
+        shapes = [{"status": WANT_STATUS}]
+    seen, unique = set(), []
+    for shape in shapes:
+        token = json.dumps(shape, sort_keys=True)
+        if token not in seen:
+            seen.add(token)
+            unique.append(shape)
+    return unique
 
 
 def type_fields(name):
     """The fields an input type declares, so a payload can be built from it."""
-    payload, problem = call(TYPE_QUERY, {"name": name},
-                            "reading {}".format(name))
-    if problem:
-        return []
-    info = (payload.get("data") or {}).get("__type") or {}
+    info = describe(name)
     fields = []
     for field in info.get("inputFields") or []:
         fields.append(field.get("name"))
@@ -278,6 +317,49 @@ def type_fields(name):
             _field_types[field.get("name")] = type_of(field.get("type"))
     say("  {} declares: {}".format(name, ", ".join(fields) or "nothing"))
     return fields
+
+
+#: What to ask alertTriggerActions for. It returns TriggerActionsResult, an
+#: object - so a call without a selection set is refused outright, and a
+#: call with one gets back whatever that type says, which is the only place
+#: the console reports how many alerts it actually touched.
+RESULT_SELECTION = ["__typename"]
+
+
+def learn_result_shape():
+    """Read TriggerActionsResult so its own fields can be asked for."""
+    info = describe("TriggerActionsResult")
+    names = []
+    for field in info.get("fields") or []:
+        fkind, _ = type_of(field.get("type"))
+        if fkind in ("SCALAR", "ENUM"):
+            names.append(field.get("name"))
+    if names:
+        say("  TriggerActionsResult returns: {}".format(", ".join(names)))
+        RESULT_SELECTION[0] = " ".join(["__typename"] + names)
+    return RESULT_SELECTION[0]
+
+
+def trigger_query(scoped, selected=True):
+    """The mutation, with or without a scope and with or without a selection."""
+    if scoped:
+        head = ("mutation T($filter: OrFilterSelectionInput, "
+                "$scope: ScopeSelectorInput, "
+                "$actions: [TriggerActionInput!]!)")
+        args = "filter: $filter, scope: $scope, actions: $actions"
+    else:
+        head = ("mutation T($filter: OrFilterSelectionInput, "
+                "$actions: [TriggerActionInput!]!)")
+        args = "filter: $filter, actions: $actions"
+    body = (" { %s }" % RESULT_SELECTION[0]) if selected else ""
+    return "%s {\n  alertTriggerActions(%s)%s\n}" % (head, args, body)
+
+
+STATUS_NOW = """
+query S($filters: [FilterInput!]) { alerts(filters: $filters, first: 1) {
+  edges { node { id status updatedAt } }
+} }
+"""
 
 
 def status_now():
@@ -294,14 +376,6 @@ def status_now():
     say("  the alert's status is {!r} (updatedAt {})"
         .format(value, node.get("updatedAt")))
     return value
-
-
-#: How the alert is pointed at. The mutation takes a filter AND a scope, and
-#: a selector that matches nothing is not an error - the call succeeds and
-#: changes nothing, which is exactly what an accepted id that does nothing
-#: looks like. So these are built from what the input types declare, and more
-#: than one shape is tried.
-TARGETS = []
 
 
 def build_targets():
@@ -335,35 +409,18 @@ def build_targets():
     return shapes
 
 
-TRIGGER_SCOPED = """
-mutation T($filter: OrFilterSelectionInput, $scope: ScopeSelectorInput,
-           $actions: [TriggerActionInput!]!) {
-  alertTriggerActions(filter: $filter, scope: $scope, actions: $actions)
-}
-"""
-
-TRIGGER_SCOPED_SELECTED = """
-mutation T($filter: OrFilterSelectionInput, $scope: ScopeSelectorInput,
-           $actions: [TriggerActionInput!]!) {
-  alertTriggerActions(filter: $filter, scope: $scope, actions: $actions) {
-    __typename
-  }
-}
-"""
-
-
 def send(action_id, body, label, target=None):
     """One trigger-action call, with a given way of pointing at the alert."""
     variables = dict(target or {})
     variables["actions"] = [
         {"id": alert_id if action_id == "__ALERT_ID__" else action_id,
          "payload": body}]
-    query = TRIGGER_SCOPED if "scope" in variables else TRIGGER
-    selected = TRIGGER_SCOPED_SELECTED if "scope" in variables else TRIGGER_SELECTED
-    payload, problem = call(query, variables, label, verbose=True)
-    if problem and "subselection" in str(problem).lower():
-        payload, problem = call(selected, variables,
-                                label + " (with a selection)", verbose=True)
+    scoped = "scope" in variables
+    payload, problem = call(trigger_query(scoped), variables, label,
+                            verbose=True)
+    if problem and "must not have a sub selection" in str(problem).lower():
+        payload, problem = call(trigger_query(scoped, selected=False),
+                                variables, label + " (bare)", verbose=True)
     return problem
 
 
@@ -375,6 +432,7 @@ def try_status():
     in the payload, so the id is settled first with one shape.
     """
     before = status_now()
+    learn_result_shape()
     fields = type_fields("TriggerPayloadInput")
     shapes = payload_variants(fields)
     say("payload shapes to try: {}".format(json.dumps(shapes)))
