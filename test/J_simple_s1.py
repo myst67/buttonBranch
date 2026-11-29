@@ -225,13 +225,72 @@ def status_now():
     return value
 
 
-def send(action_id, body, label):
-    """One trigger-action call, retrying once if it wants a selection set."""
-    variables = {"filter": {"ids": [alert_id]},
-                 "actions": [{"id": action_id, "payload": body}]}
-    payload, problem = call(TRIGGER, variables, label)
+#: How the alert is pointed at. The mutation takes a filter AND a scope, and
+#: a selector that matches nothing is not an error - the call succeeds and
+#: changes nothing, which is exactly what an accepted id that does nothing
+#: looks like. So these are built from what the input types declare, and more
+#: than one shape is tried.
+TARGETS = []
+
+
+def build_targets():
+    """Ways to point the mutation at this alert, likeliest first."""
+    filter_fields = type_fields("OrFilterSelectionInput")
+    scope_fields = type_fields("ScopeSelectorInput")
+    shapes = []
+
+    def filters_for(fields):
+        out = []
+        for key in ("ids", "id", "alertIds", "alertId", "includedIds",
+                    "selectedIds", "uuids"):
+            if fields and key not in fields:
+                continue
+            out.append({key: [alert_id]} if key.endswith("s")
+                       else {key: alert_id})
+        if not fields and not out:
+            out = [{"ids": [alert_id]}]
+        return out
+
+    for body in filters_for(filter_fields):
+        shapes.append({"filter": body})
+    for body in filters_for(scope_fields):
+        shapes.append({"scope": body})
+    # Both together, in case one selects and the other narrows.
+    if filter_fields and scope_fields:
+        shapes.append({"filter": filters_for(filter_fields)[0],
+                       "scope": filters_for(scope_fields)[0]})
+    if not shapes:
+        shapes = [{"filter": {"ids": [alert_id]}}]
+    say("ways to target the alert: {}".format(json.dumps(shapes)))
+    return shapes
+
+
+TRIGGER_SCOPED = """
+mutation T($filter: OrFilterSelectionInput, $scope: ScopeSelectorInput,
+           $actions: [TriggerActionInput!]!) {
+  alertTriggerActions(filter: $filter, scope: $scope, actions: $actions)
+}
+"""
+
+TRIGGER_SCOPED_SELECTED = """
+mutation T($filter: OrFilterSelectionInput, $scope: ScopeSelectorInput,
+           $actions: [TriggerActionInput!]!) {
+  alertTriggerActions(filter: $filter, scope: $scope, actions: $actions) {
+    __typename
+  }
+}
+"""
+
+
+def send(action_id, body, label, target=None):
+    """One trigger-action call, with a given way of pointing at the alert."""
+    variables = dict(target or {"filter": {"ids": [alert_id]}})
+    variables["actions"] = [{"id": action_id, "payload": body}]
+    query = TRIGGER_SCOPED if "scope" in variables else TRIGGER
+    selected = TRIGGER_SCOPED_SELECTED if "scope" in variables else TRIGGER_SELECTED
+    payload, problem = call(query, variables, label)
     if problem and "subselection" in str(problem).lower():
-        payload, problem = call(TRIGGER_SELECTED, variables,
+        payload, problem = call(selected, variables,
                                 label + " (with a selection)")
     return problem
 
@@ -247,34 +306,49 @@ def try_status():
     fields = type_fields("TriggerPayloadInput")
     shapes = payload_variants(fields)
     say("payload shapes to try: {}".format(json.dumps(shapes)))
+    targets = build_targets()
+
+    def applied():
+        after = status_now()
+        return (after if after and
+                str(after).upper() == str(WANT_STATUS).upper() else None)
 
     accepted = []
     for action_id in STATUS_IDS:
         if any(w in action_id.lower() for w in NEVER):
             say("  {} refused as destructive".format(action_id))
             continue
-        problem = send(action_id, shapes[0], "id {}".format(action_id))
+        problem = send(action_id, shapes[0], "id {}".format(action_id),
+                       targets[0])
         if problem:
             continue
         accepted.append(action_id)
-        after = status_now()
-        if after and str(after).upper() == str(WANT_STATUS).upper():
-            say("ACCEPTED AND APPLIED: {} with {}"
-                .format(action_id, json.dumps(shapes[0])))
+        after = applied()
+        if after:
+            say("APPLIED: {} / {} / {}".format(
+                action_id, json.dumps(shapes[0]), json.dumps(targets[0])))
             return {"action_id": action_id, "payload": shapes[0],
-                    "status_before": before, "status_after": after}
-        say("  {} accepted, state still {!r} - trying other payloads"
-            .format(action_id, after))
-        for body in shapes[1:]:
-            if send(action_id, body, "  payload {}".format(json.dumps(body))):
-                continue
-            after = status_now()
-            if after and str(after).upper() == str(WANT_STATUS).upper():
-                say("ACCEPTED AND APPLIED: {} with {}"
-                    .format(action_id, json.dumps(body)))
-                return {"action_id": action_id, "payload": body,
-                        "status_before": before, "status_after": after}
-        break      # the id is right; the payload is the open question
+                    "target": targets[0], "status_before": before,
+                    "status_after": after}
+        say("  {} accepted, state still {!r}".format(action_id, before))
+
+        # The id is one the console has. Now the two things that could still
+        # be wrong: what the payload says, and what the call is pointed at.
+        for target in targets:
+            for body in shapes:
+                if target is targets[0] and body is shapes[0]:
+                    continue
+                if send(action_id, body, "    {} / {}".format(
+                        json.dumps(body), json.dumps(target)), target):
+                    continue
+                after = applied()
+                if after:
+                    say("APPLIED: {} / {} / {}".format(
+                        action_id, json.dumps(body), json.dumps(target)))
+                    return {"action_id": action_id, "payload": body,
+                            "target": target, "status_before": before,
+                            "status_after": after}
+        break      # the id is right; the payload or the target is not
 
     return {"action_id": None, "accepted_ids": accepted,
             "status_before": before}
@@ -322,6 +396,7 @@ def main():
             "status_before": found.get("status_before"),
             "status_after": found.get("status_after"),
             "accepted_ids": found.get("accepted_ids"),
+            "target": found.get("target"),
             "message": (
                 "status set with {!r}; put that id in FALLBACK_ACTION_IDS and "
                 "set CONSOLE_PUSH = 'full'".format(found["action_id"])
