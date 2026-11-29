@@ -66,7 +66,9 @@ CLAIM_FIELDS = {
     "assigneeName": ("Assignee Name", "assignee-name"),
     "status": ("alert-status", "Alert Status"),
     "claimedAt": ("Claimed Time", "claimed-time", "Responded Time",
-                  "responded-time"),
+                  "responded-time", "Claimed At", "claimed-at",
+                  "Response Time", "response-time", "Acknowledged Time",
+                  "acknowledged-time", "Time Claimed", "time-claimed"),
     "heldAt": ("Held Time", "held-time", "On Hold Time", "on-hold-time"),
     "closedAt": ("Closed Time", "closed-time", "Resolved Time",
                  "resolved-time"),
@@ -169,7 +171,10 @@ RESPECT_EXISTING_CLAIM = True
 #: Measure time to respond from this field, falling back in order. These are
 #: when the alert arrived; the claim is now.
 OPENED_FROM = ("Opened Time", "opened-time", "Created At", "created-at",
-               "Detection Time", "detection-time")
+               "Detection Time", "detection-time", "Detected At",
+               "detected-at", "First Seen At", "first-seen-at",
+               "Created Date", "created-date", "Alert Created",
+               "alert-created", "Date Created", "date-created")
 
 #: severity -> the minutes allowed to respond and to resolve. Must match the
 #: sync script's table, or the two will disagree about the same case.
@@ -216,6 +221,37 @@ ASSIGN_MUTATIONS = ("assignAlert", "assignAlerts", "updateAlertAssignee",
                     "setAlertAssignee", "alertAssign")
 STATUS_MUTATIONS = ("updateAlertStatus", "setAlertStatus", "changeAlertStatus",
                     "updateAlerts", "updateAlert", "alertUpdate")
+
+#: The generic one. This console exposes no assignAlert and no
+#: updateAlertStatus - its only way to change an alert is
+#: alertTriggerActions(filter:, actions: [TriggerActionInput!]), which takes
+#: a list of actions to apply. The shape of TriggerActionInput is not
+#: published and differs between versions, so it is introspected and printed,
+#: and the action is built from the fields it actually declares.
+TRIGGER_MUTATIONS = ("alertTriggerActions", "triggerAlertActions",
+                     "alertActions")
+
+#: Candidate action names inside TriggerActionInput, by what they do. The
+#: schema decides which exist; these are what to look for.
+TRIGGER_ASSIGN = ("assign", "ASSIGN", "assignTo", "ASSIGN_TO", "setAssignee")
+TRIGGER_STATUS = {
+    "IN_PROGRESS": ("inProgress", "IN_PROGRESS", "markInProgress", "setStatus"),
+    "CLOSED": ("close", "CLOSE", "closed", "CLOSED", "markClosed", "setStatus"),
+}
+
+#: Write a note on the alert recording the action. This console does expose
+#: addAlertNote, with a signature that is known - so where the status and the
+#: assignee cannot be pushed, at least the console carries a record of who
+#: did what and when, which is most of what the push was for.
+NOTE_MUTATIONS = ("addAlertNote", "createAlertNote", "alertNoteAdd")
+WRITE_CONSOLE_NOTE = True
+
+#: The note's text. {action}, {user}, {status} and {verdict} are filled in.
+NOTE_TEMPLATE = "Swimlane: {action} by {user}. Case status: {status}.{verdict}"
+
+#: Print the full declaration of these input types, so an action can be built
+#: from what the console actually accepts rather than from a guess.
+DUMP_INPUT_TYPES = ("TriggerActionInput", "ContentType")
 
 #: Print the console's mutation list on every run. It is a dozen lines and it
 #: is the only way to see what this token may actually do; set False once the
@@ -703,6 +739,111 @@ def call_mutation(field, values, must_supply=None):
     return field["name"], None
 
 
+INTROSPECT_INPUT = """
+query IntrospectInput($name: String!) {
+  __type(name: $name) {
+    name
+    kind
+    enumValues { name }
+    inputFields {
+      name
+      type { kind name ofType { kind name ofType { kind name } } }
+    }
+  }
+}
+"""
+
+
+def input_type(name):
+    """An input or enum type's declaration, printed and returned."""
+    try:
+        payload = post_graphql(INTROSPECT_INPUT, {"name": name})
+    except Exception as error:
+        print("  could not read {} ({})".format(name, str(error)[:140]))
+        return {}
+    info = (payload.get("data") or {}).get("__type") or {}
+    if not info:
+        print("  {} is not a type on this console".format(name))
+        return {}
+    print("  {} ({})".format(name, info.get("kind")))
+    for value in info.get("enumValues") or []:
+        print("      = {}".format(value.get("name")))
+    for field in info.get("inputFields") or []:
+        print("      {:<26} {}".format(field.get("name"),
+                                       arg_type(field.get("type"))))
+    return info
+
+
+_input_types = {}
+
+
+def describe_inputs():
+    """Print the input types an action has to be built from, once."""
+    if _input_types or not DUMP_INPUT_TYPES:
+        return _input_types
+    print("\ninput types this console declares:")
+    for name in DUMP_INPUT_TYPES:
+        _input_types[name] = input_type(name)
+    return _input_types
+
+
+def trigger_action(plan_key, who):
+    """Push the change through alertTriggerActions, the only route here.
+
+    This console has no assignAlert and no updateAlertStatus: its one way to
+    change an alert is a list of actions. Which actions exist is in the
+    schema, so the input is built from the fields TriggerActionInput actually
+    declares rather than from a guess at their names.
+    """
+    field = pick_mutation(TRIGGER_MUTATIONS)
+    if not field:
+        return None, "no trigger-action mutation either"
+    declared = describe_inputs().get("TriggerActionInput") or {}
+    names = {f.get("name") for f in declared.get("inputFields") or []}
+    if not names:
+        return None, ("TriggerActionInput could not be read, so the action "
+                      "cannot be built - its declaration is printed above")
+
+    wanted = (TRIGGER_ASSIGN if plan_key == "assign"
+              else TRIGGER_STATUS.get(plan_key) or ())
+    chosen = next((name for name in wanted if name in names), None)
+    if not chosen:
+        return None, ("TriggerActionInput declares {} and none of them is a "
+                      "{} action; name the right one in TRIGGER_ASSIGN or "
+                      "TRIGGER_STATUS".format(sorted(names), plan_key))
+
+    action_input = {chosen: (who.get("id") or who.get("email")
+                             if plan_key == "assign" else plan_key)}
+    values = {"filter": {"ids": [alert_id]}, "ids": [alert_id],
+              "alertIds": [alert_id], "actions": [action_input]}
+    name, problem = call_mutation(field, values)
+    if name:
+        return "{} via {}".format(chosen, name), None
+    return None, problem
+
+
+def console_note(who):
+    """Record the action on the alert as a note.
+
+    Where the status and the assignee cannot be pushed, a note still means
+    the console carries who did what and when - which is most of what the
+    push was for, and this console does expose addAlertNote.
+    """
+    if not WRITE_CONSOLE_NOTE:
+        return None, None
+    field = pick_mutation(NOTE_MUTATIONS)
+    if not field:
+        return None, "no note mutation on this console"
+    text = NOTE_TEMPLATE.format(
+        action=action, user=who.get("email") or who.get("name"),
+        status=PLAN.get("status"),
+        verdict=" Verdict: {}.".format(verdict) if verdict else "")
+    values = {"alertId": alert_id, "text": text, "plainText": text,
+              "type": "PLAIN_TEXT", "contentType": "PLAIN_TEXT"}
+    name, problem = call_mutation(field, values)
+    return ("noted via {}".format(name) if name else None), problem
+
+
 def tell_console(who):
     """Assign the alert in SentinelOne and move its status. Never fatal."""
     done, problems = [], []
@@ -731,8 +872,10 @@ def tell_console(who):
             values.get("assignee"), name)) if name
          else problems.append("assign: {}".format(problem)))
     else:
-        problems.append("no assign mutation on this console (looked for {})"
-                        .format(", ".join(ASSIGN_MUTATIONS)))
+        done_by, problem = trigger_action("assign", who)
+        (done.append("assigned: {}".format(done_by)) if done_by
+         else problems.append(
+             "assign: no assignAlert on this console, and {}".format(problem)))
 
     console_status = PLAN.get("console_status")
     if console_status:
@@ -749,8 +892,17 @@ def tell_console(who):
             (done.append("status set via {}".format(name)) if name
              else problems.append("status: {}".format(problem)))
         else:
-            problems.append("no status mutation on this console (looked for "
-                            "{})".format(", ".join(STATUS_MUTATIONS)))
+            done_by, problem = trigger_action(console_status, who)
+            (done.append("status: {}".format(done_by)) if done_by
+             else problems.append(
+                 "status: no updateAlertStatus on this console, and {}"
+                 .format(problem)))
+
+    noted, problem = console_note(who)
+    if noted:
+        done.append(noted)
+    elif problem:
+        problems.append("note: {}".format(problem))
     return done, problems
 
 
