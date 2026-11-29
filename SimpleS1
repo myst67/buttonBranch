@@ -111,6 +111,113 @@ def call(query, variables, label):
     return payload, None
 
 
+#: What to try setting the status to. Leave empty to only write the note.
+WANT_STATUS = _input("want_status", "IN_PROGRESS")
+
+#: Action ids to try for a status change, in order. The console publishes
+#: none of these: alertTriggerActions names an action by id, the ids are not
+#: in the schema, and the alert's availableActions lists only response
+#: actions. So they are tried, each one named with what it said - a call is
+#: two tenths of a second, which is a cheap way to find a name.
+STATUS_IDS = (
+    "S1/alert/updateStatus", "S1/alerts/updateStatus", "S1/alert/setStatus",
+    "S1/alert/status", "S1/alert/changeStatus", "S1/alert/update",
+    "updateStatus", "setStatus", "changeStatus", "UPDATE_STATUS",
+    "alert/updateStatus", "unifiedAlerts/updateStatus",
+)
+
+#: Never tried, whatever they match: these are endpoint actions on a live
+#: EDR and finding a name is not a reason to run one.
+NEVER = ("quarantine", "kill", "isolate", "disconnect", "remediate",
+         "rollback", "delete", "remove", "mitigate", "terminate", "shutdown")
+
+TYPE_QUERY = """
+query T($name: String!) { __type(name: $name) {
+  name kind
+  inputFields { name type { kind name ofType { kind name } } }
+} }
+"""
+
+STATUS_NOW = """
+query S($filters: [FilterInput!]) { alerts(filters: $filters, first: 1) {
+  edges { node { id status } }
+} }
+"""
+
+TRIGGER = """
+mutation T($filter: OrFilterSelectionInput, $actions: [TriggerActionInput!]!) {
+  alertTriggerActions(filter: $filter, actions: $actions)
+}
+"""
+
+TRIGGER_SELECTED = """
+mutation T($filter: OrFilterSelectionInput, $actions: [TriggerActionInput!]!) {
+  alertTriggerActions(filter: $filter, actions: $actions) { __typename }
+}
+"""
+
+
+def type_fields(name):
+    """The fields an input type declares, so a payload can be built from it."""
+    payload, problem = call(TYPE_QUERY, {"name": name},
+                            "reading {}".format(name))
+    if problem:
+        return []
+    info = (payload.get("data") or {}).get("__type") or {}
+    fields = [f.get("name") for f in info.get("inputFields") or []]
+    say("  {} declares: {}".format(name, ", ".join(fields) or "nothing"))
+    return fields
+
+
+def status_now():
+    """What the console says the status is."""
+    payload, problem = call(STATUS_NOW, {"filters": [
+        {"fieldId": "id", "stringEqual": {"value": alert_id}}]},
+        "reading the status")
+    if problem:
+        return None
+    edges = (((payload.get("data") or {}).get("alerts") or {})
+             .get("edges") or [])
+    value = ((edges[0].get("node") or {}).get("status")) if edges else None
+    say("  status is {!r}".format(value))
+    return value
+
+
+def try_status():
+    """Find the action id that changes the status, and use it."""
+    before = status_now()
+    fields = type_fields("TriggerPayloadInput")
+    wanted = {"status": WANT_STATUS, "newStatus": WANT_STATUS,
+              "alertStatus": WANT_STATUS, "value": WANT_STATUS}
+    body = {k: v for k, v in wanted.items() if not fields or k in fields}
+    if not body:
+        body = {"status": WANT_STATUS}
+    say("payload will be {}".format(body))
+
+    for action_id in STATUS_IDS:
+        if any(w in action_id.lower() for w in NEVER):
+            say("  {} refused as destructive".format(action_id))
+            continue
+        variables = {"filter": {"ids": [alert_id]},
+                     "actions": [{"id": action_id, "payload": body}]}
+        payload, problem = call(TRIGGER, variables, "trying {}".format(action_id))
+        if problem and "subselection" in str(problem).lower():
+            payload, problem = call(TRIGGER_SELECTED, variables,
+                                    "trying {} with a selection".format(action_id))
+        if problem:
+            continue
+        # Accepted is not applied. The console can take a mutation and do
+        # nothing with it, which is the whole reason this is being checked.
+        after = status_now()
+        if after and before and str(after).upper() == str(WANT_STATUS).upper():
+            say("ACCEPTED AND APPLIED: {}".format(action_id))
+            return {"action_id": action_id, "payload": body,
+                    "status_before": before, "status_after": after}
+        say("  {} was accepted but the status is still {!r}"
+            .format(action_id, after))
+    return {"action_id": None, "status_before": before}
+
+
 def main():
     say("console {}".format(URL))
     if not (token and console and alert_id):
@@ -139,11 +246,27 @@ def main():
                 "seconds": round(time.time() - START, 1),
                 "message": "the console answered but refused the write"}
 
-    say("done - look at the alert's Notes tab for: {!r}".format(note))
+    say("the note is written")
+
+    found = {}
+    if WANT_STATUS:
+        found = try_status()
+
+    done = bool(found.get("action_id"))
     return {"ok": True, "stage": "write", "note": note,
             "seconds": round(time.time() - START, 1),
-            "response": payload.get("data"),
-            "message": "wrote one field; the connection and the write both work"}
+            "status_action_id": found.get("action_id"),
+            "status_payload": found.get("payload"),
+            "status_before": found.get("status_before"),
+            "status_after": found.get("status_after"),
+            "message": (
+                "status set with {!r}; put that id in FALLBACK_ACTION_IDS and "
+                "set CONSOLE_PUSH = 'full'".format(found["action_id"])
+                if done else
+                "the note was written; no action id changed the status - the "
+                "ids tried are in the log with what each said"
+                if WANT_STATUS else
+                "wrote one field; the connection and the write both work")}
 
 
 def publish(result):
