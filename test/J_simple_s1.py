@@ -56,7 +56,10 @@ token = _input("sentinelone_api_token")
 console = str(_input("s1_console_url", "")).rstrip("/")
 alert_id = _input("alert_id")
 ingest_token = _input("ingest_token") or token
-want_state = str(_input("want_state", "In Progress"))
+#: The task was bound when this script called it want_status, so both names
+#: are read. A renamed input is not an error anyone sees - the old binding
+#: just stops arriving and the default takes over silently.
+want_state = str(_input("want_state") or _input("want_status", "In Progress"))
 
 ingest_url = str(_input(
     "ingest_url",
@@ -68,6 +71,13 @@ READ = {"Content-Type": "application/json",
 
 STATE_IDS = {"NEW": 1, "IN PROGRESS": 2, "IN_PROGRESS": 2,
              "CLOSED": 3, "RESOLVED": 3}
+
+#: How the raw record spells a state, so IN_PROGRESS from the old binding
+#: is sent as the console writes it rather than verbatim.
+STATE_NAMES = {"NEW": "New", "IN PROGRESS": "In Progress",
+               "IN_PROGRESS": "In Progress", "CLOSED": "Closed",
+               "RESOLVED": "Resolved"}
+want_state = STATE_NAMES.get(want_state.upper(), want_state)
 
 ALERT = """
 query A($f: [FilterInput!]) { alerts(filters: $f, first: 1) { edges { node {
