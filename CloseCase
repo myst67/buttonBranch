@@ -389,19 +389,34 @@ FALLBACK_ACTION_IDS = {
 #: Finding the id belongs in the probe task, not in the button.
 TRY_ALL_FALLBACK_IDS = False
 
-#: How much of the claim to push to SentinelOne.
+#: How much of the action to push to SentinelOne.
 #:
-#:   "note"  a note only. Fast, reliable, and it carries who did what, when,
-#:           how long it took and whether that met the SLA - which is what
-#:           the status push was for. One call.
-#:   "full"  also try to set the status and the assignee through
-#:           alertTriggerActions. Only worth it once the console's action id
-#:           is known, because the ids are not published and not advertised
-#:           on the alert: every wrong guess is a round trip against a button
-#:           that has a timeout.
+#:   "note"  a note only. It carries who did what, when, how long it took
+#:           and whether that met the SLA - which is what the status push
+#:           was for. One call, and the console accepts it reliably.
+#:   "full"  also try to set the status and the assignee.
 #:
-#: Run test/H_probe_actions.py from the task debugger to find the id, put it
-#: at the front of FALLBACK_ACTION_IDS, then set this to "full".
+#: This stays on "note", and the reason is settled rather than cautious.
+#: SimpleS1 tested the status write against this console from every angle:
+#:
+#:   - alertTriggerActions takes the call, answers ActionsTriggered and
+#:     writes nothing. Not the status, not the raw record's state or
+#:     state_id, not even updatedAt.
+#:   - The same reply comes back for an alert id of all zeros, so it is not
+#:     evidence of anything.
+#:   - The filter is not the problem: sent to the alerts query it returns
+#:     this alert and nothing for an impossible one.
+#:   - S1/alert/updateStatus is the right action and takes a status payload
+#:     built from the console's own AlertUpdate_StatusInput.
+#:   - Every viewType behaves the same.
+#:   - The v2.1 REST API allows the token to write (400 on the identifier,
+#:     never 403) but holds no record for any of this alert's ids: unified
+#:     alerts live behind the GraphQL endpoint alone. No alert on this
+#:     console can be changed through REST.
+#:
+#: So there is no working status write to make, and attempting one costs a
+#: round trip on a button that has a timeout. Set this to "full" if that
+#: ever changes - the code for it is intact below.
 CONSOLE_PUSH = "note"
 
 #: Stop calling the console after this many seconds and report what is left
@@ -1401,10 +1416,13 @@ def tell_console(who, record=None, facts=None):
         elif problem:
             problems.append("note: {}".format(problem))
         if PLAN.get("assign") or PLAN.get("console_status"):
-            problems.append(
-                "status and assignee not pushed: CONSOLE_PUSH is {!r}. Run "
-                "the probe task to find this console's action id, then set it "
-                "to 'full'.".format(CONSOLE_PUSH))
+            # Not a failure, so not a problem: this console has no status
+            # write that works, and the note carries the same facts. Saying
+            # it on every press as if something had gone wrong would be
+            # wrong, and would bury the pushes that did happen.
+            done.append(
+                "console status not pushed (this console has no working "
+                "status write; the note carries the record)")
         # No read-back here: main does it for every path, and doing it in
         # both ran it twice - two blocks on the record and one console round
         # trip spent for nothing, on the one call that has a timeout.
