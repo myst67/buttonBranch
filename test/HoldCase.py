@@ -305,7 +305,38 @@ NOTE_TEMPLATE = (
 #: from what the console actually accepts rather than from a guess. Only the
 #: one an action is built from: ContentType was being fetched for a note
 #: whose PLAIN_TEXT is already known to work, at the cost of a round trip.
-DUMP_INPUT_TYPES = ("TriggerActionInput",)
+#: payload is a TriggerPayloadInput, not JSON, and the filter is an
+#: OrFilterSelectionInput - so both halves of the call have a declared shape
+#: that has to be matched. All three are printed, and the call is built from
+#: the fields they declare.
+DUMP_INPUT_TYPES = ("TriggerActionInput", "TriggerPayloadInput",
+                    "OrFilterSelectionInput", "ScopeSelectorInput")
+
+#: Action ids to try when the alert's own availableActions offers none that
+#: fit.
+#:
+#: availableActions turned out to list only RESPONSE actions - on this alert,
+#: S1/aiInvestigation/run and nothing else - while the console's own UI
+#: plainly changes status and assignee. So the ids for those are not
+#: advertised per alert and have to be named. These are the shapes seen in
+#: SentinelOne's own action ids; the run prints which were tried and what
+#: each said, so the right one can be kept and the rest deleted.
+FALLBACK_ACTION_IDS = {
+    "assign": ("S1/alert/assign", "S1/alerts/assign", "assign",
+               "S1/alert/updateAssignee", "S1/alert/setAssignee"),
+    "IN_PROGRESS": ("S1/alert/status/inProgress", "S1/alert/updateStatus",
+                    "S1/alerts/updateStatus", "updateStatus",
+                    "S1/alert/setStatus"),
+    "CLOSED": ("S1/alert/status/closed", "S1/alert/updateStatus",
+               "S1/alerts/updateStatus", "updateStatus",
+               "S1/alert/setStatus"),
+}
+
+#: Try every fallback id until one is accepted, rather than only the first.
+#: A rejected id costs one call and names itself; the alternative is a button
+#: that silently does nothing and a schema that will not say which id it
+#: wanted.
+TRY_ALL_FALLBACK_IDS = True
 
 #: Stop calling the console after this many seconds and report what is left
 #: undone.
@@ -908,6 +939,54 @@ def alert_actions():
     return _alert_actions
 
 
+def payload_for_action(plan_key, who, declared):
+    """The payload, built from TriggerPayloadInput's own fields.
+
+    payload is a TriggerPayloadInput and not free JSON, so a key it does not
+    declare is rejected outright. Only the declared ones are sent.
+    """
+    fields = {f.get("name") for f in (declared or {}).get("inputFields") or []}
+    wanted = (
+        {"assignee": who.get("id") or who.get("email"),
+         "assigneeId": who.get("id"), "userId": who.get("id"),
+         "user": who.get("email"), "email": who.get("email"),
+         "assignedTo": who.get("email")}
+        if plan_key == "assign" else
+        {"status": plan_key, "newStatus": plan_key, "alertStatus": plan_key,
+         "value": plan_key}
+    )
+    if not fields:
+        # Nothing could be read, so send the likeliest single key rather than
+        # everything - a payload full of undeclared keys fails outright.
+        return {"assignee": who.get("id") or who.get("email")} \
+            if plan_key == "assign" else {"status": plan_key}
+    built = {k: v for k, v in wanted.items() if k in fields and v is not None}
+    return built or None
+
+
+def attempt_ids(field, candidates, plan_key, who, names):
+    """Try each action id until the console accepts one."""
+    declared = describe_inputs().get("TriggerPayloadInput")
+    problems = []
+    for action_id in candidates:
+        entry = {"id": action_id}
+        if "payload" in names:
+            built = payload_for_action(plan_key, who, declared)
+            if built:
+                entry["payload"] = built
+        values = {"filter": {"ids": [alert_id]},
+                  "scope": {"ids": [alert_id]},
+                  "ids": [alert_id], "alertIds": [alert_id],
+                  "actions": [entry]}
+        name, problem = call_mutation(field, values)
+        if name:
+            return "{} via {}".format(action_id, name), None
+        problems.append("{}: {}".format(action_id, (problem or "")[:90]))
+        if not TRY_ALL_FALLBACK_IDS or over_budget():
+            break
+    return None, "; ".join(problems)
+
+
 def trigger_action(plan_key, who):
     """Push the change through alertTriggerActions, the only route here.
 
@@ -940,25 +1019,24 @@ def trigger_action(plan_key, who):
     chosen = next((e["id"] for e in usable
                    if any(w in e["id"].lower() for w in words)), None)
     if not chosen:
-        blocked = [e["id"] for e in offered if e.get("disabledReason")]
-        return None, (
-            "no enabled action on this alert matches {} - it offers {}{}{}"
-            .format(plan_key, [e["id"] for e in usable] or "nothing",
-                    "; disabled: {}".format(blocked) if blocked else "",
-                    "; refused as destructive: {}".format(
-                        [i for i, _ in refused]) if refused else ""))
+        # availableActions lists response actions only - on a live alert just
+        # S1/aiInvestigation/run - while the console's own UI changes status
+        # and assignee all the same. So those ids are not advertised and are
+        # tried from the list instead.
+        candidates = [i for i in FALLBACK_ACTION_IDS.get(plan_key, ())
+                      if not any(w in i.lower() for w in NEVER_TRIGGER)]
+        if not candidates:
+            blocked = [e["id"] for e in offered if e.get("disabledReason")]
+            return None, (
+                "no action matches {} - the alert offers {}{}; and no "
+                "fallback id is configured"
+                .format(plan_key, [e["id"] for e in usable] or "nothing",
+                        "; disabled: {}".format(blocked) if blocked else ""))
+        print("  the alert advertises no {} action; trying {} known id(s)"
+              .format(plan_key, len(candidates)))
+        return attempt_ids(field, candidates, plan_key, who, names)
 
-    entry = {"id": chosen}
-    if "payload" in names:
-        entry["payload"] = (
-            {"assignee": who.get("id") or who.get("email")}
-            if plan_key == "assign" else {"status": plan_key})
-    values = {"filter": {"ids": [alert_id]}, "ids": [alert_id],
-              "alertIds": [alert_id], "actions": [entry]}
-    name, problem = call_mutation(field, values)
-    if name:
-        return "{} via {}".format(chosen, name), None
-    return None, problem
+    return attempt_ids(field, [chosen], plan_key, who, names)
 
 
 def console_note(who, facts=None):
