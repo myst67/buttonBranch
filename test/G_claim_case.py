@@ -49,6 +49,18 @@ from swimlane.core.search import EQ
 # Settings
 # ======================================================================
 
+#: Go through every step and write nothing, printing what each would have
+#: done. ON by default, deliberately: this task writes to two systems, and
+#: the mutation names it uses for the second are matched against a schema
+#: that has not been seen yet. One dry press shows which mutations your
+#: console actually has, which fields resolve, and what the response time
+#: would be, at no risk to either system.
+#:
+#: Set False once that press looks right. Until then the button is safe to
+#: press as often as you like, and every run says in its first line that it
+#: wrote nothing.
+DRY_RUN = True
+
 #: The application the record lives in.
 APP_NAME = "Test | SentinelOne Case Management Application"
 
@@ -481,6 +493,10 @@ def call_mutation(field, values, must_supply=None):
 
     query = "mutation Claim({}) {{ {}({}) }}".format(
         ", ".join(declarations), field["name"], ", ".join(arguments))
+    if DRY_RUN:
+        print("  WOULD SEND: {}".format(query))
+        print("         with: {}".format(json.dumps(supplied, default=str)))
+        return field["name"], None
     try:
         post_graphql(query, supplied)
     except RuntimeError as error:
@@ -667,6 +683,8 @@ def claim(app, record, who):
             else:
                 values[respond_field] = measured
 
+    if DRY_RUN:
+        return values, skipped, measured
     for field, value in values.items():
         try:
             record[field] = value
@@ -693,6 +711,12 @@ def publish(result):
 
 
 def main():
+    if DRY_RUN:
+        print("=" * 68)
+        print("DRY RUN - nothing will be written to Swimlane or SentinelOne.")
+        print("Everything below is what a real press WOULD do. Set "
+              "DRY_RUN = False to arm it.")
+        print("=" * 68)
     who = claimer()
     if not who or not (who.get("email") or who.get("name")):
         raise ValueError(
@@ -721,10 +745,14 @@ def main():
         print(message)
         return {"claimed": False, "record_updated": False,
                 "console_updated": False, "held_by": str(held_by),
-                "time_to_respond": None, "message": message}
+                "time_to_respond": None, "dry_run": DRY_RUN,
+                "message": message}
 
     values, skipped, measured = claim(app, record, who)
-    print("record: wrote {}".format(", ".join(sorted(values)) or "nothing"))
+    print("record: {} {}".format("WOULD write" if DRY_RUN else "wrote",
+                                 ", ".join(sorted(values)) or "nothing"))
+    for field in sorted(values):
+        print("    {:<26} {!r}".format(field, values[field]))
     for line in skipped:
         print("  not written: {}".format(line))
     if measured is not None:
@@ -739,8 +767,8 @@ def main():
         print("console NOT updated: {}".format(line))
 
     return {
-        "claimed": bool(values),
-        "record_updated": bool(values),
+        "claimed": bool(values) and not DRY_RUN,
+        "record_updated": bool(values) and not DRY_RUN,
         "console_updated": bool(done) and not problems,
         "fields_written": sorted(values),
         "fields_skipped": skipped,
@@ -748,8 +776,12 @@ def main():
         "console_problems": problems,
         "time_to_respond": measured,
         "claimed_by": who.get("email") or who.get("name"),
-        "message": ("claimed" if not problems else
-                    "claimed in Swimlane; console not fully updated"),
+        "dry_run": DRY_RUN,
+        "message": (
+            "DRY RUN - nothing written; set DRY_RUN = False to arm it"
+            if DRY_RUN else
+            "claimed" if not problems else
+            "claimed in Swimlane; console not fully updated"),
     }
 
 
