@@ -119,16 +119,18 @@ WANT_STATUS = _input("want_status", "IN_PROGRESS")
 #: in the schema, and the alert's availableActions lists only response
 #: actions. So they are tried, each one named with what it said - a call is
 #: two tenths of a second, which is a cheap way to find a name.
+#: What goes in TriggerActionInput.id.
+#:
+#: TriggerPayloadInput declares addToBlocklist, addToCase, analystVerdict,
+#: assignUser, note, status, ticketId - those are the ACTIONS, so the payload
+#: says what to do and the id is not an action name at all. It is the alert.
+#: That is why no action id ever worked: there was none to find.
+#:
+#: The alert id is tried first; the names remain in case this console does
+#: want one.
 STATUS_IDS = (
-    # state first: the raw data calls the alert's own value "state" with a
-    # "state_id" beside it, and reserves "status" for whether an operation
-    # succeeded - so a status action is as likely to be named for the wrong
-    # thing as the right one.
-    "S1/alert/updateState", "S1/alerts/updateState", "S1/alert/setState",
-    "S1/alert/state", "S1/alert/changeState", "updateState", "setState",
-    "S1/alert/updateStatus", "S1/alerts/updateStatus", "S1/alert/setStatus",
-    "S1/alert/status", "S1/alert/changeStatus", "S1/alert/update",
-    "S1/alerts/update", "updateStatus", "setStatus", "changeStatus",
+    "__ALERT_ID__",
+    "status", "S1/alert/updateStatus", "S1/alert/status", "updateStatus",
 )
 
 #: state -> state_id, as the raw data pairs them. The payload may want the
@@ -145,20 +147,18 @@ def payload_variants(fields):
     shapes are tried against ONE id that the console has already accepted,
     rather than every shape against every id.
     """
-    word = str(WANT_STATUS).upper()
-    number = STATE_IDS.get(word)
+    word = status_value(fields)
+    number = STATE_IDS.get(str(WANT_STATUS).upper())
     shapes = []
-    for key in ("state", "status", "stateId", "state_id", "newState",
-                "newStatus", "alertState", "alertStatus", "value"):
+    for key in ("status", "state", "stateId", "state_id", "newStatus",
+                "alertStatus", "value"):
         if fields and key not in fields:
             continue
         shapes.append({key: word})
-        if number is not None and ("id" in key.lower() or not fields):
+        if number is not None and "id" in key.lower():
             shapes.append({key: number})
     if not shapes:
-        shapes = [{"state": word}, {"status": word}]
-        if number is not None:
-            shapes.append({"state_id": number})
+        shapes = [{"status": word}]
     # Keep the order, drop repeats.
     seen, unique = set(), []
     for shape in shapes:
@@ -176,9 +176,61 @@ NEVER = ("quarantine", "kill", "isolate", "disconnect", "remediate",
 TYPE_QUERY = """
 query T($name: String!) { __type(name: $name) {
   name kind
-  inputFields { name type { kind name ofType { kind name } } }
+  enumValues { name }
+  inputFields { name type { kind name ofType { kind name ofType { kind name } } } }
 } }
 """
+
+
+def type_of(node):
+    """The named type under any NON_NULL / LIST wrapping."""
+    while isinstance(node, dict):
+        if node.get("name"):
+            return node["kind"], node["name"]
+        node = node.get("ofType")
+    return None, None
+
+
+_field_types = {}
+
+
+def enum_values(name):
+    """A type's enum values, if it is an enum."""
+    payload, problem = call(TYPE_QUERY, {"name": name},
+                            "reading {}".format(name))
+    if problem:
+        return []
+    info = (payload.get("data") or {}).get("__type") or {}
+    values = [v.get("name") for v in info.get("enumValues") or []]
+    if values:
+        say("  {} accepts: {}".format(name, ", ".join(values)))
+    return values
+
+
+def status_value(fields):
+    """What to put in payload.status, read from its own type.
+
+    status may be an enum, and an enum takes one of its own names and
+    nothing else - so the type is read and the wanted value matched against
+    it, rather than IN_PROGRESS being assumed to be the spelling.
+    """
+    kind, name = _field_types.get("status", (None, None))
+    if not name:
+        return WANT_STATUS
+    if kind != "ENUM":
+        say("  payload.status is a {} ({}), not an enum".format(kind, name))
+        return WANT_STATUS
+    values = enum_values(name)
+    if not values:
+        return WANT_STATUS
+    wanted = str(WANT_STATUS).replace("_", "").replace(" ", "").lower()
+    for value in values:
+        if value.replace("_", "").lower() == wanted:
+            say("  using the enum value {!r}".format(value))
+            return value
+    say("  {!r} is not one of {} - sending it anyway"
+        .format(WANT_STATUS, ", ".join(values)))
+    return WANT_STATUS
 
 STATUS_NOW = """
 query S($filters: [FilterInput!]) { alerts(filters: $filters, first: 1) {
@@ -206,7 +258,11 @@ def type_fields(name):
     if problem:
         return []
     info = (payload.get("data") or {}).get("__type") or {}
-    fields = [f.get("name") for f in info.get("inputFields") or []]
+    fields = []
+    for field in info.get("inputFields") or []:
+        fields.append(field.get("name"))
+        if name == "TriggerPayloadInput":
+            _field_types[field.get("name")] = type_of(field.get("type"))
     say("  {} declares: {}".format(name, ", ".join(fields) or "nothing"))
     return fields
 
@@ -240,27 +296,26 @@ def build_targets():
     shapes = []
 
     def filters_for(fields):
+        """Only shapes this type actually declares - an undeclared key is a
+        validation error, and an empty list is not something to index."""
         out = []
-        for key in ("ids", "id", "alertIds", "alertId", "includedIds",
-                    "selectedIds", "uuids"):
+        for key in ("ids", "id", "alertIds", "alertId", "scopeIds",
+                    "includedIds", "selectedIds", "uuids"):
             if fields and key not in fields:
                 continue
             out.append({key: [alert_id]} if key.endswith("s")
                        else {key: alert_id})
-        if not fields and not out:
-            out = [{"ids": [alert_id]}]
         return out
 
+    # Nothing at all is the first thing to try. The actions list carries the
+    # alert id itself, so a filter may be unnecessary - and these two types
+    # are not alert selectors anyway: ScopeSelectorInput takes scopeIds and
+    # a scopeType, which is an account or a site, not an alert.
+    shapes.append({})
     for body in filters_for(filter_fields):
         shapes.append({"filter": body})
     for body in filters_for(scope_fields):
         shapes.append({"scope": body})
-    # Both together, in case one selects and the other narrows.
-    if filter_fields and scope_fields:
-        shapes.append({"filter": filters_for(filter_fields)[0],
-                       "scope": filters_for(scope_fields)[0]})
-    if not shapes:
-        shapes = [{"filter": {"ids": [alert_id]}}]
     say("ways to target the alert: {}".format(json.dumps(shapes)))
     return shapes
 
@@ -284,8 +339,10 @@ mutation T($filter: OrFilterSelectionInput, $scope: ScopeSelectorInput,
 
 def send(action_id, body, label, target=None):
     """One trigger-action call, with a given way of pointing at the alert."""
-    variables = dict(target or {"filter": {"ids": [alert_id]}})
-    variables["actions"] = [{"id": action_id, "payload": body}]
+    variables = dict(target or {})
+    variables["actions"] = [
+        {"id": alert_id if action_id == "__ALERT_ID__" else action_id,
+         "payload": body}]
     query = TRIGGER_SCOPED if "scope" in variables else TRIGGER
     selected = TRIGGER_SCOPED_SELECTED if "scope" in variables else TRIGGER_SELECTED
     payload, problem = call(query, variables, label)
@@ -398,8 +455,14 @@ def main():
             "accepted_ids": found.get("accepted_ids"),
             "target": found.get("target"),
             "message": (
-                "status set with {!r}; put that id in FALLBACK_ACTION_IDS and "
-                "set CONSOLE_PUSH = 'full'".format(found["action_id"])
+                ("status set. The action's id is the ALERT id and the "
+                 "payload is {}{}".format(
+                     json.dumps(found.get("payload")),
+                     ", with {}".format(json.dumps(found["target"]))
+                     if found.get("target") else ", with no filter or scope"))
+                if found["action_id"] == "__ALERT_ID__" else
+                "status set with the action id {!r} and payload {}".format(
+                    found["action_id"], json.dumps(found.get("payload")))
                 if done else
                 "the note was written; no action id changed the state. "
                 "Accepted but did nothing: {}".format(
