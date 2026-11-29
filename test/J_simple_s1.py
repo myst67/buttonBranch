@@ -599,6 +599,11 @@ def harvest(document, keys, found=None, depth=0):
     return found
 
 
+#: The last raw record fetched, kept so the ids in it can be mined without
+#: asking the console for it twice.
+RAW_DOCUMENT = [None]
+
+
 def raw_state(label="raw data"):
     """state / state_id and their neighbours, as the Raw data tab has them."""
     plan = raw_plan()
@@ -616,6 +621,7 @@ def raw_state(label="raw data"):
             record = json.loads(record)
         except ValueError:
             pass
+    RAW_DOCUMENT[0] = record
     found = harvest(record, STATE_KEYS)
     if found:
         say("  {}: {}".format(label, ", ".join(
@@ -782,6 +788,68 @@ def reply_type(problem):
 # 403 naming itself. One call there settles what a dozen here could not.
 # ----------------------------------------------------------------------
 
+#: A SentinelOne id as the v2.1 REST API spells it: a long run of digits.
+#: The unified alert's own id is a UUID, and the REST API answered
+#:
+#:   filter: ids: 0: Not a valid Identifier.
+#:
+#: which is a 400, not a 403 - the endpoint is there and the token may call
+#: it. It is the identifier that is wrong, so the alert is searched for one
+#: of the other shape.
+def looks_numeric(value):
+    text = str(value).strip()
+    return text.isdigit() and 8 <= len(text) <= 24
+
+
+def harvest_ids(document):
+    """Every id-shaped value in the record, with where it was found."""
+    out = {}
+
+    def walk(node, path="", depth=0):
+        if depth > 12:
+            return
+        if isinstance(node, dict):
+            for key, value in node.items():
+                here = "{}.{}".format(path, key)
+                if isinstance(value, (dict, list)):
+                    walk(value, here, depth + 1)
+                elif (key.lower().endswith(("id", "uid"))
+                      and value not in (None, "", 0)):
+                    out.setdefault(here, value)
+        elif isinstance(node, list):
+            for index, item in enumerate(node[:20]):
+                walk(item, "{}[{}]".format(path, index), depth + 1)
+
+    walk(document)
+    return out
+
+
+def id_candidates():
+    """Numeric ids this alert carries, likeliest first."""
+    if RAW_DOCUMENT[0] is None:
+        raw_state("raw data for ids")
+    everything = harvest_ids(RAW_DOCUMENT[0])
+    numeric = {path: value for path, value in everything.items()
+               if looks_numeric(value)}
+    if numeric:
+        say("numeric ids on this alert: {}".format(", ".join(
+            "{}={}".format(p.lstrip("."), v) for p, v in sorted(numeric.items()))))
+    else:
+        say("the raw record carries no numeric id; only {}".format(
+            ", ".join(sorted(p.lstrip(".") for p in everything)) or "none"))
+
+    # An id named for the alert or the detection comes first.
+    def rank(item):
+        path = item[0].lower()
+        for position, word in enumerate(("alert", "detection", "event",
+                                         "finding", "threat")):
+            if word in path:
+                return position
+        return 9
+
+    return [str(value) for _, value in sorted(numeric.items(), key=rank)]
+
+
 #: Swimlane's wording -> the incidentStatus the REST API takes.
 INCIDENT_STATUS = {"NEW": "unresolved", "IN_PROGRESS": "in_progress",
                    "IN PROGRESS": "in_progress", "RESOLVED": "resolved",
@@ -792,41 +860,61 @@ REST_PATHS = ("/web/api/v2.1/cloud-detection/alerts/incident",
               "/web/api/v2.1/unifiedalerts/alerts/incident")
 
 
+def rest_once(path, some_id, wanted):
+    """One REST call, with everything it answered."""
+    url = console + path
+    body = {"filter": {"ids": [some_id]},
+            "data": {"incidentStatus": wanted}}
+    try:
+        response = requests.post(url, headers=HEADERS, timeout=TIMEOUT,
+                                 data=json.dumps(body))
+    except requests.RequestException as error:
+        say("  could not connect: {}".format(str(error)[:160]))
+        return {"path": path, "id": some_id, "error": str(error)[:160]}
+    text = (response.text or "")[:300]
+    entry = {"path": path, "id": some_id, "http": response.status_code,
+             "body": text}
+    try:
+        entry["affected"] = (response.json().get("data") or {}).get("affected")
+    except ValueError:
+        pass
+    say("  HTTP {} for id {}: {}".format(response.status_code, some_id, text))
+    return entry
+
+
 def rest_attempt():
-    """Set the status through REST, and report exactly what comes back."""
+    """Set the status through REST, trying the ids this alert actually has."""
     wanted = INCIDENT_STATUS.get(str(WANT_STATUS).upper())
     if not wanted:
         return None
-    body = {"filter": {"ids": [alert_id]},
-            "data": {"incidentStatus": wanted}}
     tried = []
+
+    # The alert's own id first - it is the one thing we know names it.
     for path in REST_PATHS:
-        url = console + path
         say("REST {} -> incidentStatus {!r}".format(path, wanted))
-        try:
-            response = requests.post(url, headers=HEADERS, timeout=TIMEOUT,
-                                     data=json.dumps(body))
-        except requests.RequestException as error:
-            say("  could not connect: {}".format(str(error)[:160]))
-            tried.append({"path": path, "error": str(error)[:160]})
-            continue
-        text = (response.text or "")[:400]
-        say("  HTTP {}: {}".format(response.status_code, text))
-        entry = {"path": path, "http": response.status_code, "body": text}
-        try:
-            affected = ((response.json().get("data") or {}).get("affected"))
-        except ValueError:
-            affected = None
-        if affected is not None:
-            entry["affected"] = affected
-            say("  affected: {}".format(affected))
+        entry = rest_once(path, alert_id, wanted)
         tried.append(entry)
-        if response.status_code in (401, 403):
+        if entry.get("affected"):
+            say("  REST changed the alert where GraphQL would not.")
+            return tried
+        if entry.get("http") in (401, 403):
             say("  the REST API names it: the token is not allowed to do "
                 "this. That is the answer for the GraphQL call too.")
-            break
-        if affected:
-            say("  REST changed the alert where GraphQL would not.")
+            return tried
+        if entry.get("http") == 400 and "Identifier" in str(entry.get("body")):
+            # The endpoint is there and the token may call it; the id is
+            # the wrong shape. Try the ones the alert carries.
+            say("  the endpoint wants a different identifier. Looking for "
+                "one on the alert.")
+            for candidate in id_candidates()[:6]:
+                if time.time() - START > DIAGNOSE_BUDGET + 15:
+                    break
+                entry = rest_once(path, candidate, wanted)
+                tried.append(entry)
+                if entry.get("affected"):
+                    say("  REST changed the alert, using id {}"
+                        .format(candidate))
+                    return tried
             break
     return tried
 
