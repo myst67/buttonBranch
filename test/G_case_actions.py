@@ -147,7 +147,24 @@ DEFAULT_ACTION = "claim"
 #: Where the claiming analyst's identity comes from, in order. "context" reads
 #: whichever of these Swimlane exposes for the user who pressed the button;
 #: "input" is the claimed_by input, which a playbook can set explicitly.
-CLAIMER = ("context", "input")
+CLAIMER = ("context", "input", "record")
+
+#: Record fields that may name the person who pressed the button, tried in
+#: order when CLAIMER reaches "record".
+#:
+#: This exists because Swimlane does not promise the acting user to a Python
+#: task and there is no record-field token for "whoever is clicking". What a
+#: record does carry is who last touched it, which a button press makes the
+#: presser - so where sw_context exposes nothing and the input cannot be
+#: bound to anything dynamic, this is the remaining honest source.
+#:
+#: It is last for a reason: on some builds the record is read before the
+#: press is written, so this names the PREVIOUS editor. The run prints which
+#: source it used, and a claim attributed to the wrong analyst is worse than
+#: one that stops - so check the dry run before relying on it.
+CLAIMER_RECORD_FIELDS = ("Last Updated By", "last-updated-by",
+                         "Modified By", "modified-by",
+                         "Last Modified By", "last-modified-by")
 
 #: Where on sw_context the acting user has been found, in order. The shape
 #: differs between builds, and some expose nothing at all - which is why the
@@ -376,18 +393,49 @@ def directory_user(swimlane, who):
     return None
 
 
-def claimer():
-    """Who is claiming this case, from the sources named in CLAIMER."""
+def record_user(record):
+    """The person a record says last touched it."""
+    if record is None:
+        return None
+    for candidate in CLAIMER_RECORD_FIELDS:
+        field = resolve(candidate)
+        if not field:
+            continue
+        value = stored(record, field)
+        if value in (None, ""):
+            continue
+        name = read_attr(value, USER_NAME_KEYS) if not isinstance(value, str) else None
+        email = read_attr(value, USER_EMAIL_KEYS) if not isinstance(value, str) else None
+        if isinstance(value, str):
+            name, email = value.strip(), (value.strip() if "@" in value else None)
+        if name or email:
+            print("acting user from the record's {!r}: {} <{}>"
+                  .format(field, name, email))
+            return {"name": name or email, "email": email, "id": None}
+    return None
+
+
+def claimer(record=None):
+    """Who is claiming this case, from the sources named in CLAIMER.
+
+    Every source is tried in order and the one used is printed, because an
+    action recorded against the wrong analyst is worse than one that stops
+    and says it could not tell.
+    """
     for source in CLAIMER:
+        found = None
         if source == "input" and claimed_by_input:
             text = str(claimed_by_input).strip()
-            return {"name": text, "email": text if "@" in text else None,
-                    "id": s1_user_id}
-        if source == "context":
+            print("acting user from the claimed_by input: {!r}".format(text))
+            found = {"name": text, "email": text if "@" in text else None,
+                     "id": s1_user_id}
+        elif source == "context":
             found = context_user()
-            if found:
-                found["id"] = found.get("id") or s1_user_id
-                return found
+        elif source == "record":
+            found = record_user(record)
+        if found:
+            found["id"] = found.get("id") or s1_user_id
+            return found
     return None
 
 
@@ -977,22 +1025,12 @@ def main():
               "DRY_RUN = False to arm it.")
         print("=" * 68)
     who = claimer()
-    if not who or not (who.get("email") or who.get("name")):
-        raise ValueError(
-            "Could not tell who is claiming. Bind the claimed_by input to the "
-            "acting user, or to a field holding their email - this build does "
-            "not expose the pressing user on sw_context.")
     print("action: {} - {}".format(action, PLAN))
-    print("acting as {} <{}>".format(who.get("name"), who.get("email")))
 
     swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
                         swimlane_user, swimlane_pwd, verify_ssl=False)
     app = swimlane.apps.get(name=app_name)
     learn_fields(app)
-
-    found_user = directory_user(swimlane, who)
-    if found_user is not None:
-        who["record"] = found_user
 
     record = find_record(app)
     if record is None:
@@ -1000,6 +1038,22 @@ def main():
             "No record found for record_id={!r} / {}={!r}. On a record button "
             "record_id should always be bound."
             .format(record_id, KEY_FIELD, alert_id))
+
+    # The record is loaded now, so the last source can be consulted.
+    if not who:
+        who = claimer(record)
+    if not who or not (who.get("email") or who.get("name")):
+        raise ValueError(
+            "Could not tell who is acting. This build exposes no user on "
+            "sw_context and no record field named one, so bind the "
+            "claimed_by input - a static service account is better than an "
+            "action attributed to nobody, and a per-user value is better "
+            "still if your button can supply one.")
+    print("acting as {} <{}>".format(who.get("name"), who.get("email")))
+
+    found_user = directory_user(swimlane, who)
+    if found_user is not None:
+        who["record"] = found_user
 
     if PLAN.get("needs_verdict") and not verdict:
         message = ("{} needs a verdict. Bind the verdict input to the Threat "
