@@ -65,10 +65,9 @@ from swimlane.core.search import EQ
 #: console actually has, which fields resolve, and what the response time
 #: would be, at no risk to either system.
 #:
-#: Set False once that press looks right. Until then the button is safe to
-#: press as often as you like, and every run says in its first line that it
-#: wrote nothing.
-DRY_RUN = True
+#: ARMED. A press now writes to the record and calls SentinelOne for real.
+#: Set back to True to go through every step and write nothing.
+DRY_RUN = False
 
 #: The application the record lives in.
 APP_NAME = "Test | SentinelOne Case Management Application"
@@ -270,6 +269,22 @@ TRIGGER_STATUS = {
                     "acknowledge", "status"),
     "CLOSED": ("close", "closed", "resolve", "resolved", "status"),
 }
+
+#: Action ids carrying any of these are NEVER triggered, however well they
+#: match.
+#:
+#: The ids are matched on substrings, which is what makes them findable
+#: without knowing this console's naming - and is exactly why this list
+#: exists: "close" matches closeAndQuarantine, "status" matches
+#: statusKillProcess. These are endpoint actions on a live EDR, and the cost
+#: of one wrong guess is a machine isolated or a process killed, against a
+#: saving of nothing at all. A blocked id is reported, so an action genuinely
+#: wanted can be allowed deliberately by taking its word out of this list.
+NEVER_TRIGGER = ("quarantine", "kill", "disconnect", "remediate", "rollback",
+                 "delete", "remove", "isolate", "shutdown", "reboot",
+                 "uninstall", "decommission", "network", "mitigate",
+                 "terminate", "block", "scan", "fetch", "upload", "execute",
+                 "run", "script")
 
 #: Print every action id the alert offers, with whether it is enabled. This
 #: is the list to pick from, and it is short.
@@ -908,15 +923,25 @@ def trigger_action(plan_key, who):
     offered = alert_actions()
     words = (TRIGGER_ASSIGN if plan_key == "assign"
              else TRIGGER_STATUS.get(plan_key) or ())
-    usable = [e for e in offered if not e.get("disabledReason")]
+    usable, refused = [], []
+    for entry in offered:
+        if entry.get("disabledReason"):
+            continue
+        hit = next((w for w in NEVER_TRIGGER if w in entry["id"].lower()), None)
+        (refused.append((entry["id"], hit)) if hit else usable.append(entry))
+    if refused:
+        print("  not triggering (NEVER_TRIGGER): {}".format(
+            ", ".join("{} [{}]".format(i, w) for i, w in refused)))
     chosen = next((e["id"] for e in usable
                    if any(w in e["id"].lower() for w in words)), None)
     if not chosen:
         blocked = [e["id"] for e in offered if e.get("disabledReason")]
         return None, (
-            "no enabled action on this alert matches {} - it offers {}{}"
+            "no enabled action on this alert matches {} - it offers {}{}{}"
             .format(plan_key, [e["id"] for e in usable] or "nothing",
-                    "; disabled: {}".format(blocked) if blocked else ""))
+                    "; disabled: {}".format(blocked) if blocked else "",
+                    "; refused as destructive: {}".format(
+                        [i for i, _ in refused]) if refused else ""))
 
     entry = {"id": chosen}
     if "payload" in names:
