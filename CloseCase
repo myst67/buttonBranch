@@ -406,9 +406,10 @@ def directory_user(swimlane, who):
         if found is not None:
             print("matched Swimlane user by {}: {!r}".format(key, value))
             return found
-    print("no Swimlane user matched {!r} / {!r}; the assignee will be written "
-          "as text, which is right for a text field and will store nothing "
-          "for a Users/Groups one."
+    print("NO Swimlane user matched {!r} / {!r}. The Users/Groups field is "
+          "left empty rather than being sent a string, which it would accept "
+          "and store nothing for; the text assignee field still gets the "
+          "email. Check the directory spelling of this user."
           .format(who.get("email"), who.get("name")))
     return None
 
@@ -1095,6 +1096,14 @@ def claim(app, record, who):
         # wants the email. Both exist on this application.
         if who.get("record") is not None:
             put("assignedTo", who["record"])
+        elif resolve(CLAIM_FIELDS["assignedTo"]):
+            # The field exists and there is no user record to put in it.
+            # Saying so beats leaving it quietly empty: it is the field the
+            # console and every report read to know who owns the case.
+            skipped.append(
+                "assignedTo (no Swimlane user matched {!r}; a Users/Groups "
+                "field stores nothing for a plain string, so it was not sent "
+                "one)".format(who.get("email") or who.get("name")))
         put("assignee", who.get("email") or who.get("name"))
         if who.get("name"):
             put("assigneeName", who["name"])
