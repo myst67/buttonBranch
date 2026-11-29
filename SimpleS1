@@ -855,19 +855,49 @@ INCIDENT_STATUS = {"NEW": "unresolved", "IN_PROGRESS": "in_progress",
                    "IN PROGRESS": "in_progress", "RESOLVED": "resolved",
                    "CLOSED": "resolved"}
 
-#: Endpoints that set an alert's incident status, likeliest first.
-REST_PATHS = ("/web/api/v2.1/cloud-detection/alerts/incident",
-              "/web/api/v2.1/unifiedalerts/alerts/incident")
+#: The v2.1 collections an alert might live in: where to look one up, and
+#: where to set its incident status.
+#:
+#: cloud-detection accepted every 19-digit id and answered affected 0, so
+#: the ids are the right shape and this alert is not one of its records.
+#: An EDR detection is a threat, which is a different collection with the
+#: same id shape - so the id is resolved with a read before anything is
+#: written, rather than firing writes at endpoints and hoping.
+REST_COLLECTIONS = (
+    ("threats", "/web/api/v2.1/threats",
+     "/web/api/v2.1/threats/incident"),
+    ("cloud-detection alerts", "/web/api/v2.1/cloud-detection/alerts",
+     "/web/api/v2.1/cloud-detection/alerts/incident"),
+)
+
+#: Fields worth printing off whatever is found, to confirm it is this alert.
+REST_SHOW = ("id", "incidentStatus", "analystVerdict", "createdAt",
+             "threatInfo", "alertInfo", "name")
+
+
+def rest_get(path, some_id):
+    """Look one id up in one collection."""
+    try:
+        response = requests.get(console + path, headers=HEADERS,
+                                timeout=TIMEOUT, params={"ids": some_id})
+    except requests.RequestException as error:
+        return None, str(error)[:160]
+    if response.status_code != 200:
+        return None, "HTTP {}: {}".format(response.status_code,
+                                          (response.text or "")[:160])
+    try:
+        return (response.json().get("data") or []), None
+    except ValueError:
+        return None, (response.text or "")[:160]
 
 
 def rest_once(path, some_id, wanted):
-    """One REST call, with everything it answered."""
-    url = console + path
+    """One write, with everything it answered."""
     body = {"filter": {"ids": [some_id]},
             "data": {"incidentStatus": wanted}}
     try:
-        response = requests.post(url, headers=HEADERS, timeout=TIMEOUT,
-                                 data=json.dumps(body))
+        response = requests.post(console + path, headers=HEADERS,
+                                 timeout=TIMEOUT, data=json.dumps(body))
     except requests.RequestException as error:
         say("  could not connect: {}".format(str(error)[:160]))
         return {"path": path, "id": some_id, "error": str(error)[:160]}
@@ -882,40 +912,62 @@ def rest_once(path, some_id, wanted):
     return entry
 
 
+def rest_resolve():
+    """Which collection holds this alert, and under which id.
+
+    A read settles it and changes nothing. affected 0 from a write says the
+    same thing but only after the write has been attempted, and it cannot
+    tell 'wrong id' from 'wrong collection'.
+    """
+    found = []
+    for candidate in id_candidates()[:8]:
+        for label, list_path, write_path in REST_COLLECTIONS:
+            if time.time() - START > DIAGNOSE_BUDGET + 25:
+                return found
+            records, problem = rest_get(list_path, candidate)
+            if problem:
+                say("  {} / {}: {}".format(label, candidate, problem))
+                continue
+            if not records:
+                say("  {} / {}: nothing".format(label, candidate))
+                continue
+            record = records[0] if isinstance(records, list) else records
+            summary = {k: record.get(k) for k in REST_SHOW
+                       if isinstance(record, dict) and k in record}
+            say("  FOUND in {} as {}: {}".format(
+                label, candidate, json.dumps(summary, default=str)[:300]))
+            found.append({"collection": label, "id": candidate,
+                          "write_path": write_path, "record": summary})
+    return found
+
+
 def rest_attempt():
-    """Set the status through REST, trying the ids this alert actually has."""
+    """Set the status through REST, against whatever actually holds it."""
     wanted = INCIDENT_STATUS.get(str(WANT_STATUS).upper())
     if not wanted:
         return None
-    tried = []
+    say("looking this alert up in the v2.1 collections")
+    resolved = rest_resolve()
+    tried = [{"resolved": resolved}]
+    if not resolved:
+        say("no v2.1 collection holds any of this alert's ids - it is a "
+            "unified alert and nothing else, so the REST API cannot reach it")
+        return tried
 
-    # The alert's own id first - it is the one thing we know names it.
-    for path in REST_PATHS:
-        say("REST {} -> incidentStatus {!r}".format(path, wanted))
-        entry = rest_once(path, alert_id, wanted)
+    for hit in resolved:
+        say("REST {} -> incidentStatus {!r} for {}".format(
+            hit["write_path"], wanted, hit["id"]))
+        entry = rest_once(hit["write_path"], hit["id"], wanted)
+        entry["collection"] = hit["collection"]
         tried.append(entry)
         if entry.get("affected"):
-            say("  REST changed the alert where GraphQL would not.")
+            say("  REST changed it, in {} as {}".format(
+                hit["collection"], hit["id"]))
             return tried
         if entry.get("http") in (401, 403):
-            say("  the REST API names it: the token is not allowed to do "
-                "this. That is the answer for the GraphQL call too.")
+            say("  the token is not allowed to write to {}"
+                .format(hit["collection"]))
             return tried
-        if entry.get("http") == 400 and "Identifier" in str(entry.get("body")):
-            # The endpoint is there and the token may call it; the id is
-            # the wrong shape. Try the ones the alert carries.
-            say("  the endpoint wants a different identifier. Looking for "
-                "one on the alert.")
-            for candidate in id_candidates()[:6]:
-                if time.time() - START > DIAGNOSE_BUDGET + 15:
-                    break
-                entry = rest_once(path, candidate, wanted)
-                tried.append(entry)
-                if entry.get("affected"):
-                    say("  REST changed the alert, using id {}"
-                        .format(candidate))
-                    return tried
-            break
     return tried
 
 
