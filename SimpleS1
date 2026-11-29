@@ -129,16 +129,18 @@ WANT_STATUS = _input("want_status", "IN_PROGRESS")
 
 #: What goes in TriggerActionInput.id.
 #:
-#: TriggerPayloadInput declares addToBlocklist, addToCase, analystVerdict,
-#: assignUser, note, status, ticketId - those are the ACTIONS, so the payload
-#: says what to do and the id is not an action name at all. It is the alert.
-#: That is why no action id ever worked: there was none to find.
+#: The console settled this: an id it does not know fails to deserialise -
 #:
-#: The alert id is tried first; the names remain in case this console does
-#: want one.
+#:   Value: [{id=01a2256f-..., payload={status={value=IN_PROGRESS}}}] could
+#:   not be parsed into an instance of java.util.List<...TriggerAction>
+#:
+#: - which is Jackson refusing to pick a subclass, so the id selects the
+#: action class. The alert id and the bare word 'status' both failed that
+#: way. 'S1/alert/updateStatus' parsed and ran, so it is a real action and
+#: goes first.
 STATUS_IDS = (
-    "__ALERT_ID__",
-    "status", "S1/alert/updateStatus", "S1/alert/status", "updateStatus",
+    "S1/alert/updateStatus",
+    "S1/alert/status", "S1/alert/setStatus", "updateStatus",
 )
 
 #: state -> state_id, as the raw data pairs them. A numeric field wants the
@@ -156,15 +158,27 @@ STATUS_KEYS = ("status", "state", "value", "newstatus", "alertstatus",
 NEVER = ("quarantine", "kill", "isolate", "disconnect", "remediate",
          "rollback", "delete", "remove", "mitigate", "terminate", "shutdown")
 
-#: fields as well as inputFields: the mutation returns an object, so what it
-#: gives back has to be read from the schema before it can be asked for.
+#: possibleTypes as well as fields: alertTriggerActions returns a union, so
+#: a plain selection reaches none of its members and __typename is all that
+#: comes back - which is how a run ends knowing only 'TriggerActionsError'
+#: and not what the error said.
 TYPE_QUERY = """
 query T($name: String!) { __type(name: $name) {
   name kind
   enumValues { name }
+  possibleTypes { name }
   fields { name type { kind name ofType { kind name ofType { kind name } } } }
   inputFields { name type { kind name ofType { kind name ofType { kind name } } } }
 } }
+"""
+
+#: What alertTriggerActions itself takes. An argument the console declares
+#: NonNull and the call leaves out is refused, and the refusal names the
+#: argument rather than the problem - so they are read instead of assumed.
+MUTATION_ARGS = """
+query M { __schema { mutationType { fields { name args {
+  name type { kind name ofType { kind name ofType { kind name ofType { kind name } } } }
+} } } } }
 """
 
 
@@ -182,8 +196,23 @@ def is_required(node):
     return isinstance(node, dict) and node.get("kind") == "NON_NULL"
 
 
+def gql_type(node):
+    """The type as it is written in a query: [TriggerActionInput!]!"""
+    if not isinstance(node, dict):
+        return "String"
+    kind = node.get("kind")
+    if kind == "NON_NULL":
+        return gql_type(node.get("ofType")) + "!"
+    if kind == "LIST":
+        return "[" + gql_type(node.get("ofType")) + "]"
+    return node.get("name") or "String"
+
+
 _types = {}
 _field_types = {}
+
+#: argument name -> (type node, required)
+ARGS = {}
 
 
 def describe(name):
@@ -197,6 +226,11 @@ def describe(name):
     return info
 
 
+def enum_values(name):
+    """A type's own spellings."""
+    return [v.get("name") for v in describe(name).get("enumValues") or []]
+
+
 def enum_match(values, wanted):
     """IN_PROGRESS against InProgress, IN PROGRESS, in_progress..."""
     target = str(wanted).replace("_", "").replace(" ", "").lower()
@@ -204,6 +238,18 @@ def enum_match(values, wanted):
         if str(value).replace("_", "").replace(" ", "").lower() == target:
             return value
     return None
+
+
+def enum_default(name, prefer=()):
+    """Something valid for an enum argument nobody asked about."""
+    values = enum_values(name)
+    if not values:
+        return None
+    for want in prefer:
+        for value in values:
+            if want in str(value).lower():
+                return value
+    return values[0]
 
 
 #: What goes in a required field that sits beside the status rather than
@@ -232,11 +278,10 @@ def scalar_for(type_name, field_name, wanted, carries=True):
 def build_input(name, wanted, trail=()):
     """The smallest value a type will accept, carrying `wanted` into it.
 
-    payload.status is not an enum - the console said INPUT_OBJECT
-    (AlertUpdateStatusInput) - so a bare string can never be right: GraphQL
-    answers 'Expected type Map but was String' and nothing is written. The
-    shape is read from the schema instead of guessed: every required field
-    is filled, and the field that names the status carries the value.
+    payload.status is not an enum but an input object - this console calls
+    it AlertUpdate_StatusInput and it declares `value Status!` - so a bare
+    string is refused before anything is written. The shape is read from the
+    schema instead of guessed.
     """
     if name in trail or len(trail) > 4:          # a type that contains itself
         return None
@@ -244,7 +289,7 @@ def build_input(name, wanted, trail=()):
     kind = info.get("kind")
 
     if kind == "ENUM":
-        values = [v.get("name") for v in info.get("enumValues") or []]
+        values = enum_values(name)
         say("  {} accepts: {}".format(name, ", ".join(values) or "nothing"))
         matched = enum_match(values, wanted)
         if matched:
@@ -319,40 +364,78 @@ def type_fields(name):
     return fields
 
 
-#: What to ask alertTriggerActions for. It returns TriggerActionsResult, an
-#: object - so a call without a selection set is refused outright, and a
-#: call with one gets back whatever that type says, which is the only place
-#: the console reports how many alerts it actually touched.
+#: What to ask alertTriggerActions for.
 RESULT_SELECTION = ["__typename"]
 
 
+def scalars_of(name):
+    """A type's own scalar fields, for a selection set."""
+    out = []
+    for field in describe(name).get("fields") or []:
+        kind, _ = type_of(field.get("type"))
+        if kind in ("SCALAR", "ENUM"):
+            out.append(field.get("name"))
+    return out
+
+
 def learn_result_shape():
-    """Read TriggerActionsResult so its own fields can be asked for."""
+    """Read TriggerActionsResult, members and all.
+
+    It is a union: the run that returned 'TriggerActionsError' said only
+    that, because __typename is the whole of what a selection without
+    fragments can reach. The members carry the message.
+    """
     info = describe("TriggerActionsResult")
-    names = []
-    for field in info.get("fields") or []:
-        fkind, _ = type_of(field.get("type"))
-        if fkind in ("SCALAR", "ENUM"):
-            names.append(field.get("name"))
-    if names:
-        say("  TriggerActionsResult returns: {}".format(", ".join(names)))
-        RESULT_SELECTION[0] = " ".join(["__typename"] + names)
+    parts = ["__typename"] + scalars_of("TriggerActionsResult")
+    for member in info.get("possibleTypes") or []:
+        name = member.get("name")
+        inner = []
+        for field in describe(name).get("fields") or []:
+            kind, ftype = type_of(field.get("type"))
+            if kind in ("SCALAR", "ENUM"):
+                inner.append(field.get("name"))
+            elif kind in ("OBJECT", "INTERFACE"):
+                nested = scalars_of(ftype)
+                if nested:
+                    inner.append("{} {{ {} }}".format(field.get("name"),
+                                                      " ".join(nested)))
+        if inner:
+            say("  {} carries: {}".format(name, ", ".join(inner)))
+            parts.append("... on {} {{ {} }}".format(name, " ".join(inner)))
+    RESULT_SELECTION[0] = " ".join(parts)
     return RESULT_SELECTION[0]
 
 
-def trigger_query(scoped, selected=True):
-    """The mutation, with or without a scope and with or without a selection."""
-    if scoped:
-        head = ("mutation T($filter: OrFilterSelectionInput, "
-                "$scope: ScopeSelectorInput, "
-                "$actions: [TriggerActionInput!]!)")
-        args = "filter: $filter, scope: $scope, actions: $actions"
-    else:
-        head = ("mutation T($filter: OrFilterSelectionInput, "
-                "$actions: [TriggerActionInput!]!)")
-        args = "filter: $filter, actions: $actions"
+def learn_mutation_args():
+    """What alertTriggerActions declares, so the call can satisfy it."""
+    payload, problem = call(MUTATION_ARGS, {}, "reading alertTriggerActions")
+    if problem:
+        return
+    fields = ((((payload.get("data") or {}).get("__schema") or {})
+               .get("mutationType") or {}).get("fields") or [])
+    for field in fields:
+        if field.get("name") != "alertTriggerActions":
+            continue
+        for arg in field.get("args") or []:
+            ARGS[arg.get("name")] = (arg.get("type"),
+                                     is_required(arg.get("type")))
+        say("  alertTriggerActions takes: {}".format(", ".join(
+            "{}: {}".format(n, gql_type(t[0])) for n, t in ARGS.items())))
+        return
+
+
+def trigger_query(names, selected=True):
+    """The mutation, written from the arguments actually being sent."""
+    decls, args = [], []
+    for name in names:
+        node = ARGS.get(name, (None, False))[0]
+        decls.append("${}: {}".format(name, gql_type(node) if node else
+                                      ("[TriggerActionInput!]!"
+                                       if name == "actions" else "String")))
+        args.append("{}: ${}".format(name, name))
     body = (" { %s }" % RESULT_SELECTION[0]) if selected else ""
-    return "%s {\n  alertTriggerActions(%s)%s\n}" % (head, args, body)
+    return "mutation T({}) {{\n  alertTriggerActions({}){}\n}}".format(
+        ", ".join(decls), ", ".join(args), body)
 
 
 STATUS_NOW = """
@@ -378,35 +461,80 @@ def status_now():
     return value
 
 
+def build_filter():
+    """A filter that names this one alert, built from the schema.
+
+    OrFilterSelectionInput declares only `or`, so the alert is named further
+    down - and the mutation acting on nothing is indistinguishable from the
+    mutation failing, which is what a call with no filter at all looked
+    like. The same fieldId / stringEqual shape the alerts query already
+    answers to is used, found by walking the type rather than assumed.
+    """
+    def walk(name, trail=()):
+        if not name or name in trail or len(trail) > 4:
+            return None
+        info = describe(name)
+        if info.get("kind") != "INPUT_OBJECT":
+            return None
+        declared = {f.get("name"): f for f in info.get("inputFields") or []}
+
+        if "fieldId" in declared:
+            leaf = {"fieldId": "id"}
+            for key in ("stringEqual", "stringIn", "equal", "in"):
+                if key not in declared:
+                    continue
+                kind, ftype = type_of(declared[key].get("type"))
+                if kind == "INPUT_OBJECT":
+                    inner = [f.get("name") for f in
+                             describe(ftype).get("inputFields") or []]
+                    if "value" in inner:
+                        leaf[key] = {"value": alert_id}
+                    elif "values" in inner:
+                        leaf[key] = {"values": [alert_id]}
+                    else:
+                        continue
+                else:
+                    leaf[key] = alert_id
+                return leaf
+            return None
+
+        for key in ("or", "and"):
+            if key not in declared:
+                continue
+            _, ftype = type_of(declared[key].get("type"))
+            inner = walk(ftype, trail + (name,))
+            if inner is not None:
+                return {key: [inner]}
+        return None
+
+    built = walk("OrFilterSelectionInput")
+    if built:
+        say("filter for this alert: {}".format(json.dumps(built)))
+    else:
+        say("no filter shape could be built from OrFilterSelectionInput")
+    return built
+
+
 def build_targets():
     """Ways to point the mutation at this alert, likeliest first."""
-    filter_fields = type_fields("OrFilterSelectionInput")
-    scope_fields = type_fields("ScopeSelectorInput")
     shapes = []
-
-    def filters_for(fields):
-        """Only shapes this type actually declares - an undeclared key is a
-        validation error, and an empty list is not something to index."""
-        out = []
-        for key in ("ids", "id", "alertIds", "alertId", "scopeIds",
-                    "includedIds", "selectedIds", "uuids"):
-            if fields and key not in fields:
-                continue
-            out.append({key: [alert_id]} if key.endswith("s")
-                       else {key: alert_id})
-        return out
-
-    # Nothing at all is the first thing to try. The actions list carries the
-    # alert id itself, so a filter may be unnecessary - and these two types
-    # are not alert selectors anyway: ScopeSelectorInput takes scopeIds and
-    # a scopeType, which is an account or a site, not an alert.
+    built = build_filter()
+    if built:
+        shapes.append({"filter": built})
     shapes.append({})
-    for body in filters_for(filter_fields):
-        shapes.append({"filter": body})
-    for body in filters_for(scope_fields):
-        shapes.append({"scope": body})
+    if "scope" in ARGS:
+        scope_type = enum_default("ScopeType", ("account", "site"))
+        scope = {"scopeIds": [alert_id]}
+        if scope_type:
+            scope["scopeType"] = scope_type
+        shapes.append({"scope": scope})
     say("ways to target the alert: {}".format(json.dumps(shapes)))
     return shapes
+
+
+#: What the last trigger call answered. It goes into the task's outputs so
+#: that a run can be read from the result alone, without the console log.
+LAST_REPLY = [None]
 
 
 def send(action_id, body, label, target=None):
@@ -415,23 +543,36 @@ def send(action_id, body, label, target=None):
     variables["actions"] = [
         {"id": alert_id if action_id == "__ALERT_ID__" else action_id,
          "payload": body}]
-    scoped = "scope" in variables
-    payload, problem = call(trigger_query(scoped), variables, label,
+
+    # Anything the console insists on that nobody asked for - viewType and
+    # the like. Left out, it refuses the call for the missing argument and
+    # says nothing about the action.
+    for name, (node, needed) in ARGS.items():
+        if not needed or name in variables:
+            continue
+        kind, tname = type_of(node)
+        value = enum_default(tname, ("alert",)) if kind == "ENUM" else None
+        if value is not None:
+            say("  filling the required {}: {!r}".format(name, value))
+            variables[name] = value
+
+    names = [n for n in variables if n in ARGS] or list(variables)
+    payload, problem = call(trigger_query(names), variables, label,
                             verbose=True)
     if problem and "must not have a sub selection" in str(problem).lower():
-        payload, problem = call(trigger_query(scoped, selected=False),
+        payload, problem = call(trigger_query(names, selected=False),
                                 variables, label + " (bare)", verbose=True)
+    if payload:
+        LAST_REPLY[0] = (payload.get("data") or {}).get("alertTriggerActions")
+    elif problem:
+        LAST_REPLY[0] = {"refused": str(problem)[:300]}
     return problem
 
 
 def try_status():
-    """Find the id the console accepts, then the payload that applies.
-
-    Two phases, because trying every payload against every id is dozens of
-    calls for no reason: an id the console does not have fails whatever is
-    in the payload, so the id is settled first with one shape.
-    """
+    """Find the id the console accepts, then the payload that applies."""
     before = status_now()
+    learn_mutation_args()
     learn_result_shape()
     fields = type_fields("TriggerPayloadInput")
     shapes = payload_variants(fields)
@@ -481,7 +622,7 @@ def try_status():
         break      # the id is right; the payload or the target is not
 
     return {"action_id": None, "accepted_ids": accepted,
-            "status_before": before}
+            "status_before": before, "last_reply": LAST_REPLY[0]}
 
 
 def main():
@@ -526,6 +667,7 @@ def main():
             "status_before": found.get("status_before"),
             "status_after": found.get("status_after"),
             "accepted_ids": found.get("accepted_ids"),
+            "last_reply": found.get("last_reply") or LAST_REPLY[0],
             "target": found.get("target"),
             "message": (
                 ("status set. The action's id is the ALERT id and the "
