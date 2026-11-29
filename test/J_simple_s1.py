@@ -769,6 +769,68 @@ def reply_type(problem):
     return (LAST_REPLY[0] or {}).get("__typename") or "nothing"
 
 
+# ----------------------------------------------------------------------
+# The REST API
+#
+# The GraphQL layer answers ActionsTriggered whatever happens: for a real
+# alert, for an alert id of all zeros, for every viewType. It reports no
+# count and no error, so it cannot say whether the write was refused or
+# simply dropped.
+#
+# The v2.1 REST API answers neither way. It returns {"data": {"affected":
+# N}} - an actual number - and a permissions failure comes back as a 401 or
+# 403 naming itself. One call there settles what a dozen here could not.
+# ----------------------------------------------------------------------
+
+#: Swimlane's wording -> the incidentStatus the REST API takes.
+INCIDENT_STATUS = {"NEW": "unresolved", "IN_PROGRESS": "in_progress",
+                   "IN PROGRESS": "in_progress", "RESOLVED": "resolved",
+                   "CLOSED": "resolved"}
+
+#: Endpoints that set an alert's incident status, likeliest first.
+REST_PATHS = ("/web/api/v2.1/cloud-detection/alerts/incident",
+              "/web/api/v2.1/unifiedalerts/alerts/incident")
+
+
+def rest_attempt():
+    """Set the status through REST, and report exactly what comes back."""
+    wanted = INCIDENT_STATUS.get(str(WANT_STATUS).upper())
+    if not wanted:
+        return None
+    body = {"filter": {"ids": [alert_id]},
+            "data": {"incidentStatus": wanted}}
+    tried = []
+    for path in REST_PATHS:
+        url = console + path
+        say("REST {} -> incidentStatus {!r}".format(path, wanted))
+        try:
+            response = requests.post(url, headers=HEADERS, timeout=TIMEOUT,
+                                     data=json.dumps(body))
+        except requests.RequestException as error:
+            say("  could not connect: {}".format(str(error)[:160]))
+            tried.append({"path": path, "error": str(error)[:160]})
+            continue
+        text = (response.text or "")[:400]
+        say("  HTTP {}: {}".format(response.status_code, text))
+        entry = {"path": path, "http": response.status_code, "body": text}
+        try:
+            affected = ((response.json().get("data") or {}).get("affected"))
+        except ValueError:
+            affected = None
+        if affected is not None:
+            entry["affected"] = affected
+            say("  affected: {}".format(affected))
+        tried.append(entry)
+        if response.status_code in (401, 403):
+            say("  the REST API names it: the token is not allowed to do "
+                "this. That is the answer for the GraphQL call too.")
+            break
+        if affected:
+            say("  REST changed the alert where GraphQL would not.")
+            break
+    return tried
+
+
 def count_selection(type_name):
     """A selection that says how many things a query returned."""
     fields = {f.get("name"): f for f in describe(type_name).get("fields") or []}
@@ -978,7 +1040,15 @@ def known_action_ids(body):
 def diagnose(action_id, body):
     """Everything worth knowing once the action has done nothing."""
     say("the action did nothing. Finding out what the reply was worth.")
-    report = {"filter_counts": filter_probe(),
+    rest = rest_attempt()
+    if any((entry.get("affected") or 0) > 0 for entry in rest or []):
+        say("re-reading after the REST call")
+        report_after = {"status": status_now(),
+                        "raw": raw_state("raw data after REST")}
+    else:
+        report_after = None
+    report = {"rest": rest, "after_rest": report_after,
+              "filter_counts": filter_probe(),
               "control": control_test(action_id, body),
               "view_types": view_types(action_id, body),
               "status_actions": known_action_ids(body)}
