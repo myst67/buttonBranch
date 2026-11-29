@@ -39,6 +39,31 @@ def flush():
         pass
 
 import requests
+
+#: Seconds any single HTTP call may take, including the Swimlane SDK's own.
+#:
+#: This is the one that matters. requests has NO default timeout, and the
+#: swimlane SDK does not set one - so a connect, an application fetch, a
+#: record fetch or a save against a server that does not answer blocks
+#: forever. No deadline in this script can help with that: the checks run
+#: BETWEEN calls, and a call that never returns never reaches the next
+#: check. That is a task that runs until something outside kills it.
+#:
+#: So a default is installed on requests itself, before the SDK is imported,
+#: which covers every call the SDK makes without needing a hook into it.
+HTTP_TIMEOUT = 25
+
+_requests_request = requests.Session.request
+
+
+def _request_with_timeout(self, method, url, **kwargs):
+    if kwargs.get("timeout") is None:
+        kwargs["timeout"] = HTTP_TIMEOUT
+    return _requests_request(self, method, url, **kwargs)
+
+
+requests.Session.request = _request_with_timeout
+
 from swimlane import Swimlane
 from swimlane.core.search import EQ
 
@@ -1754,8 +1779,16 @@ def main():
 
     print("timing:")
     step("connect to Swimlane")
-    swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
-                        swimlane_user, swimlane_pwd, verify_ssl=False)
+    try:
+        swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
+                            swimlane_user, swimlane_pwd, verify_ssl=False)
+    except requests.RequestException as error:
+        raise RuntimeError(
+            "could not reach Swimlane at {!r} within {}s: {}. Every call the "
+            "SDK makes now has that timeout, so this is a real connectivity "
+            "problem rather than a task left running."
+            .format(sw_context.config.get("InternalSwimlaneUrl"),
+                    HTTP_TIMEOUT, str(error)[:200]))
     step("fetch the application {!r}".format(app_name))
     app = swimlane.apps.get(name=app_name)
     learn_fields(app)
