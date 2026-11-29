@@ -230,13 +230,33 @@ STATUS_MUTATIONS = ("updateAlertStatus", "setAlertStatus", "changeAlertStatus",
 TRIGGER_MUTATIONS = ("alertTriggerActions", "triggerAlertActions",
                      "alertActions")
 
-#: Candidate action names inside TriggerActionInput, by what they do. The
-#: schema decides which exist; these are what to look for.
-TRIGGER_ASSIGN = ("assign", "ASSIGN", "assignTo", "ASSIGN_TO", "setAssignee")
+#: TriggerActionInput on this console is {id: ID!, payload: ...} - the action
+#: is NAMED BY AN ID, not by a field per action, and the payload carries its
+#: arguments. The valid ids are not in the schema: they are on each alert, in
+#: availableActions, which the sync already showed carrying
+#: 'S1/aiInvestigation/run'. So they are read per alert rather than guessed.
+#:
+#: Words that identify the action wanted, matched against those ids
+#: case-insensitively. The first id containing any of them wins.
+TRIGGER_ASSIGN = ("assign", "owner", "assignee")
 TRIGGER_STATUS = {
-    "IN_PROGRESS": ("inProgress", "IN_PROGRESS", "markInProgress", "setStatus"),
-    "CLOSED": ("close", "CLOSE", "closed", "CLOSED", "markClosed", "setStatus"),
+    "IN_PROGRESS": ("inprogress", "in_progress", "progress", "investigate",
+                    "acknowledge", "status"),
+    "CLOSED": ("close", "closed", "resolve", "resolved", "status"),
 }
+
+#: Print every action id the alert offers, with whether it is enabled. This
+#: is the list to pick from, and it is short.
+LIST_ALERT_ACTIONS = True
+
+#: The alert field holding them, and the keys inside each entry.
+ACTIONS_QUERY = """
+query AlertActions($filters: [FilterInput!]) {
+  alerts(filters: $filters, first: 1) {
+    edges { node { id availableActions { id disabledReason } } }
+  }
+}
+"""
 
 #: Write a note on the alert recording the action. This console does expose
 #: addAlertNote, with a signature that is known - so where the status and the
@@ -797,35 +817,88 @@ def describe_inputs():
     return _input_types
 
 
+_alert_actions = None
+
+
+def alert_actions():
+    """The action ids this alert offers, read from the alert itself.
+
+    TriggerActionInput names an action by id, and the ids are per alert - the
+    console decides which apply to this one and disables the rest. Guessing
+    them is pointless; they are right there on availableActions.
+    """
+    global _alert_actions
+    if _alert_actions is not None:
+        return _alert_actions
+    _alert_actions = []
+    if not alert_id:
+        return _alert_actions
+    try:
+        payload = post_graphql(
+            ACTIONS_QUERY,
+            {"filters": [{"fieldId": "id",
+                          "stringEqual": {"value": alert_id}}]})
+    except Exception as error:
+        print("could not read the alert's available actions ({})"
+              .format(str(error)[:160]))
+        return _alert_actions
+    edges = (((payload.get("data") or {}).get("alerts") or {})
+             .get("edges") or [])
+    for edge in edges:
+        node = edge.get("node") or {}
+        for entry in node.get("availableActions") or []:
+            if isinstance(entry, dict) and entry.get("id"):
+                _alert_actions.append(entry)
+    if LIST_ALERT_ACTIONS:
+        print("\nactions this alert offers:")
+        for entry in _alert_actions:
+            print("  {:<40} {}".format(
+                entry["id"],
+                "disabled: {}".format(entry["disabledReason"])
+                if entry.get("disabledReason") else "enabled"))
+        if not _alert_actions:
+            print("  none - the console offers no action on this alert, so "
+                  "its status and assignee cannot be changed from here.")
+    return _alert_actions
+
+
 def trigger_action(plan_key, who):
     """Push the change through alertTriggerActions, the only route here.
 
-    This console has no assignAlert and no updateAlertStatus: its one way to
-    change an alert is a list of actions. Which actions exist is in the
-    schema, so the input is built from the fields TriggerActionInput actually
-    declares rather than from a guess at their names.
+    The action is named by an id from the alert's own availableActions, and
+    the payload carries its arguments - so both halves come from the console
+    rather than from a guess, and a console offering no matching action says
+    which ids it did offer.
     """
     field = pick_mutation(TRIGGER_MUTATIONS)
     if not field:
         return None, "no trigger-action mutation either"
     declared = describe_inputs().get("TriggerActionInput") or {}
     names = {f.get("name") for f in declared.get("inputFields") or []}
-    if not names:
-        return None, ("TriggerActionInput could not be read, so the action "
-                      "cannot be built - its declaration is printed above")
+    if "id" not in names:
+        return None, ("TriggerActionInput declares {} - no id, so an action "
+                      "cannot be named".format(sorted(names) or "nothing"))
 
-    wanted = (TRIGGER_ASSIGN if plan_key == "assign"
-              else TRIGGER_STATUS.get(plan_key) or ())
-    chosen = next((name for name in wanted if name in names), None)
+    offered = alert_actions()
+    words = (TRIGGER_ASSIGN if plan_key == "assign"
+             else TRIGGER_STATUS.get(plan_key) or ())
+    usable = [e for e in offered if not e.get("disabledReason")]
+    chosen = next((e["id"] for e in usable
+                   if any(w in e["id"].lower() for w in words)), None)
     if not chosen:
-        return None, ("TriggerActionInput declares {} and none of them is a "
-                      "{} action; name the right one in TRIGGER_ASSIGN or "
-                      "TRIGGER_STATUS".format(sorted(names), plan_key))
+        blocked = [e["id"] for e in offered if e.get("disabledReason")]
+        return None, (
+            "no enabled action on this alert matches {} - it offers {}{}"
+            .format(plan_key, [e["id"] for e in usable] or "nothing",
+                    "; disabled: {}".format(blocked) if blocked else ""))
 
-    action_input = {chosen: (who.get("id") or who.get("email")
-                             if plan_key == "assign" else plan_key)}
+    entry = {"id": chosen}
+    if "payload" in names:
+        entry["payload"] = (
+            {"assignee": who.get("id") or who.get("email")}
+            if plan_key == "assign" else {"status": plan_key})
     values = {"filter": {"ids": [alert_id]}, "ids": [alert_id],
-              "alertIds": [alert_id], "actions": [action_input]}
+              "alertIds": [alert_id], "actions": [entry]}
     name, problem = call_mutation(field, values)
     if name:
         return "{} via {}".format(chosen, name), None
@@ -970,8 +1043,54 @@ def elapsed(start, end):
     return round(seconds / divisor, 2)
 
 
+#: Ask SentinelOne when the alert arrived, if the record does not say.
+#:
+#: Time to respond is the gap between the alert arriving and someone picking
+#: it up, so without the first half there is no figure and no SLA. Depending
+#: on a Swimlane field for it means one missing field silently costs the
+#: whole measurement - and the console knows the answer, for the price of one
+#: query. The record is still preferred: it is free, and it is what the rest
+#: of the reporting is built on.
+OPENED_FROM_CONSOLE = True
+
+#: Which of the alert's timestamps counts as "arrived", in order.
+CONSOLE_OPENED_FIELDS = ("createdAt", "detectedAt", "firstSeenAt")
+
+OPENED_QUERY = """
+query AlertOpened($filters: [FilterInput!]) {
+  alerts(filters: $filters, first: 1) {
+    edges { node { id createdAt detectedAt firstSeenAt } }
+  }
+}
+"""
+
+
+def console_opened_at():
+    """When SentinelOne says the alert arrived."""
+    if not (OPENED_FROM_CONSOLE and alert_id):
+        return None
+    try:
+        payload = post_graphql(
+            OPENED_QUERY,
+            {"filters": [{"fieldId": "id",
+                          "stringEqual": {"value": alert_id}}]})
+    except Exception as error:
+        print("could not ask the console when the alert arrived ({})"
+              .format(str(error)[:160]))
+        return None
+    edges = (((payload.get("data") or {}).get("alerts") or {})
+             .get("edges") or [])
+    node = (edges[0].get("node") or {}) if edges else {}
+    for key in CONSOLE_OPENED_FIELDS:
+        if node.get(key):
+            print("opened time from the console's {}: {}"
+                  .format(key, node[key]))
+            return node[key]
+    return None
+
+
 def opened_at(record):
-    """When the alert arrived, from the first of OPENED_FROM that is set."""
+    """When the alert arrived - from the record, else from the console."""
     for candidate in OPENED_FROM:
         field = resolve(candidate)
         if not field:
@@ -979,7 +1098,10 @@ def opened_at(record):
         value = stored(record, field)
         if value:
             return value
-    return None
+    tried = ", ".join(repr(c) for c in OPENED_FROM[:4])
+    print("no opened time on the record (tried {} and others); asking the "
+          "console instead.".format(tried))
+    return console_opened_at()
 
 
 # ======================================================================
