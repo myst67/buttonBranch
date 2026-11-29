@@ -77,7 +77,11 @@ FIELD_MAP = {
     "severity": ("alert-severity", "Alert Severity"),
     "classification": ("alert-classification", "Alert Classification"),
     "confidenceLevel": ("confidence-level", "Confidence Level"),
-    "externalId": "External ID",
+    # The application's External ID field is keyed uid, so uid is tried
+    # first; the display name and the other spellings stay as fallbacks so
+    # the same script still works against an app that was not renamed.
+    "externalId": ("uid", "external-id", "External ID", "externalId",
+                   "External Id"),
     "storylineId": "StoryLine ID",
     "attackSurfaces": "Attack Surfaces",
     "dataSources": "Data Sources",
@@ -477,10 +481,20 @@ TIME_TO_RESPOND_FROM = None
 #: on this tenant - the file is described under process.file instead, which is
 #: what the flattener reads into the process* keys.
 FALLBACKS = {
+    # externalId is null on this console's alerts; the uid is what the
+    # application's External ID field is meant to hold, so it is taken from
+    # the alert, then from the raw record, then from finding_info.
+    "externalId": ("externalId", "uid", "rawUid", "findingUid",
+                   "analyticsUid"),
     "fileName": ("fileName", "processFileName"),
     "fileHash": ("fileHash", "processSha256", "processSha1", "processMd5"),
     "filePath": ("processFilePath",),
 }
+
+#: Keys that exist to feed FALLBACKS rather than to be written anywhere.
+#: Without this they are listed as unmapped on every run, which reads as
+#: something missing when it is the opposite.
+SOURCES_ONLY = {"uid", "rawUid", "findingUid", "analyticsUid"}
 
 #: Keys whose value is an ISO timestamp and must reach Swimlane as a datetime.
 DATE_KEYS = {"detectedAt", "createdAt", "updatedAt", "firstSeenAt", "lastSeenAt",
@@ -1594,10 +1608,24 @@ def flatten(node):
         "attackSurfaces", "dataSources", "labels", "detectedAt", "createdAt",
         "updatedAt", "firstSeenAt", "lastSeenAt", "noteExists", "fileHash",
         "fileName", "exclusionHash", "ticketId", "result", "attackPathExists",
-        "availableActionIds", "aiInvestigationStatus", "primaryIndicatorType")}
+        "availableActionIds", "aiInvestigationStatus", "primaryIndicatorType",
+        "uid")}
+
+    # The uid, which is what the External ID field is for. The unified alert
+    # carries externalId and it is often null; the raw OCSF record carries a
+    # uid on the record itself and again under finding_info. All three are
+    # read so the field is filled from whichever one this console populates.
+    raw_record = node.get("rawData")
+    raw_record = raw_record if isinstance(raw_record, dict) else {}
+    finding = raw_record.get("finding_info")
+    finding = finding if isinstance(finding, dict) else {}
+    flat_uid = first_present(raw_record, "uid", "id")
+    flat_finding_uid = first_present(finding, "uid", "id")
 
     # Searched over the whole node, so a console that nests MITRE under
     # indicators and one that puts it at the top level both work.
+    flat.update({"rawUid": flat_uid, "findingUid": flat_finding_uid})
+
     flat.update(mitre_values(node))
 
     flat.update({
@@ -2157,7 +2185,8 @@ def describe(alerts, app):
     if names:
         missing = [(k, v) for k, v in FIELD_MAP.items()
                    if resolve_field(v) not in names]
-        unmapped = [k for k, _ in populated if k not in FIELD_MAP]
+        unmapped = [k for k, _ in populated
+                    if k not in FIELD_MAP and k not in SOURCES_ONLY]
         print("\n=== mapping check ===")
         if missing:
             print("  FIELD_MAP points at fields the app does not have:")
