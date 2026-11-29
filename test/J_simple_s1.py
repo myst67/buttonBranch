@@ -172,7 +172,8 @@ STATUS_KEYS = ("status", "state", "value", "newstatus", "alertstatus",
 #: Never tried, whatever they match: these are endpoint actions on a live
 #: EDR and finding a name is not a reason to run one.
 NEVER = ("quarantine", "kill", "isolate", "disconnect", "remediate",
-         "rollback", "delete", "remove", "mitigate", "terminate", "shutdown")
+         "rollback", "delete", "remove", "mitigate", "terminate", "shutdown",
+         "blocklist", "exclusion", "network")
 
 #: possibleTypes as well as fields: alertTriggerActions returns a union, so
 #: a plain selection reaches none of its members and __typename is all that
@@ -733,6 +734,140 @@ def send(action_id, body, label, target=None):
     return problem
 
 
+# ----------------------------------------------------------------------
+# Diagnosis
+#
+# The console answered ActionsTriggered and then wrote nothing: not the
+# status, not the raw record, not even updatedAt. So ActionsTriggered does
+# not mean the alert was found, and possibly does not mean anything at all.
+# These three checks say what it is worth, and none of them can touch a
+# real alert.
+# ----------------------------------------------------------------------
+
+#: An alert id that cannot exist. Every probe is pointed here, so a call
+#: that does turn out to work changes nothing.
+NOWHERE = "00000000-0000-0000-0000-000000000000"
+
+#: How long diagnosis may take. It runs only after the action has already
+#: failed to do anything, and a probe is about a tenth of a second.
+DIAGNOSE_BUDGET = float(_input("diagnose_budget", 15))
+
+
+def filter_for(some_id):
+    """The working filter shape, pointed at a given id."""
+    built = build_filter()
+    if not built:
+        return None
+    text = json.dumps(built).replace(alert_id, some_id)
+    return json.loads(text)
+
+
+def reply_type(problem):
+    """What the last call answered, as one short word."""
+    if problem:
+        return "refused"
+    return (LAST_REPLY[0] or {}).get("__typename") or "nothing"
+
+
+def control_test(action_id, body):
+    """Does the console answer differently for an alert that cannot exist?
+
+    If a filter naming nothing gets the same ActionsTriggered, then the
+    reply is not evidence that our alert was found - and the filter has
+    never been verified, only accepted.
+    """
+    nowhere = filter_for(NOWHERE)
+    if not nowhere:
+        return None
+    problem = send(action_id, body, "control: an alert that cannot exist",
+                   {"filter": nowhere})
+    answer = reply_type(problem)
+    say("  control answered {!r}".format(answer))
+    return answer
+
+
+def view_types(action_id, body):
+    """Try the viewType the mutation offers but nobody has been sending.
+
+    alertTriggerActions declares viewType: ViewType. It is not required, so
+    the call is accepted without it - but what the filter is evaluated
+    against may well depend on it, and a filter evaluated against the wrong
+    view matches nothing while still being valid.
+    """
+    if "viewType" not in ARGS:
+        return []
+    tried = []
+    real = filter_for(alert_id)
+    for value in enum_values("ViewType"):
+        if time.time() - START > DIAGNOSE_BUDGET + 20:
+            break
+        problem = send(action_id, body, "viewType {}".format(value),
+                       {"filter": real, "viewType": value})
+        tried.append({"viewType": value, "answered": reply_type(problem)})
+    return tried
+
+
+def known_action_ids():
+    """Which action names this console actually registers.
+
+    An id it does not know fails to deserialise - 'could not be parsed into
+    an instance of ...TriggerAction' - and an id it knows does not. That
+    makes the parse error an exact oracle for whether a name exists, and the
+    payload's own field names say what the names are likely to be.
+
+    Every probe is pointed at NOWHERE, so a name that turns out to be real
+    cannot do anything to a real alert.
+    """
+    nowhere = filter_for(NOWHERE)
+    if not nowhere:
+        return []
+    candidates = []
+    ordered = sorted(_field_types or {"status": None},
+                     key=lambda f: 0 if f == "status" else 1)
+    for field in ordered:
+        if any(w in field.lower() for w in NEVER):
+            continue
+        capital = field[:1].upper() + field[1:]
+        for name in ("S1/alert/" + field,
+                     "S1/alert/update" + capital,
+                     "S1/alert/set" + capital,
+                     "S1/alerts/update" + capital):
+            if name not in candidates:
+                candidates.append(name)
+
+    found = []
+    for name in candidates:
+        if time.time() - START > DIAGNOSE_BUDGET:
+            say("  stopped probing at {} names (diagnose_budget)"
+                .format(len(found)))
+            break
+        if any(w in name.lower() for w in NEVER):
+            continue
+        problem = send(name, {}, "  does {} exist".format(name),
+                       {"filter": nowhere})
+        if problem and "could not be parsed" in str(problem):
+            continue                       # the console has no such action
+        found.append({"id": name, "answered": reply_type(problem)})
+        say("  {} EXISTS ({})".format(name, found[-1]["answered"]))
+    return found
+
+
+def diagnose(action_id, body):
+    """Everything worth knowing once the action has done nothing."""
+    say("the action did nothing. Finding out what the reply was worth.")
+    report = {"control": control_test(action_id, body),
+              "view_types": view_types(action_id, body),
+              "registered_actions": known_action_ids()}
+    if report["control"] == "ActionsTriggered":
+        say("ActionsTriggered comes back for an alert that cannot exist, so "
+            "it does not mean the alert was found.")
+    elif report["control"]:
+        say("an impossible alert answers {!r} and ours answers "
+            "ActionsTriggered, so the filter IS matching our alert."
+            .format(report["control"]))
+    return report
+
+
 def try_status():
     """Find the id the console accepts, then the payload that applies."""
     before = status_now()
@@ -814,7 +949,8 @@ def try_status():
             return {"action_id": None, "accepted_ids": accepted,
                     "status_before": before, "last_reply": reply,
                     "target": targets[0], "payload": shapes[0],
-                    "raw_before": raw_before, "raw_after": raw_after[0]}
+                    "raw_before": raw_before, "raw_after": raw_after[0],
+                    "diagnosis": diagnose(action_id, shapes[0])}
 
         # The id is one the console has. Now the two things that could still
         # be wrong: what the payload says, and what the call is pointed at.
@@ -886,6 +1022,7 @@ def main():
             "last_reply": found.get("last_reply") or LAST_REPLY[0],
             "raw_before": found.get("raw_before"),
             "raw_after": found.get("raw_after"),
+            "diagnosis": found.get("diagnosis"),
             "target": found.get("target"),
             "message": (
                 ("status set. The action's id is the ALERT id and the "
