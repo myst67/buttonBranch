@@ -769,6 +769,126 @@ def reply_type(problem):
     return (LAST_REPLY[0] or {}).get("__typename") or "nothing"
 
 
+def count_selection(type_name):
+    """A selection that says how many things a query returned."""
+    fields = {f.get("name"): f for f in describe(type_name).get("fields") or []}
+    parts = []
+    for key in ("totalCount", "total", "count"):
+        if key in fields and type_of(fields[key].get("type"))[0] == "SCALAR":
+            parts.append(key)
+            break
+    if "edges" in fields:
+        _, edge_type = type_of(fields["edges"].get("type"))
+        edge = {f.get("name"): f for f in describe(edge_type).get("fields") or []}
+        if "node" in edge:
+            _, node_type = type_of(edge["node"].get("type"))
+            names = [f.get("name") for f in describe(node_type).get("fields") or []]
+            if "id" in names:
+                parts.append("edges { node { id } }")
+    return " ".join(parts)
+
+
+def count_in(data):
+    """How many records a reply carries, and their ids."""
+    ids, totals = [], []
+
+    def walk(node, depth=0):
+        if depth > 8:
+            return
+        if isinstance(node, list):
+            for item in node:
+                walk(item, depth + 1)
+        elif isinstance(node, dict):
+            for key, value in node.items():
+                if key == "id" and isinstance(value, str):
+                    ids.append(value)
+                elif (key in ("totalCount", "total", "count")
+                      and isinstance(value, int)):
+                    totals.append(value)
+                walk(value, depth + 1)
+
+    walk(data)
+    return (totals[0] if totals else None), ids
+
+
+def filter_probe():
+    """Send the mutation's own filter to a query, and count the answer.
+
+    The control showed ActionsTriggered comes back for an alert that cannot
+    exist, so nothing so far shows the filter matches anything. Any root
+    query taking the same OrFilterSelectionInput can be counted, and a count
+    is not an opinion: if our filter returns the alert there, the filter is
+    right and the fault is elsewhere; if it returns nothing, the mutation has
+    been acting on an empty selection all along.
+    """
+    payload, problem = call(ROOT_QUERY, {}, "reading the root queries")
+    if problem:
+        return None
+    roots = ((payload.get("data") or {}).get("__type") or {}).get("fields") or []
+    results = []
+
+    for field in roots:
+        if time.time() - START > DIAGNOSE_BUDGET + 10:
+            break
+        wanted = None
+        for argument in field.get("args") or []:
+            if type_of(argument.get("type"))[1] == "OrFilterSelectionInput":
+                wanted = argument
+                break
+        if not wanted:
+            continue
+        kind, type_name = type_of(field.get("type"))
+        if kind not in ("OBJECT", "INTERFACE") or not type_name:
+            continue
+        inner = count_selection(type_name)
+        if not inner:
+            continue
+
+        declared = ["$filter: OrFilterSelectionInput"]
+        passed = ["{}: $filter".format(wanted.get("name"))]
+        variables = {}
+        skip = False
+        for argument in field.get("args") or []:
+            if argument is wanted or not is_required(argument.get("type")):
+                continue
+            kind, tname = type_of(argument.get("type"))
+            value = enum_default(tname, ("alert",)) if kind == "ENUM" else None
+            if value is None:
+                skip = True                 # a required argument we cannot fill
+                break
+            variables[argument["name"]] = value
+            declared.append("${}: {}".format(argument["name"],
+                                             gql_type(argument.get("type"))))
+            passed.append("{}: ${}".format(argument["name"], argument["name"]))
+        if skip:
+            continue
+
+        query = "query F({}) {{ {}({}) {{ {} }} }}".format(
+            ", ".join(declared), field["name"], ", ".join(passed), inner)
+
+        for label, some_id in (("our alert", alert_id),
+                               ("an impossible alert", NOWHERE)):
+            variables["filter"] = filter_for(some_id)
+            answer, refused = call(query, variables,
+                                   "{} through {}".format(label, field["name"]))
+            if refused:
+                results.append({"query": field["name"], "for": label,
+                                "refused": str(refused)[:200]})
+                break
+            total, ids = count_in(answer.get("data"))
+            matched = alert_id in ids
+            say("  {} through {}: total={} ids={} {}".format(
+                label, field["name"], total, len(ids),
+                "- OURS IS THERE" if matched else ""))
+            results.append({"query": field["name"], "for": label,
+                            "total": total, "returned": len(ids),
+                            "matched_our_alert": matched})
+    if not results:
+        say("no root query takes OrFilterSelectionInput, so the filter "
+            "cannot be checked against a count on this console")
+    return results
+
+
 def control_test(action_id, body):
     """Does the console answer differently for an alert that cannot exist?
 
@@ -807,16 +927,19 @@ def view_types(action_id, body):
     return tried
 
 
-def known_action_ids():
-    """Which action names this console actually registers.
+def known_action_ids(body):
+    """Which action names accept a status payload.
 
-    An id it does not know fails to deserialise - 'could not be parsed into
-    an instance of ...TriggerAction' - and an id it knows does not. That
-    makes the parse error an exact oracle for whether a name exists, and the
-    payload's own field names say what the names are likely to be.
+    The first version of this probed with an empty payload and reported that
+    every name exists, which is wrong and worth saying plainly: an empty
+    payload validates against every action, so the probe tested nothing. The
+    parse error only appears when the payload carries a field the named
+    action does not take - which is why the alert id failed earlier and
+    S1/alert/updateStatus did not.
 
-    Every probe is pointed at NOWHERE, so a name that turns out to be real
-    cannot do anything to a real alert.
+    So the real payload is sent, and the question it answers is the useful
+    one: which names accept a status. Every probe is pointed at NOWHERE, so
+    a name that turns out to be real cannot touch a real alert.
     """
     nowhere = filter_for(NOWHERE)
     if not nowhere:
@@ -843,7 +966,7 @@ def known_action_ids():
             break
         if any(w in name.lower() for w in NEVER):
             continue
-        problem = send(name, {}, "  does {} exist".format(name),
+        problem = send(name, body, "  does {} take a status".format(name),
                        {"filter": nowhere})
         if problem and "could not be parsed" in str(problem):
             continue                       # the console has no such action
@@ -855,9 +978,10 @@ def known_action_ids():
 def diagnose(action_id, body):
     """Everything worth knowing once the action has done nothing."""
     say("the action did nothing. Finding out what the reply was worth.")
-    report = {"control": control_test(action_id, body),
+    report = {"filter_counts": filter_probe(),
+              "control": control_test(action_id, body),
               "view_types": view_types(action_id, body),
-              "registered_actions": known_action_ids()}
+              "status_actions": known_action_ids(body)}
     if report["control"] == "ActionsTriggered":
         say("ActionsTriggered comes back for an alert that cannot exist, so "
             "it does not mean the alert was found.")
