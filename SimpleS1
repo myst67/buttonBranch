@@ -1,22 +1,30 @@
-"""Update one SentinelOne alert's incident status.
+"""Update one SentinelOne alert - both documented ways, in one run.
 
-This alert is a STAR cloud detection - Detection Product STAR, attack
-surface IDENTITY, data source Microsoft 365 - not an EDR threat. That is
-why /threats/incident answered affected 0 with no error: the call was
-right and the record is not in that collection. Cloud detections have
-their own:
+Nothing this tenant exposes has moved an alert yet, and the two remaining
+candidates fail differently, so both are tried and both are reported.
 
-  POST <console>/web/api/v2.1/cloud-detection/alerts/incident
-  Authorization: ApiToken <token>
-  {"filter": {"ids": ["<uid>"]},
-   "data": {"incidentStatus": "in_progress"}}
+  1. cloud-detection
+     POST <console>/web/api/v2.1/cloud-detection/alerts/incident
+     Authorization: ApiToken <token>
+     {"filter": {"ids": ["<uid>"]}, "data": {"incidentStatus": "in_progress"}}
 
-The id is the alert's uid - the numeric one, 2623080953075730618, not the
-unified alert's UUID. Sending the UUID earlier got "Not a valid
-Identifier", which was the endpoint being right and the id being wrong.
+     Answers with a count. The id is the alert's uid, the numeric one -
+     the UUID earned "Not a valid Identifier" from this endpoint.
 
-Nothing here needs the Ingest URL, a Bearer token or a gzipped document.
-It is the console, the token already bound, and one POST.
+  2. the Alert Ingestion API
+     POST <ingest url>/v1/alerts
+     Authorization: Bearer <token>      not ApiToken
+     S1-Scope: <accountId>:<siteId>
+     Content-Encoding: gzip
+     <gzipped OCSF document>
+
+     activity_id 2 is Update and finding_info.uid says which finding. The
+     gateway answers 202 as soon as it takes the request, before Unified
+     Alert Management has seen it, and UAM drops a document it dislikes in
+     silence - so 202 is not success and the alert is read back.
+
+The alert's state is read before and after, so whichever one works is
+visible rather than argued about.
 
 ----------------------------------------------------------------------
 Inputs
@@ -24,13 +32,18 @@ Inputs
   sentinelone_api_token  required   the console token
   s1_console_url         required   https://usea1-optiv.sentinelone.net
   uid                    preferred  the record's UID field
-  alert_id               optional   used to look the uid up if uid is blank
+  alert_id               optional   used to look up the uid and the record
   want_status            optional   in_progress | unresolved | resolved
-  analyst_verdict        optional   true_positive | false_positive |
-                                    suspicious | undefined
+  analyst_verdict        optional   true_positive | false_positive | ...
+  ingest_url             optional   the Ingest URL; the console host is
+                                    tried when this is blank
+  ingest_token           optional   Bearer token; the console token if left
+  s1_scope               optional   accountId:siteId; read off the record
 ----------------------------------------------------------------------
 """
 
+import gzip
+import io
 import json
 import sys
 import time
@@ -55,7 +68,7 @@ def _input(name, default=None):
 
 
 def clean(value):
-    """An input Swimlane never filled in arrives as its placeholder."""
+    """An input nobody filled in arrives as its placeholder, not as empty."""
     text = str(value or "").strip()
     if text.lower() in ("text value", "first item, second item", "none",
                         "null", ""):
@@ -68,12 +81,15 @@ console = str(_input("s1_console_url", "")).rstrip("/")
 uid = clean(_input("uid"))
 alert_id = clean(_input("alert_id"))
 verdict = clean(_input("analyst_verdict"))
+ingest_token = clean(_input("ingest_token")) or token
+ingest_url = (clean(_input("ingest_url")) or console).rstrip("/")
 
-#: unresolved, in_progress, resolved - the words, never the numbers. The
-#: console answered '"2" is not a valid choice' to the number.
 STATUSES = {"NEW": "unresolved", "UNRESOLVED": "unresolved",
             "IN PROGRESS": "in_progress", "IN_PROGRESS": "in_progress",
             "CLOSED": "resolved", "RESOLVED": "resolved"}
+STATES = {"unresolved": ("New", 1), "in_progress": ("In Progress", 2),
+          "resolved": ("Resolved", 3)}
+
 wanted = clean(_input("want_status") or _input("want_state")) or "in_progress"
 wanted = STATUSES.get(wanted.upper(), wanted)
 
@@ -82,50 +98,72 @@ GRAPHQL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console)
 HEADERS = {"Content-Type": "application/json",
            "Authorization": "ApiToken {}".format(token)}
 
-RAW = "query R($id: ID!) { alert(id: $id) { rawData } }"
+ALERT_Q = """
+query A($f: [FilterInput!]) { alerts(filters: $f, first: 1) { edges { node {
+  id name status updatedAt
+} } } }
+"""
+RAW_Q = "query R($id: ID!) { alert(id: $id) { rawData } }"
 
 
-def uid_from_alert():
-    """The uid, if only the UUID was passed."""
-    if not alert_id:
-        return None
-    say("looking the uid up from alert {}".format(alert_id))
+def ask(query, variables, label):
     try:
-        response = requests.post(
-            GRAPHQL, headers=HEADERS, timeout=TIMEOUT,
-            data=json.dumps({"query": RAW, "variables": {"id": alert_id}}))
+        response = requests.post(GRAPHQL, headers=HEADERS, timeout=TIMEOUT,
+                                 data=json.dumps({"query": query,
+                                                  "variables": variables}))
         body = response.json()
     except (requests.RequestException, ValueError) as error:
-        say("  could not read it: {}".format(str(error)[:160]))
+        say("{}: {}".format(label, str(error)[:160]))
         return None
     if body.get("errors"):
-        say("  {}".format("; ".join(str(e.get("message"))
-                                    for e in body["errors"])[:200]))
+        say("{}: {}".format(label, "; ".join(
+            str(e.get("message")) for e in body["errors"])[:200]))
         return None
-    record = ((body.get("data") or {}).get("alert") or {}).get("rawData")
-    if isinstance(record, str):
-        try:
-            record = json.loads(record)
-        except ValueError:
-            return None
-    found = ((record or {}).get("finding_info") or {}).get("uid")
-    say("  uid is {!r}".format(found))
-    return found
+    return body.get("data")
 
 
-def call(path, data, label):
-    """One POST to the alerts collection."""
-    url = console + path
-    body = {"filter": {"ids": [uid]}, "data": data}
-    say("{}: POST {}".format(label, url))
+def look():
+    """The alert and its raw record."""
+    node, record = {}, {}
+    if alert_id:
+        data = ask(ALERT_Q, {"f": [{"fieldId": "id",
+                                    "stringEqual": {"value": alert_id}}]},
+                   "reading the alert") or {}
+        edges = ((data.get("alerts") or {}).get("edges") or [])
+        node = (edges[0].get("node") or {}) if edges else {}
+
+        data = ask(RAW_Q, {"id": alert_id}, "reading the raw record") or {}
+        record = (data.get("alert") or {}).get("rawData")
+        if isinstance(record, str):
+            try:
+                record = json.loads(record)
+            except ValueError:
+                record = {}
+    return node, (record if isinstance(record, dict) else {})
+
+
+def state_of(node, record):
+    return {"state": record.get("state"), "state_id": record.get("state_id"),
+            "status": node.get("status"), "updatedAt": node.get("updatedAt")}
+
+
+# ----------------------------------------------------------------------
+# 1. cloud-detection
+# ----------------------------------------------------------------------
+
+def cloud_detection():
+    """The REST call that answers with a count."""
+    url = "{}{}/incident".format(console, ALERTS)
+    body = {"filter": {"ids": [uid]}, "data": {"incidentStatus": wanted}}
+    say("cloud-detection: POST {}".format(url))
     say("  {}".format(json.dumps(body)))
     try:
         response = requests.post(url, headers=HEADERS, timeout=TIMEOUT,
                                  data=json.dumps(body))
     except requests.RequestException as error:
-        say("  could not reach it: {}".format(str(error)[:200]))
-        return {"error": str(error)[:200]}
-    text = (response.text or "")[:300]
+        say("  could not reach it: {}".format(str(error)[:160]))
+        return {"error": str(error)[:160]}
+    text = (response.text or "")[:250]
     say("  HTTP {} {}".format(response.status_code, text))
     out = {"http": response.status_code, "body": text}
     try:
@@ -135,26 +173,95 @@ def call(path, data, label):
     return out
 
 
-def current():
-    """What the alert's incident status is now."""
+# ----------------------------------------------------------------------
+# 2. the Alert Ingestion API
+# ----------------------------------------------------------------------
+
+def find_id(document, word):
+    """The first id-shaped value whose path mentions `word`."""
+    out = []
+
+    def walk(node, path="", depth=0):
+        if depth > 10 or out:
+            return
+        if isinstance(node, list):
+            for item in node[:20]:
+                walk(item, path, depth + 1)
+        elif isinstance(node, dict):
+            for key, value in node.items():
+                here = "{}.{}".format(path, key).lower()
+                if isinstance(value, (dict, list)):
+                    walk(value, "{}.{}".format(path, key), depth + 1)
+                elif str(value).strip() and word in here and "id" in key.lower():
+                    out.append(str(value))
+                    return
+
+    walk(document)
+    return out[0] if out else None
+
+
+def ocsf_update(record, name):
+    """The alert's own record, marked as an update with the new state."""
+    state, state_id = STATES.get(wanted, (wanted, None))
+    body = json.loads(json.dumps(record)) if record else {}
+    body["activity_id"] = 2
+    body["type_uid"] = 9960200102
+    body["type_name"] = "S1 Security Alert: Update"
+    body["state"] = state
+    if state_id is not None:
+        body["state_id"] = state_id
+
+    finding = body.setdefault("finding_info", {})
+    finding["uid"] = uid
+    finding.setdefault("title", name or "Alert {}".format(uid))
+    body.setdefault("class_uid", 99602001)
+    body.setdefault("class_name", "S1 Security Alert")
+    body.setdefault("category_uid", 2)
+    metadata = body.setdefault("metadata", {})
+    metadata.setdefault("version", "1.1.0")
+    metadata.setdefault("extension", {"name": "s1", "uid": "998",
+                                      "version": "0.1.0"})
+    # The documentation is explicit: the current epoch in milliseconds, not
+    # the detection time the record came with.
+    now = int(time.time() * 1000)
+    body["time"] = now
+    metadata["logged_time"] = now
+    metadata["modified_time"] = now
+    return body
+
+
+def ingest(record, name):
+    """POST /v1/alerts, gzipped, exactly as the documentation shows."""
+    scope = clean(_input("s1_scope"))
+    if not scope:
+        account = find_id(record, "account")
+        site = find_id(record, "site")
+        scope = "{}:{}".format(account, site) if account and site else account
+
+    headers = {"Authorization": "Bearer {}".format(ingest_token),
+               "Content-Type": "application/json",
+               "Content-Encoding": "gzip"}
+    if scope:
+        headers["S1-Scope"] = scope
+
+    buffer = io.BytesIO()
+    with gzip.GzipFile(fileobj=buffer, mode="wb") as zipped:
+        zipped.write(json.dumps(ocsf_update(record, name)).encode("utf-8"))
+
+    url = "{}/v1/alerts".format(ingest_url)
+    say("ingest: POST {} (scope {}, {} bytes gzipped)".format(
+        url, scope or "none", len(buffer.getvalue())))
     try:
-        response = requests.get(console + ALERTS, headers=HEADERS,
-                                timeout=TIMEOUT, params={"ids": uid})
-        records = (response.json().get("data") or [])
-    except (requests.RequestException, ValueError) as error:
-        say("reading it back: {}".format(str(error)[:160]))
-        return None
-    if not records:
-        say("reading it back: the alerts collection has no {}".format(uid))
-        return None
-    record = records[0]
-    info = record.get("alertInfo") or record
-    state = {"incidentStatus": info.get("incidentStatus"),
-             "analystVerdict": info.get("analystVerdict"),
-             "name": info.get("alertName") or info.get("name")}
-    say("  it is {!r} / {!r}".format(state["incidentStatus"],
-                                     state["analystVerdict"]))
-    return state
+        response = requests.post(url, headers=headers, timeout=TIMEOUT,
+                                 data=buffer.getvalue())
+    except requests.RequestException as error:
+        say("  could not reach it: {}".format(str(error)[:160]))
+        say("  the console shows the real Ingest URL - pass it as ingest_url")
+        return {"url": url, "scope": scope, "error": str(error)[:160]}
+    text = (response.text or "")[:250]
+    say("  HTTP {} {}".format(response.status_code, text))
+    return {"url": url, "scope": scope, "http": response.status_code,
+            "body": text}
 
 
 def main():
@@ -162,37 +269,49 @@ def main():
     if not token or not console:
         return {"ok": False, "message": "missing sentinelone_api_token or "
                                         "s1_console_url"}
+
+    node, record = look()
     if not uid:
-        uid = uid_from_alert()
+        uid = ((record.get("finding_info") or {}).get("uid")
+               or record.get("uid"))
     if not uid:
         return {"ok": False,
                 "message": "no uid. Bind the record's UID field to the uid "
-                           "input - it is the numeric id the alerts API "
-                           "takes, not the unified alert's UUID."}
+                           "input, or alert_id so it can be looked up."}
 
-    before = current()
-    result = {"uid": uid, "before": before, "wanted": wanted}
+    before = state_of(node, record)
+    say("{!r}: state {!r} ({}), uid {!r}, wanted {!r}".format(
+        node.get("name"), before["state"], before["state_id"], uid, wanted))
 
-    status = call("{}/incident".format(ALERTS),
-                  {"incidentStatus": wanted}, "incident status")
-    result["incident"] = status
-
+    result = {"uid": uid, "wanted": wanted, "before": before}
+    result["cloud_detection"] = cloud_detection()
     if verdict:
-        result["verdict"] = call("{}/analyst-verdict".format(ALERTS),
-                                 {"analystVerdict": verdict}, "analyst verdict")
+        say("analyst verdict is set separately and is not tried here; the "
+            "incident status is the question")
+    result["ingest"] = ingest(record, node.get("name"))
 
-    after = current()
+    say("waiting 10s, then reading the alert back")
+    time.sleep(10)
+    node, record = look()
+    after = state_of(node, record)
+    say("now: state {!r} ({}), updatedAt {}".format(
+        after["state"], after["state_id"], after["updatedAt"]))
+
     result["after"] = after
-    result["changed"] = bool(before and after and before != after)
-    result["ok"] = bool(status.get("affected"))
+    result["changed"] = after != before
+    result["ok"] = bool(result["changed"])
+    if result["changed"]:
+        which = ("cloud-detection"
+                 if result["cloud_detection"].get("affected")
+                 else "the ingest API")
+        result["message"] = "the alert changed - {} did it".format(which)
+    else:
+        result["message"] = (
+            "neither worked. cloud-detection: {}; ingest: {}".format(
+                result["cloud_detection"].get("affected",
+                                              result["cloud_detection"]),
+                result["ingest"].get("http", result["ingest"].get("error"))))
     result["seconds"] = round(time.time() - START, 1)
-    result["message"] = (
-        "incident status set to {!r}".format(wanted)
-        if status.get("affected") else
-        "affected 0 - the alerts collection has no record under this uid"
-        if status.get("http") == 200 else
-        "the console refused it: {}".format(status.get("body")
-                                            or status.get("error")))
     say(result["message"])
     return result
 
