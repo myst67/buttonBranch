@@ -1374,6 +1374,43 @@ MITRE_TECHNIQUE_KEYS = ("techniques", "technique", "attackTechniques",
                         "mitreTechniques")
 MITRE_NAME_KEYS = ("name", "title", "value", "techniqueName", "displayName")
 
+#: Keys holding the ATT&CK id - T1082, TA0007 - which is the stable half of
+#: the pair. A name gets reworded between ATT&CK versions; an id does not.
+MITRE_UID_KEYS = ("uid", "id", "externalId", "techniqueId", "tacticId")
+
+#: How each tactic or technique is written out:
+#:
+#:   "uid name"  T1082 System Information Discovery   (default)
+#:   "name"      System Information Discovery
+#:   "uid"       T1082
+#:
+#: "uid name" reads well and still sorts and groups by the id. Use "uid" alone
+#: where these feed a report that groups on exact values, since one id can
+#: carry two spellings of its name across ATT&CK versions and would then
+#: split into two rows.
+MITRE_LABEL = "uid name"
+
+#: Alert keys whose value is written as a LIST rather than one joined string.
+#:
+#: A Swimlane text field takes a string, and several values go in joined by
+#: commas - which is what a text field can hold and reads perfectly well. A
+#: multi-select, or any field that renders values as tags, takes a list and
+#: shows one chip per entry.
+#:
+#: So the field type decides this, not the data. Put a key here only once its
+#: field is a list-shaped field; sending a list to a text field, or a joined
+#: string to a multi-select, is how a field ends up empty. The run reports
+#: which fields it could read options for, and that is the tell.
+#:
+#: A single-select dropdown is the wrong type for either of these: it holds
+#: one value where an alert routinely has several, and it stores nothing at
+#: all for an option it does not already carry - and ATT&CK has fourteen
+#: tactics and several hundred techniques, with more each release.
+LIST_FIELDS = set()
+
+#: Separator for the joined form, used for every key not in LIST_FIELDS.
+LIST_SEPARATOR = ", "
+
 #: Set False once the MITRE fields are mapped, to stop printing where they
 #: were found. Until then it is the only way to see which shape this console
 #: uses without reading the whole raw dump.
@@ -1406,16 +1443,40 @@ def harvest(node, wanted, prefix="", found=None):
     return found
 
 
+def mitre_label(entry):
+    """One tactic or technique as a single string, per MITRE_LABEL."""
+    def pick(keys):
+        for key in keys:
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip(), key
+            if isinstance(value, (int, float)):
+                return str(value), key
+        return None, None
+
+    name, name_key = pick(MITRE_NAME_KEYS)
+    uid, uid_key = pick(MITRE_UID_KEYS)
+    if MITRE_LABEL == "uid" and uid:
+        return uid, uid_key
+    if MITRE_LABEL == "name" and name:
+        return name, name_key
+    if uid and name:
+        # Not "T1082 T1082" when the name already leads with the id.
+        return (name if name.startswith(uid) else
+                "{} {}".format(uid, name)), name_key
+    return (uid or name), (uid_key or name_key)
+
+
 def readable(value, path):
     """The display strings inside a MITRE entry, with where each came from."""
     if isinstance(value, str):
         if value.strip():
             yield value.strip(), path
     elif isinstance(value, dict):
-        for key in MITRE_NAME_KEYS:
-            if isinstance(value.get(key), str) and value[key].strip():
-                yield value[key].strip(), "{}.{}".format(path, key)
-                return
+        label, key = mitre_label(value)
+        if label:
+            yield label, "{}.{}".format(path, key)
+            return
         # No recognised name key: fall through to whatever is nested inside,
         # so a wrapper object does not hide the values it holds.
         for key in sorted(value):
@@ -1438,16 +1499,22 @@ def mitre_values(node):
             # variations of the same path.
             MITRE_PATHS.setdefault(
                 re.sub(r"\[\d+\]", "[]", where), set()).add(node.get("id"))
+    # Sorted and de-duplicated: an alert's attacks array repeats a tactic
+    # once per technique under it, so Discovery would otherwise appear four
+    # times in a field meant to list it once.
     names = lambda pairs: sorted({text for text, _ in pairs})
     tactic_names, technique_names = names(tactics), names(techniques)
     combined = []
     if tactic_names:
-        combined.append("Tactics: " + ", ".join(tactic_names))
+        combined.append("Tactics: " + LIST_SEPARATOR.join(tactic_names))
     if technique_names:
-        combined.append("Techniques: " + ", ".join(technique_names))
+        combined.append("Techniques: " + LIST_SEPARATOR.join(technique_names))
     return {
-        "mitreTactics": ", ".join(tactic_names) or None,
-        "mitreTechniques": ", ".join(technique_names) or None,
+        # Kept as lists. as_text joins them for a text field; a key named in
+        # LIST_FIELDS is passed through as a list for a multi-select instead,
+        # so the field type is the only thing that has to change.
+        "mitreTactics": tactic_names or None,
+        "mitreTechniques": technique_names or None,
         "mitre": " | ".join(combined) or None,
     }
 
@@ -1850,10 +1917,18 @@ def to_datetime(value):
     return None
 
 
-def as_text(value):
-    """Anything Swimlane cannot take as-is, rendered readably."""
+def as_text(value, key=None):
+    """Anything Swimlane cannot take as-is, rendered readably.
+
+    A list is joined for a text field and left alone for a list-shaped one,
+    because those are the two shapes Swimlane accepts and sending the wrong
+    one stores nothing.
+    """
     if isinstance(value, (list, tuple)):
-        return ", ".join(str(v) for v in value if v is not None)
+        kept = [v for v in value if v is not None]
+        if key in LIST_FIELDS:
+            return [str(v) for v in kept] or None
+        return LIST_SEPARATOR.join(str(v) for v in kept)
     if isinstance(value, dict):
         return json.dumps(value)
     return value
@@ -2441,7 +2516,7 @@ def payload_for(flat, field_names):
             UNRESOLVED_FIELDS[key] = mapping
             continue
         raw = flat.get(key)
-        value = to_datetime(raw) if key in DATE_KEYS else as_text(raw)
+        value = to_datetime(raw) if key in DATE_KEYS else as_text(raw, key)
         value = for_selection(key, value, field)
         if value is not None:
             values[field] = value
@@ -2755,7 +2830,7 @@ def trace_selections(flat, values):
         mapping = FIELD_MAP.get(key)
         field = resolve_field(mapping)
         raw = flat.get(key)
-        mapped = for_selection(key, as_text(raw), field)
+        mapped = for_selection(key, as_text(raw, key), field)
         options = SELECTION_OPTIONS.get(field)
         resolved_ok = field in KNOWN_NAMES
         print("  {}".format(key))
