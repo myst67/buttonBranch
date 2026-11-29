@@ -132,6 +132,20 @@ query F($filters: [FilterInput!]) { alerts(filters: $filters, first: 1) {
 } }
 """
 
+#: availableActions came back holding one response action, while the console
+#: plainly changes status from a dropdown - so the list depends on something.
+#: viewType is an argument on alertTriggerActions, which makes it the thing
+#: most likely to decide which actions are in scope. The enum is read and the
+#: alert re-asked under each of its values: schema-driven, not guesswork, and
+#: a value that reveals a new action id has answered the whole question.
+FACTS_BY_VIEW = """
+query FV($filters: [FilterInput!], $viewType: ViewType) {
+  alerts(filters: $filters, first: 1, viewType: $viewType) {
+    edges { node { id availableActions { id disabledReason } } }
+  }
+}
+"""
+
 
 def type_name(node):
     if not isinstance(node, dict):
@@ -203,6 +217,37 @@ def main():
             print("  advertises no actions at all")
     report["status_before"] = node.get("status")
 
+    print("\n=== actions by viewType ===")
+    views = []
+    payload, problem = post(TYPE, {"name": "ViewType"})
+    if not problem and (payload.get("data") or {}).get("__type"):
+        views = [v.get("name") for v in
+                 payload["data"]["__type"].get("enumValues") or []]
+    if not views:
+        print("  ViewType has no enum values to try")
+    seen_ids = {e.get("id") for e in node.get("availableActions") or []}
+    for view in views:
+        payload, problem = post(FACTS_BY_VIEW, {
+            "filters": [{"fieldId": "id", "stringEqual": {"value": alert_id}}],
+            "viewType": view})
+        if problem:
+            print("  {:<22} {}".format(view, problem[:90]))
+            continue
+        edges = (((payload.get("data") or {}).get("alerts") or {})
+                 .get("edges") or [])
+        found = ((edges[0].get("node") or {}).get("availableActions") or []
+                 if edges else [])
+        ids = [e.get("id") for e in found]
+        fresh = [i for i in ids if i not in seen_ids]
+        seen_ids.update(ids)
+        print("  {:<22} {}{}".format(
+            view, ids or "no actions",
+            "   <- NEW: {}".format(fresh) if fresh else ""))
+    report["action_ids_seen"] = sorted(i for i in seen_ids if i)
+    if len(report["action_ids_seen"]) > 1:
+        print("  more than one action id exists; the status one may be among "
+              "them - add it to CANDIDATES and re-run in write mode.")
+
     if probe != "write":
         print("\nread-only probe: nothing was tried. Re-run with probe = "
               "'write' against a test alert to find the id.")
@@ -219,7 +264,13 @@ def main():
     action_fields = set(declared.get("TriggerActionInput") or [])
     print("\n=== trying ids ===")
     worked, failed = {}, {}
+    discovered = [i for i in report.get("action_ids_seen") or []
+                  if not any(w in i.lower() for w in NEVER)]
     for kind, ids in CANDIDATES.items():
+        # Anything the console advertised, under any viewType, is tried first:
+        # an id it named itself beats one this file guessed.
+        ids = [i for i in discovered
+               if kind[:6] in i.lower() or "status" in i.lower()] + list(ids)
         if kind == "assign" and not ASSIGN_TO:
             print("  skipping assign: no assign_to input, so a success would "
                   "prove nothing")

@@ -369,6 +369,24 @@ CONSOLE_PUSH = "note"
 #: where a timeout is not.
 CONSOLE_BUDGET_SECONDS = 25
 
+#: Seconds from the START of the script after which no console call is made.
+#:
+#: CONSOLE_BUDGET_SECONDS only started counting once the console work began,
+#: which is no help when the time went on the Swimlane SDK before that - and
+#: the SDK is not fast: a connect, an application fetch, a user-directory
+#: lookup and a record fetch, before a single thing is written. This is the
+#: whole-task clock, so the console is skipped when there is no time left
+#: rather than when it has used its own share.
+TASK_DEADLINE_SECONDS = 18
+
+#: When the script started, for that deadline.
+STARTED_AT = time.time()
+
+#: Look the acting user up in the directory. Each lookup is a round trip and
+#: a miss costs up to three; turn it off if the Users/Groups assignee is not
+#: wanted, and the text assignee field still gets the email.
+LOOKUP_USER = True
+
 #: Retries per call. Low on purpose: a button cannot afford three backoffs.
 MAX_ATTEMPTS = 2
 BACKOFF_SECONDS = 1
@@ -499,7 +517,11 @@ def directory_user(swimlane, who):
     that type, this record is what fills it; where it is text, the lookup
     costs one call and the email is written as before.
     """
-    if not RESOLVE_SWIMLANE_USER:
+    if not (RESOLVE_SWIMLANE_USER and LOOKUP_USER):
+        return None
+    if out_of_time():
+        print("skipping the user-directory lookup: {:.1f}s already gone"
+              .format(elapsed_total()))
         return None
     users = getattr(swimlane, "users", None)
     if users is None:
@@ -1100,8 +1122,19 @@ def console_note(who, facts=None):
 _console_started = None
 
 
+def elapsed_total():
+    return time.time() - STARTED_AT
+
+
+def out_of_time():
+    """True once the whole task has used the time it can afford."""
+    return bool(TASK_DEADLINE_SECONDS) and elapsed_total() > TASK_DEADLINE_SECONDS
+
+
 def over_budget():
-    """True once the console has had its share of the task's time."""
+    """True once there is no time left, by either clock."""
+    if out_of_time():
+        return True
     if _console_started is None or not CONSOLE_BUDGET_SECONDS:
         return False
     return (time.time() - _console_started) > CONSOLE_BUDGET_SECONDS
@@ -1117,6 +1150,13 @@ def tell_console(who, facts=None):
 
     ids = {"alertId": alert_id, "alertIds": [alert_id], "id": alert_id,
            "ids": [alert_id], "alertIdList": [alert_id]}
+
+    if out_of_time():
+        return done, [
+            "the console was not called: {:.1f}s had already gone on Swimlane "
+            "and the task's {}s was spent. The record is written; raise "
+            "TASK_DEADLINE_SECONDS if the task itself allows longer."
+            .format(elapsed_total(), TASK_DEADLINE_SECONDS)]
 
     if CONSOLE_PUSH != "full":
         # Straight to the note: it is the one write this console reliably
@@ -1553,8 +1593,10 @@ def main():
     if _console_started:
         print("console calls took {:.1f}s".format(time.time() - _console_started))
 
+    print("total: {:.1f}s".format(elapsed_total()))
     return {
         "action": action,
+        "seconds": round(elapsed_total(), 1),
         "claimed": bool(values) and not DRY_RUN,
         "record_updated": bool(values) and not DRY_RUN,
         "console_updated": bool(done) and not problems,
