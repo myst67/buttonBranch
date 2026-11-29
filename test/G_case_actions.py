@@ -46,8 +46,22 @@ Outputs: claimed, record_updated, console_updated, time_to_respond, message.
 """
 
 import json
+import sys
 import time
 from datetime import datetime, timezone
+
+
+def flush():
+    """Push stdout out now.
+
+    A killed task takes its buffer with it, so a line that was printed but
+    not flushed was never going to be read - which is why the timing lines
+    added to chase this timeout have never once been seen.
+    """
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
 
 import requests
 from swimlane import Swimlane
@@ -482,6 +496,7 @@ _known = {"swimlane_user", "swimlane_pwd", "sentinelone_api_token",
           "claim_status", "verdict", "notes", "assign_to", "user"}
 _given = sorted(k for k in (getattr(sw_context, "inputs", None) or {}))
 print("inputs given: {}".format(", ".join(_given) or "none"))
+flush()
 _unused = [k for k in _given if k not in _known]
 if _unused:
     print("inputs this script never reads (check the spelling): {}"
@@ -494,6 +509,7 @@ if not record_id:
 
 API_URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console_url)
 print("POST {}".format(API_URL))
+flush()
 if API_URL.count("/web/api/") > 1:
     raise ValueError(
         "The API path appears twice in {!r}. s1_console_url takes the "
@@ -1192,9 +1208,12 @@ def step(label):
         taken = now - began
         STEPS.append((name, round(taken, 2)))
         print("  [{:>6.2f}s] {}".format(taken, name))
+    if label:
+        print("  ...      {}".format(label))
     _last_step[0] = (label, now) if label else None
     if not label:
         print("  [{:>6.2f}s] TOTAL".format(elapsed_total()))
+    flush()
 
 
 def out_of_time():
