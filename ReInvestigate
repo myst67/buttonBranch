@@ -1066,11 +1066,53 @@ def describe_inputs():
 _alert_facts = None
 
 
+#: Record fields that already hold what alert_facts goes to SentinelOne
+#: for. The sync script writes these on every alert, so the timestamp the
+#: SLA is measured from is usually sitting on the record already - and a
+#: field read is free where a GraphQL round trip is not.
+FACTS_FROM_RECORD = {
+    "detectedAt": ("Detected At", "detected-at", "detectedAt"),
+    "createdAt": ("Created At", "created-at", "createdAt"),
+    "firstSeenAt": ("First Seen At", "first-seen-at", "firstSeenAt"),
+}
+
+#: Set by main once the record is in hand, so alert_facts can look there
+#: before it reaches for the network.
+_record_for_facts = [None]
+
+
+def facts_from_record():
+    """detectedAt and friends, off the Swimlane record."""
+    record = _record_for_facts[0]
+    if record is None:
+        return {}
+    found = {}
+    for key, names in FACTS_FROM_RECORD.items():
+        for name in names:
+            try:
+                value = record[name]
+            except Exception:
+                continue
+            if value not in (None, ""):
+                found[key] = value
+                break
+    return found
+
+
 def alert_facts():
     """The alert's actions and timestamps, fetched once."""
     global _alert_facts
     if _alert_facts is not None:
         return _alert_facts
+
+    # The record first. It costs nothing and usually has the answer.
+    off_record = facts_from_record()
+    if off_record:
+        print("  alert timestamps off the record: {}".format(
+            ", ".join(sorted(off_record))))
+        _alert_facts = off_record
+        return _alert_facts
+
     _alert_facts = {}
     if not alert_id:
         return _alert_facts
@@ -1216,6 +1258,26 @@ def trigger_action(plan_key, who):
     return attempt_ids(field, [chosen], plan_key, who, names)
 
 
+#: addAlertNote, written out rather than discovered.
+#:
+#: pick_mutation reads the whole mutation type to find a field - every
+#: mutation the console has, with every argument - and that is a round trip
+#: on a button that has a timeout, to learn something this console has
+#: already told us a dozen times. Its signature is known and stable, so the
+#: note is sent straight and the introspection happens only if that fails.
+KNOWN_NOTE = {
+    "name": "addAlertNote",
+    "args": [
+        {"name": "alertId", "type": {"kind": "NON_NULL", "ofType":
+            {"kind": "SCALAR", "name": "ID"}}},
+        {"name": "text", "type": {"kind": "NON_NULL", "ofType":
+            {"kind": "SCALAR", "name": "String"}}},
+        {"name": "plainText", "type": {"kind": "SCALAR", "name": "String"}},
+    ],
+    "selection": "__typename",
+}
+
+
 def console_note(who, facts=None):
     """Record the action on the alert as a note.
 
@@ -1225,9 +1287,7 @@ def console_note(who, facts=None):
     """
     if not WRITE_CONSOLE_NOTE:
         return None, None
-    field = pick_mutation(NOTE_MUTATIONS)
-    if not field:
-        return None, "no note mutation on this console"
+    field = KNOWN_NOTE
     facts = facts or {}
     sla = facts.get("sla") or {}
     if sla:
@@ -1250,6 +1310,12 @@ def console_note(who, facts=None):
     values = {"alertId": alert_id, "text": text, "plainText": text,
               "type": "PLAIN_TEXT", "contentType": "PLAIN_TEXT"}
     name, problem = call_mutation(field, values)
+    if not name:
+        # Only now is it worth asking the console what it has.
+        field = pick_mutation(NOTE_MUTATIONS)
+        if not field:
+            return None, "no note mutation on this console ({})".format(problem)
+        name, problem = call_mutation(field, values)
     return ("noted via {}".format(name) if name else None), problem
 
 
@@ -1868,6 +1934,8 @@ def main():
             who["record"] = found_user
     elif PLAN.get("assign"):
         print("  skipping the directory lookup: out of time")
+
+    _record_for_facts[0] = record
 
     step("write the record")
     values, skipped, measured, sla = claim(app, record, who)
