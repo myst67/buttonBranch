@@ -120,11 +120,53 @@ WANT_STATUS = _input("want_status", "IN_PROGRESS")
 #: actions. So they are tried, each one named with what it said - a call is
 #: two tenths of a second, which is a cheap way to find a name.
 STATUS_IDS = (
+    # state first: the raw data calls the alert's own value "state" with a
+    # "state_id" beside it, and reserves "status" for whether an operation
+    # succeeded - so a status action is as likely to be named for the wrong
+    # thing as the right one.
+    "S1/alert/updateState", "S1/alerts/updateState", "S1/alert/setState",
+    "S1/alert/state", "S1/alert/changeState", "updateState", "setState",
     "S1/alert/updateStatus", "S1/alerts/updateStatus", "S1/alert/setStatus",
     "S1/alert/status", "S1/alert/changeStatus", "S1/alert/update",
-    "updateStatus", "setStatus", "changeStatus", "UPDATE_STATUS",
-    "alert/updateStatus", "unifiedAlerts/updateStatus",
+    "S1/alerts/update", "updateStatus", "setStatus", "changeStatus",
 )
+
+#: state -> state_id, as the raw data pairs them. The payload may want the
+#: number rather than the word, so both are tried.
+STATE_IDS = {"NEW": 1, "IN_PROGRESS": 2, "IN PROGRESS": 2, "CLOSED": 3,
+             "RESOLVED": 3}
+
+
+def payload_variants(fields):
+    """Every shape the payload might want, likeliest first.
+
+    The key is not knowable from the schema when TriggerPayloadInput cannot
+    be read, and the value may be the word or the number - so a handful of
+    shapes are tried against ONE id that the console has already accepted,
+    rather than every shape against every id.
+    """
+    word = str(WANT_STATUS).upper()
+    number = STATE_IDS.get(word)
+    shapes = []
+    for key in ("state", "status", "stateId", "state_id", "newState",
+                "newStatus", "alertState", "alertStatus", "value"):
+        if fields and key not in fields:
+            continue
+        shapes.append({key: word})
+        if number is not None and ("id" in key.lower() or not fields):
+            shapes.append({key: number})
+    if not shapes:
+        shapes = [{"state": word}, {"status": word}]
+        if number is not None:
+            shapes.append({"state_id": number})
+    # Keep the order, drop repeats.
+    seen, unique = set(), []
+    for shape in shapes:
+        token = json.dumps(shape, sort_keys=True)
+        if token not in seen:
+            seen.add(token)
+            unique.append(shape)
+    return unique
 
 #: Never tried, whatever they match: these are endpoint actions on a live
 #: EDR and finding a name is not a reason to run one.
@@ -183,39 +225,59 @@ def status_now():
     return value
 
 
+def send(action_id, body, label):
+    """One trigger-action call, retrying once if it wants a selection set."""
+    variables = {"filter": {"ids": [alert_id]},
+                 "actions": [{"id": action_id, "payload": body}]}
+    payload, problem = call(TRIGGER, variables, label)
+    if problem and "subselection" in str(problem).lower():
+        payload, problem = call(TRIGGER_SELECTED, variables,
+                                label + " (with a selection)")
+    return problem
+
+
 def try_status():
-    """Find the action id that changes the status, and use it."""
+    """Find the id the console accepts, then the payload that applies.
+
+    Two phases, because trying every payload against every id is dozens of
+    calls for no reason: an id the console does not have fails whatever is
+    in the payload, so the id is settled first with one shape.
+    """
     before = status_now()
     fields = type_fields("TriggerPayloadInput")
-    wanted = {"status": WANT_STATUS, "newStatus": WANT_STATUS,
-              "alertStatus": WANT_STATUS, "value": WANT_STATUS}
-    body = {k: v for k, v in wanted.items() if not fields or k in fields}
-    if not body:
-        body = {"status": WANT_STATUS}
-    say("payload will be {}".format(body))
+    shapes = payload_variants(fields)
+    say("payload shapes to try: {}".format(json.dumps(shapes)))
 
+    accepted = []
     for action_id in STATUS_IDS:
         if any(w in action_id.lower() for w in NEVER):
             say("  {} refused as destructive".format(action_id))
             continue
-        variables = {"filter": {"ids": [alert_id]},
-                     "actions": [{"id": action_id, "payload": body}]}
-        payload, problem = call(TRIGGER, variables, "trying {}".format(action_id))
-        if problem and "subselection" in str(problem).lower():
-            payload, problem = call(TRIGGER_SELECTED, variables,
-                                    "trying {} with a selection".format(action_id))
+        problem = send(action_id, shapes[0], "id {}".format(action_id))
         if problem:
             continue
-        # Accepted is not applied. The console can take a mutation and do
-        # nothing with it, which is the whole reason this is being checked.
+        accepted.append(action_id)
         after = status_now()
-        if after and before and str(after).upper() == str(WANT_STATUS).upper():
-            say("ACCEPTED AND APPLIED: {}".format(action_id))
-            return {"action_id": action_id, "payload": body,
+        if after and str(after).upper() == str(WANT_STATUS).upper():
+            say("ACCEPTED AND APPLIED: {} with {}"
+                .format(action_id, json.dumps(shapes[0])))
+            return {"action_id": action_id, "payload": shapes[0],
                     "status_before": before, "status_after": after}
-        say("  {} was accepted but the status is still {!r}"
+        say("  {} accepted, state still {!r} - trying other payloads"
             .format(action_id, after))
-    return {"action_id": None, "status_before": before}
+        for body in shapes[1:]:
+            if send(action_id, body, "  payload {}".format(json.dumps(body))):
+                continue
+            after = status_now()
+            if after and str(after).upper() == str(WANT_STATUS).upper():
+                say("ACCEPTED AND APPLIED: {} with {}"
+                    .format(action_id, json.dumps(body)))
+                return {"action_id": action_id, "payload": body,
+                        "status_before": before, "status_after": after}
+        break      # the id is right; the payload is the open question
+
+    return {"action_id": None, "accepted_ids": accepted,
+            "status_before": before}
 
 
 def main():
@@ -259,12 +321,14 @@ def main():
             "status_payload": found.get("payload"),
             "status_before": found.get("status_before"),
             "status_after": found.get("status_after"),
+            "accepted_ids": found.get("accepted_ids"),
             "message": (
                 "status set with {!r}; put that id in FALLBACK_ACTION_IDS and "
                 "set CONSOLE_PUSH = 'full'".format(found["action_id"])
                 if done else
-                "the note was written; no action id changed the status - the "
-                "ids tried are in the log with what each said"
+                "the note was written; no action id changed the state. "
+                "Accepted but did nothing: {}".format(
+                    found.get("accepted_ids") or "none - every id was unknown")
                 if WANT_STATUS else
                 "wrote one field; the connection and the write both work")}
 
