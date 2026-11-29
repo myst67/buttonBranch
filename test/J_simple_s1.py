@@ -51,7 +51,21 @@ URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console)
 HEADERS = {"Content-Type": "application/json",
            "Authorization": "ApiToken {}".format(token)}
 
+#: addAlertNote returns AlertNotesListResponse!, which is an object - so it
+#: needs a selection set, and asking for it bare is a validation error rather
+#: than a permissions problem. __typename is used because every object type
+#: has it: the point here is that the write lands, not what it gives back.
 MUTATION = """
+mutation AddNote($alertId: ID!, $text: String!, $type: ContentType) {
+  addAlertNote(alertId: $alertId, text: $text, plainText: $text, type: $type) {
+    __typename
+  }
+}
+"""
+
+#: The same without one, for a console whose addAlertNote returns a scalar.
+#: Tried only if the first is refused for having a selection it does not want.
+MUTATION_BARE = """
 mutation AddNote($alertId: ID!, $text: String!, $type: ContentType) {
   addAlertNote(alertId: $alertId, text: $text, plainText: $text, type: $type)
 }
@@ -114,10 +128,12 @@ def main():
                 "message": "could not read from the console, so the write was "
                            "not attempted"}
 
-    payload, problem = call(MUTATION,
-                            {"alertId": alert_id, "text": note,
-                             "type": "PLAIN_TEXT"},
-                            "writing a note")
+    variables = {"alertId": alert_id, "text": note, "type": "PLAIN_TEXT"}
+    payload, problem = call(MUTATION, variables, "writing a note")
+    if problem and "must not have a sub selection" in str(problem).lower():
+        say("this console wants it without a selection set; trying again")
+        payload, problem = call(MUTATION_BARE, variables,
+                                "writing a note (no selection)")
     if problem:
         return {"ok": False, "stage": "write", "problem": problem,
                 "seconds": round(time.time() - START, 1),
