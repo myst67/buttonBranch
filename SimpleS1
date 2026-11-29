@@ -20,7 +20,8 @@ Inputs
   sentinelone_api_token  required   the console token
   s1_console_url         required   https://usea1-optiv.sentinelone.net
   alert_id               required   the alert to update
-  ingest_url             optional   the Ingest URL; ingest.<console host>
+  ingest_url             required   the tenant's Ingest URL, from the
+                                    console - it cannot be guessed
   ingest_token           optional   Bearer token; the console token if left
   s1_scope               optional   accountId:siteId; read off the alert
   want_state             optional   In Progress
@@ -61,24 +62,13 @@ ingest_token = _input("ingest_token") or token
 #: just stops arriving and the default takes over silently.
 want_state = str(_input("want_state") or _input("want_status", "In Progress"))
 
-#: Where to post. The Ingest URL is a separate host and the console shows
-#: the real one; these are tried when nobody has said which.
+#: Where to post. Required, and not guessed.
 #:
-#: ingest.<console host> is not among them any more. It resolves, and then
-#: the handshake fails: the certificate is *.sentinelone.net, which covers
-#: one label, and ingest.usea1-optiv.sentinelone.net is two. So every
-#: candidate here is a single label under sentinelone.net, which is the
-#: only shape that certificate can serve.
-def ingest_hosts():
-    given = _input("ingest_url")
-    if given:
-        return [str(given).rstrip("/")]
-    host = console.split("://")[-1].strip("/")
-    tenant = host.split(".")[0]
-    rest = ".".join(host.split(".")[1:]) or "sentinelone.net"
-    return ["https://ingest-{}.{}".format(tenant, rest),
-            "https://{}-ingest.{}".format(tenant, rest),
-            "https://ingest.{}".format(rest)]
+#: Three spellings were tried and all three answered "Exceeded 30
+#: redirects", which is a login page or a proxy, not an ingest gateway.
+#: The Ingest URL is per tenant, the console shows it, and no amount of
+#: pattern matching on the console hostname will produce it.
+ingest_url = str(_input("ingest_url", "")).rstrip("/")
 
 GRAPHQL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console)
 READ = {"Content-Type": "application/json",
@@ -235,32 +225,32 @@ def post(body, scope):
     buffer = io.BytesIO()
     with gzip.GzipFile(fileobj=buffer, mode="wb") as zipped:
         zipped.write(json.dumps(body).encode("utf-8"))
-    body_bytes = buffer.getvalue()
-    tried = []
-    for base in ingest_hosts():
-        url = "{}/v1/alerts".format(base)
-        say("POST {} (scope {})".format(url, scope or "none"))
-        try:
-            response = requests.post(url, headers=headers, timeout=TIMEOUT,
-                                     data=body_bytes)
-        except requests.RequestException as error:
-            say("  no: {}".format(str(error)[:160]))
-            tried.append({"url": url, "error": str(error)[:160]})
-            continue
-        say("  HTTP {} {}".format(response.status_code,
-                                  (response.text or "")[:200]))
-        return {"url": url, "http": response.status_code,
-                "body": (response.text or "")[:200], "also_tried": tried}
-    say("  none of the candidate hosts answered. The console shows the real "
-        "Ingest URL - pass it as ingest_url.")
-    return {"tried": tried, "error": "no ingest host answered"}
+    url = "{}/v1/alerts".format(ingest_url)
+    say("POST {} (scope {})".format(url, scope or "none"))
+    try:
+        response = requests.post(url, headers=headers, timeout=TIMEOUT,
+                                 data=buffer.getvalue())
+    except requests.RequestException as error:
+        say("  could not reach it: {}".format(str(error)[:200]))
+        return {"url": url, "error": str(error)[:200]}
+    say("  HTTP {} {}".format(response.status_code,
+                              (response.text or "")[:200]))
+    return {"url": url, "http": response.status_code,
+            "body": (response.text or "")[:200]}
 
 
 def main():
     missing = [n for n, v in (("sentinelone_api_token", token),
                               ("s1_console_url", console),
-                              ("alert_id", alert_id)) if not v]
+                              ("alert_id", alert_id),
+                              ("ingest_url", ingest_url)) if not v]
     if missing:
+        if missing == ["ingest_url"]:
+            return {"ok": False, "message":
+                    "ingest_url is not set. It is the tenant's own Ingest "
+                    "URL and the console shows it; it cannot be worked out "
+                    "from the console hostname - three spellings of it were "
+                    "tried and every one landed on a redirect loop."}
         return {"ok": False, "message": "missing " + ", ".join(missing)}
 
     # An input nobody filled in arrives as the placeholder Swimlane shows in
