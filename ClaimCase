@@ -1126,6 +1126,28 @@ def elapsed_total():
     return time.time() - STARTED_AT
 
 
+_last_step = [None]
+STEPS = []
+
+
+def step(label):
+    """Print how long the previous phase took, and start timing this one.
+
+    A Timeout Error says nothing about where the time went, and every guess
+    made from one so far has been wrong. These lines say it outright, so the
+    thing to cut is the thing that is actually slow.
+    """
+    now = time.time()
+    if _last_step[0] is not None:
+        name, began = _last_step[0]
+        taken = now - began
+        STEPS.append((name, round(taken, 2)))
+        print("  [{:>6.2f}s] {}".format(taken, name))
+    _last_step[0] = (label, now) if label else None
+    if not label:
+        print("  [{:>6.2f}s] TOTAL".format(elapsed_total()))
+
+
 def out_of_time():
     """True once the whole task has used the time it can afford."""
     return bool(TASK_DEADLINE_SECONDS) and elapsed_total() > TASK_DEADLINE_SECONDS
@@ -1289,6 +1311,9 @@ CONSOLE_OPENED_FIELDS = ("createdAt", "detectedAt", "firstSeenAt")
 def console_opened_at():
     """When SentinelOne says the alert arrived, from the one alert fetch."""
     if not (OPENED_FROM_CONSOLE and alert_id):
+        return None
+    if out_of_time():
+        print("  not asking the console for the opened time: out of time")
         return None
     node = alert_facts()
     for key in CONSOLE_OPENED_FIELDS:
@@ -1519,11 +1544,15 @@ def main():
     who = claimer()
     print("action: {} - {}".format(action, PLAN))
 
+    print("timing:")
+    step("connect to Swimlane")
     swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
                         swimlane_user, swimlane_pwd, verify_ssl=False)
+    step("fetch the application {!r}".format(app_name))
     app = swimlane.apps.get(name=app_name)
     learn_fields(app)
 
+    step("fetch the record")
     record = find_record(app)
     if record is None:
         raise ValueError(
@@ -1543,6 +1572,7 @@ def main():
             "still if your button can supply one.")
     print("acting as {} <{}>".format(who.get("name"), who.get("email")))
 
+    step("look the user up in the directory")
     found_user = directory_user(swimlane, who)
     if found_user is not None:
         who["record"] = found_user
@@ -1569,6 +1599,7 @@ def main():
                 "time_to_respond": None, "dry_run": DRY_RUN,
                 "message": message}
 
+    step("write the record")
     values, skipped, measured, sla = claim(app, record, who)
     print("record: {} {}".format("WOULD write" if DRY_RUN else "wrote",
                                  ", ".join(sorted(values)) or "nothing"))
@@ -1581,6 +1612,7 @@ def main():
 
     # The console last, and never fatally: the analyst can see the claim has
     # happened in Swimlane, so failing the task here would be a lie.
+    step("call SentinelOne")
     stamp_field = resolve(CLAIM_FIELDS[PLAN["stamp"]]) if PLAN.get("stamp") else None
     done, problems = tell_console(who, {
         "measured": measured, "sla": sla,
@@ -1593,10 +1625,11 @@ def main():
     if _console_started:
         print("console calls took {:.1f}s".format(time.time() - _console_started))
 
-    print("total: {:.1f}s".format(elapsed_total()))
+    step(None)
     return {
         "action": action,
         "seconds": round(elapsed_total(), 1),
+        "timing": dict(STEPS),
         "claimed": bool(values) and not DRY_RUN,
         "record_updated": bool(values) and not DRY_RUN,
         "console_updated": bool(done) and not problems,
