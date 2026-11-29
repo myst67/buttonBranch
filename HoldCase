@@ -264,10 +264,19 @@ NEVER_TRIGGER = ("quarantine", "kill", "disconnect", "remediate", "rollback",
 LIST_ALERT_ACTIONS = True
 
 #: The alert field holding them, and the keys inside each entry.
+#: One query for everything this task needs off the alert. It was two - the
+#: available actions and the timestamps - and each round trip to the console
+#: counts against the task's own timeout, which is what a button has instead
+#: of patience.
 ACTIONS_QUERY = """
-query AlertActions($filters: [FilterInput!]) {
+query AlertFacts($filters: [FilterInput!]) {
   alerts(filters: $filters, first: 1) {
-    edges { node { id availableActions { id disabledReason } } }
+    edges {
+      node {
+        id createdAt detectedAt firstSeenAt
+        availableActions { id disabledReason }
+      }
+    }
   }
 }
 """
@@ -293,18 +302,33 @@ NOTE_TEMPLATE = (
 )
 
 #: Print the full declaration of these input types, so an action can be built
-#: from what the console actually accepts rather than from a guess.
-DUMP_INPUT_TYPES = ("TriggerActionInput", "ContentType")
+#: from what the console actually accepts rather than from a guess. Only the
+#: one an action is built from: ContentType was being fetched for a note
+#: whose PLAIN_TEXT is already known to work, at the cost of a round trip.
+DUMP_INPUT_TYPES = ("TriggerActionInput",)
+
+#: Stop calling the console after this many seconds and report what is left
+#: undone.
+#:
+#: A record button runs inside a task timeout, and a timeout thrown part way
+#: through leaves nobody any wiser about which half happened. The record is
+#: written before any of this, so the budget only ever costs console calls -
+#: and a claim that reached Swimlane and not the console is a known state,
+#: where a timeout is not.
+CONSOLE_BUDGET_SECONDS = 25
+
+#: Retries per call. Low on purpose: a button cannot afford three backoffs.
+MAX_ATTEMPTS = 2
+BACKOFF_SECONDS = 1
 
 #: Print the console's mutation list on every run. It is a dozen lines and it
 #: is the only way to see what this token may actually do; set False once the
 #: assign and status mutations are confirmed working.
 LIST_MUTATIONS = True
 
-#: HTTP
-MAX_ATTEMPTS = 4
-BACKOFF_SECONDS = 2
-TIMEOUT = 60
+#: Per-request timeout. Shorter than the task's own, so a hung console
+#: surfaces as a named failure rather than as the task being killed.
+TIMEOUT = 20
 
 
 # ======================================================================
@@ -831,6 +855,31 @@ def describe_inputs():
     return _input_types
 
 
+_alert_facts = None
+
+
+def alert_facts():
+    """The alert's actions and timestamps, fetched once."""
+    global _alert_facts
+    if _alert_facts is not None:
+        return _alert_facts
+    _alert_facts = {}
+    if not alert_id:
+        return _alert_facts
+    try:
+        payload = post_graphql(
+            ACTIONS_QUERY,
+            {"filters": [{"fieldId": "id",
+                          "stringEqual": {"value": alert_id}}]})
+    except Exception as error:
+        print("could not read the alert ({})".format(str(error)[:160]))
+        return _alert_facts
+    edges = (((payload.get("data") or {}).get("alerts") or {})
+             .get("edges") or [])
+    _alert_facts = (edges[0].get("node") or {}) if edges else {}
+    return _alert_facts
+
+
 _alert_actions = None
 
 
@@ -844,25 +893,8 @@ def alert_actions():
     global _alert_actions
     if _alert_actions is not None:
         return _alert_actions
-    _alert_actions = []
-    if not alert_id:
-        return _alert_actions
-    try:
-        payload = post_graphql(
-            ACTIONS_QUERY,
-            {"filters": [{"fieldId": "id",
-                          "stringEqual": {"value": alert_id}}]})
-    except Exception as error:
-        print("could not read the alert's available actions ({})"
-              .format(str(error)[:160]))
-        return _alert_actions
-    edges = (((payload.get("data") or {}).get("alerts") or {})
-             .get("edges") or [])
-    for edge in edges:
-        node = edge.get("node") or {}
-        for entry in node.get("availableActions") or []:
-            if isinstance(entry, dict) and entry.get("id"):
-                _alert_actions.append(entry)
+    _alert_actions = [e for e in (alert_facts().get("availableActions") or [])
+                      if isinstance(e, dict) and e.get("id")]
     if LIST_ALERT_ACTIONS:
         print("\nactions this alert offers:")
         for entry in _alert_actions:
@@ -966,8 +998,20 @@ def console_note(who, facts=None):
     return ("noted via {}".format(name) if name else None), problem
 
 
+_console_started = None
+
+
+def over_budget():
+    """True once the console has had its share of the task's time."""
+    if _console_started is None or not CONSOLE_BUDGET_SECONDS:
+        return False
+    return (time.time() - _console_started) > CONSOLE_BUDGET_SECONDS
+
+
 def tell_console(who, facts=None):
     """Assign the alert in SentinelOne and move its status. Never fatal."""
+    global _console_started
+    _console_started = time.time()
     done, problems = [], []
     if not alert_id:
         return done, ["no alert_id, so the console was not told"]
@@ -975,7 +1019,8 @@ def tell_console(who, facts=None):
     ids = {"alertId": alert_id, "alertIds": [alert_id], "id": alert_id,
            "ids": [alert_id], "alertIdList": [alert_id]}
 
-    assign = pick_mutation(ASSIGN_MUTATIONS) if PLAN.get("assign") else None
+    assign = (pick_mutation(ASSIGN_MUTATIONS)
+              if PLAN.get("assign") and not over_budget() else None)
     if not PLAN.get("assign"):
         pass
     elif assign:
@@ -1000,7 +1045,10 @@ def tell_console(who, facts=None):
              "assign: no assignAlert on this console, and {}".format(problem)))
 
     console_status = PLAN.get("console_status")
-    if console_status:
+    if console_status and over_budget():
+        problems.append("status: skipped, the console had used its {}s"
+                        .format(CONSOLE_BUDGET_SECONDS))
+    elif console_status:
         status = pick_mutation(STATUS_MUTATIONS)
         if status:
             values = dict(ids)
@@ -1020,6 +1068,9 @@ def tell_console(who, facts=None):
                  "status: no updateAlertStatus on this console, and {}"
                  .format(problem)))
 
+    # The note goes last and is never skipped for time: it is the one write
+    # this console reliably accepts, and it carries what the other two were
+    # for. A claim with a note and no status beats a claim with neither.
     noted, problem = console_note(who, facts)
     if noted:
         done.append(noted)
@@ -1080,31 +1131,11 @@ OPENED_FROM_CONSOLE = True
 #: Which of the alert's timestamps counts as "arrived", in order.
 CONSOLE_OPENED_FIELDS = ("createdAt", "detectedAt", "firstSeenAt")
 
-OPENED_QUERY = """
-query AlertOpened($filters: [FilterInput!]) {
-  alerts(filters: $filters, first: 1) {
-    edges { node { id createdAt detectedAt firstSeenAt } }
-  }
-}
-"""
-
-
 def console_opened_at():
-    """When SentinelOne says the alert arrived."""
+    """When SentinelOne says the alert arrived, from the one alert fetch."""
     if not (OPENED_FROM_CONSOLE and alert_id):
         return None
-    try:
-        payload = post_graphql(
-            OPENED_QUERY,
-            {"filters": [{"fieldId": "id",
-                          "stringEqual": {"value": alert_id}}]})
-    except Exception as error:
-        print("could not ask the console when the alert arrived ({})"
-              .format(str(error)[:160]))
-        return None
-    edges = (((payload.get("data") or {}).get("alerts") or {})
-             .get("edges") or [])
-    node = (edges[0].get("node") or {}) if edges else {}
+    node = alert_facts()
     for key in CONSOLE_OPENED_FIELDS:
         if node.get(key):
             print("opened time from the console's {}: {}"
@@ -1404,6 +1435,8 @@ def main():
         print("console: {}".format(line))
     for line in problems:
         print("console NOT updated: {}".format(line))
+    if _console_started:
+        print("console calls took {:.1f}s".format(time.time() - _console_started))
 
     return {
         "action": action,
