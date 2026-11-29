@@ -875,11 +875,11 @@ REST_SHOW = ("id", "incidentStatus", "analystVerdict", "createdAt",
              "threatInfo", "alertInfo", "name")
 
 
-def rest_get(path, some_id):
-    """Look one id up in one collection."""
+def rest_get(path, params):
+    """One read from a v2.1 collection."""
     try:
         response = requests.get(console + path, headers=HEADERS,
-                                timeout=TIMEOUT, params={"ids": some_id})
+                                timeout=TIMEOUT, params=params)
     except requests.RequestException as error:
         return None, str(error)[:160]
     if response.status_code != 200:
@@ -912,6 +912,96 @@ def rest_once(path, some_id, wanted):
     return entry
 
 
+# ----------------------------------------------------------------------
+# Finding the threat
+#
+# /web/api/v2.1/threats/incident takes a filter, and the filter is not
+# limited to ids: it also accepts storylines, content hashes, the computer
+# name and date ranges. So the threat can be found by something the alert
+# already tells us, which is the way round that works - the alert's own
+# UUID is not a threat id and never will be.
+# ----------------------------------------------------------------------
+
+#: A /threats filter parameter, and the key names on the alert that feed it.
+THREAT_FILTERS = (
+    ("storylines", ("storyline",)),
+    ("contentHashes", ("sha1", "sha256", "md5", "hash")),
+    ("computerName", ("hostname", "computername", "computer_name")),
+)
+
+#: How many distinct values to try per filter. The alert repeats a hostname
+#: in a dozen places and they are all the same hostname.
+PER_FILTER = 3
+
+
+def values_like(document, words):
+    """Values whose key name mentions one of `words`, with where they were."""
+    out = []
+
+    def walk(node, path="", depth=0):
+        if depth > 12:
+            return
+        if isinstance(node, dict):
+            for key, value in node.items():
+                here = "{}.{}".format(path, key)
+                if isinstance(value, (dict, list)):
+                    walk(value, here, depth + 1)
+                elif isinstance(value, (str, int)) and str(value).strip():
+                    if any(word in key.lower() for word in words):
+                        out.append((here, str(value)))
+        elif isinstance(node, list):
+            for index, item in enumerate(node[:20]):
+                walk(item, "{}[{}]".format(path, index), depth + 1)
+
+    walk(document)
+    return out
+
+
+def threat_lookup():
+    """Find this alert's threat by what the alert says about it."""
+    if RAW_DOCUMENT[0] is None:
+        raw_state("raw data for the lookup")
+    document = RAW_DOCUMENT[0]
+    if not document:
+        return []
+
+    hits = []
+    for param, words in THREAT_FILTERS:
+        seen = set()
+        for where, value in values_like(document, words):
+            if value in seen or len(seen) >= PER_FILTER:
+                continue
+            if time.time() - START > DIAGNOSE_BUDGET + 30:
+                return hits
+            seen.add(value)
+            records, problem = rest_get("/web/api/v2.1/threats",
+                                        {param: value, "limit": 5})
+            if problem:
+                say("  threats?{}={}: {}".format(param, value, problem))
+                continue
+            if not records:
+                say("  threats?{}={} ({}): nothing".format(
+                    param, value, where.lstrip(".")))
+                continue
+            for record in records[:5]:
+                info = record.get("threatInfo") or {}
+                summary = {
+                    "id": record.get("id"),
+                    "threatName": info.get("threatName"),
+                    "incidentStatus": info.get("incidentStatus"),
+                    "createdAt": info.get("createdAt"),
+                    "computerName": (record.get("agentRealtimeInfo") or {})
+                                    .get("agentComputerName"),
+                }
+                say("  THREAT via {}={} -> {}".format(
+                    param, value, json.dumps(summary, default=str)[:260]))
+                hits.append({"found_by": param, "value": value,
+                             "from": where.lstrip("."), "threat": summary})
+    if not hits:
+        say("no threat matches this alert's storyline, hashes or hostname")
+    return hits
+
+
 def rest_resolve():
     """Which collection holds this alert, and under which id.
 
@@ -924,7 +1014,7 @@ def rest_resolve():
         for label, list_path, write_path in REST_COLLECTIONS:
             if time.time() - START > DIAGNOSE_BUDGET + 25:
                 return found
-            records, problem = rest_get(list_path, candidate)
+            records, problem = rest_get(list_path, {"ids": candidate})
             if problem:
                 say("  {} / {}: {}".format(label, candidate, problem))
                 continue
@@ -948,10 +1038,32 @@ def rest_attempt():
         return None
     say("looking this alert up in the v2.1 collections")
     resolved = rest_resolve()
-    tried = [{"resolved": resolved}]
+    threats = threat_lookup()
+    tried = [{"resolved": resolved, "threats": threats}]
+
+    # A threat found by storyline, hash or hostname is the real target: the
+    # alert's UUID is not a threat id, so looking one up by it was never
+    # going to work however many collections it was tried against.
+    for hit in threats:
+        threat_id = (hit.get("threat") or {}).get("id")
+        if not threat_id:
+            continue
+        say("REST /web/api/v2.1/threats/incident -> {!r} for threat {} "
+            "(matched by {})".format(wanted, threat_id, hit["found_by"]))
+        entry = rest_once("/web/api/v2.1/threats/incident", threat_id, wanted)
+        entry["collection"] = "threats"
+        entry["matched_by"] = hit["found_by"]
+        tried.append(entry)
+        if entry.get("affected"):
+            say("  the threat's incident status is set.")
+            return tried
+        if entry.get("http") in (401, 403):
+            say("  the token may not set incident status. The role needs "
+                "Endpoint Threats View and Update Incident Status.")
+            return tried
+
     if not resolved:
-        say("no v2.1 collection holds any of this alert's ids - it is a "
-            "unified alert and nothing else, so the REST API cannot reach it")
+        say("no v2.1 collection holds any of this alert's ids")
         return tried
 
     for hit in resolved:
