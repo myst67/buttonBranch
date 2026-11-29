@@ -421,7 +421,12 @@ api_token = _input("sentinelone_api_token", required=True)
 console_url = str(_input("s1_console_url", required=True)).rstrip("/")
 
 app_name = _input("app_name", APP_NAME)
-record_id = _input("record_id")
+#: record_id, under any of the spellings a binding has been seen to carry.
+#: A task input named redord_id is not a typo worth losing a run to: without
+#: it the record is found by SEARCHING the application, which is the slow
+#: path and the likeliest cause of a press that times out.
+record_id = (_input("record_id") or _input("redord_id")
+             or _input("recordId") or _input("record") or _input("id"))
 alert_id = _input("alert_id")
 claimed_by_input = _input("claimed_by")
 s1_user_id = _input("s1_user_id")
@@ -441,6 +446,25 @@ if not record_id and not alert_id:
         "Bind either record_id or alert_id so the task knows which case is "
         "being claimed. On a record button, record_id is the reliable one: "
         "an alert id can be missing from a record that was created by hand.")
+
+# Printed first, before anything slow, so a truncated log still shows what
+# the task was actually given. An input the script never reads is a binding
+# that is doing nothing, and a missing record_id is a press that will search.
+_known = {"swimlane_user", "swimlane_pwd", "sentinelone_api_token",
+          "s1_console_url", "app_name", "record_id", "redord_id", "recordId",
+          "record", "id", "alert_id", "claimed_by", "s1_user_id", "action",
+          "claim_status", "verdict", "notes", "assign_to", "user"}
+_given = sorted(k for k in (getattr(sw_context, "inputs", None) or {}))
+print("inputs given: {}".format(", ".join(_given) or "none"))
+_unused = [k for k in _given if k not in _known]
+if _unused:
+    print("inputs this script never reads (check the spelling): {}"
+          .format(", ".join(_unused)))
+if not record_id:
+    print("NO record_id. The record will be found by searching the "
+          "application on {}, which is far slower than fetching it by id and "
+          "is the usual reason a press times out. Bind record_id to the "
+          "record's Id.".format(KEY_FIELD))
 
 API_URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console_url)
 print("POST {}".format(API_URL))
@@ -1351,9 +1375,14 @@ def find_record(app):
             print("could not load record {!r} ({}); trying the alert id."
                   .format(record_id, str(error)[:160]))
     if alert_id:
-        found = list(app.records.search((KEY_FIELD, EQ, alert_id)))
-        if found:
-            return found[0]
+        print("  searching the application for {} == {!r} - bind record_id to "
+              "avoid this".format(KEY_FIELD, alert_id))
+        results = app.records.search((KEY_FIELD, EQ, alert_id))
+        # Take the first and stop. list() pulls every match and every page of
+        # them, which on an application this size is most of the time a
+        # press has.
+        for found in results:
+            return found
     return None
 
 
