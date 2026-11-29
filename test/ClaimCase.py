@@ -59,13 +59,13 @@ KEY_FIELD = "Alert ID"
 CLAIM_FIELDS = {
     # Two assignee fields, both on the record: one Users/Groups, one text.
     # The first takes the Swimlane user record, the second the email.
-    "assignedTo": ("Assigned To - User/Groups", "assigned-to-user-groups",
-                   "Assigned To", "assigned-to"),
+    "assignedTo": ("assigned_to", "Assigned To - User/Groups",
+                   "assigned-to-user-groups", "Assigned To", "assigned-to"),
     "assignee": ("na.offense-assigned-to", "Offense Assigned To",
                  "offense-assigned-to"),
     "assigneeName": ("Assignee Name", "assignee-name"),
     "status": ("alert-status", "Alert Status"),
-    "claimedAt": ("Claimed Time", "claimed-time", "Responded Time",
+    "claimedAt": ("claimed_at", "Claimed Time", "claimed-time", "Responded Time",
                   "responded-time", "Claimed At", "claimed-at",
                   "Response Time", "response-time", "Acknowledged Time",
                   "acknowledged-time", "Time Claimed", "time-claimed"),
@@ -74,7 +74,7 @@ CLAIM_FIELDS = {
                  "resolved-time"),
     "reopenedAt": ("Reopened Time", "reopened-time", "Reinvestigated Time",
                    "reinvestigated-time"),
-    "timeToRespond": ("Time To Respond", "time-to-respond"),
+    "timeToRespond": ("time_to_respond", "Time To Respond", "time-to-respond"),
     "timeToResolve": ("Time To Resolve", "time-to-resolve"),
     "verdict": ("analyst-verdict", "Analyst Verdict", "Ti Tag", "ti-tag"),
     "notes": ("Case Notes", "case-notes", "Notes", "notes"),
@@ -247,7 +247,17 @@ NOTE_MUTATIONS = ("addAlertNote", "createAlertNote", "alertNoteAdd")
 WRITE_CONSOLE_NOTE = True
 
 #: The note's text. {action}, {user}, {status} and {verdict} are filled in.
-NOTE_TEMPLATE = "Swimlane: {action} by {user}. Case status: {status}.{verdict}"
+#: {action} {user} {status} {verdict} {claimed_at} {time_to_respond} {sla}
+#: are filled in. The values go in the note because this console takes a note
+#: and little else - so the figures the case is judged on exist on the alert
+#: too, rather than only in Swimlane where the console cannot see them.
+NOTE_TEMPLATE = (
+    "Swimlane {action} by {user}\n"
+    "Case status: {status}{verdict}\n"
+    "Claimed at: {claimed_at}\n"
+    "Time to respond: {time_to_respond}\n"
+    "{sla}"
+)
 
 #: Print the full declaration of these input types, so an action can be built
 #: from what the console actually accepts rather than from a guess.
@@ -822,7 +832,7 @@ def trigger_action(plan_key, who):
     return None, problem
 
 
-def console_note(who):
+def console_note(who, facts=None):
     """Record the action on the alert as a note.
 
     Where the status and the assignee cannot be pushed, a note still means
@@ -834,17 +844,32 @@ def console_note(who):
     field = pick_mutation(NOTE_MUTATIONS)
     if not field:
         return None, "no note mutation on this console"
+    facts = facts or {}
+    sla = facts.get("sla") or {}
+    if sla:
+        sla_line = "SLA: {} min target, {}{}".format(
+            sla.get("target_minutes"),
+            "met" if sla.get("met") else "MISSED",
+            "" if sla.get("met")
+            else " by {} min".format(sla.get("over_by_minutes")))
+    else:
+        sla_line = "SLA: not calculated"
     text = NOTE_TEMPLATE.format(
         action=action, user=who.get("email") or who.get("name"),
         status=PLAN.get("status"),
-        verdict=" Verdict: {}.".format(verdict) if verdict else "")
+        verdict="\nVerdict: {}".format(verdict) if verdict else "",
+        claimed_at=facts.get("claimed_at") or "not recorded",
+        time_to_respond=(
+            "{} {}".format(facts["measured"], DURATION_UNIT)
+            if facts.get("measured") is not None else "not measured"),
+        sla=sla_line)
     values = {"alertId": alert_id, "text": text, "plainText": text,
               "type": "PLAIN_TEXT", "contentType": "PLAIN_TEXT"}
     name, problem = call_mutation(field, values)
     return ("noted via {}".format(name) if name else None), problem
 
 
-def tell_console(who):
+def tell_console(who, facts=None):
     """Assign the alert in SentinelOne and move its status. Never fatal."""
     done, problems = [], []
     if not alert_id:
@@ -898,7 +923,7 @@ def tell_console(who):
                  "status: no updateAlertStatus on this console, and {}"
                  .format(problem)))
 
-    noted, problem = console_note(who)
+    noted, problem = console_note(who, facts)
     if noted:
         done.append(noted)
     elif problem:
@@ -1216,7 +1241,11 @@ def main():
 
     # The console last, and never fatally: the analyst can see the claim has
     # happened in Swimlane, so failing the task here would be a lie.
-    done, problems = tell_console(who)
+    stamp_field = resolve(CLAIM_FIELDS[PLAN["stamp"]]) if PLAN.get("stamp") else None
+    done, problems = tell_console(who, {
+        "measured": measured, "sla": sla,
+        "claimed_at": values.get(stamp_field) if stamp_field else None,
+    })
     for line in done:
         print("console: {}".format(line))
     for line in problems:
