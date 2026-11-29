@@ -145,10 +145,11 @@ FIELD_MAP = {
     "rbpMax": ("rbp-max", "RBP Max", "Rbp Max"),
     # MITRE ATT&CK, as the console's Raw Data tab shows it. Three shapes so a
     # tenant can use whichever it has: the two lists separately, or one line.
-    "mitreTactics": ("mitre-tactics", "MITRE Tactics", "Mitre Tactics"),
-    "mitreTechniques": ("mitre-techniques", "MITRE Techniques",
-                        "Mitre Techniques"),
-    "mitre": ("mitre-attack", "MITRE Attack", "Mitre Attack"),
+    "mitreTactics": ("mitre_tactic", "mitre-tactics", "mitre_tactics",
+                     "MITRE Tactics", "Mitre Tactics", "Mitre Tactic"),
+    "mitreTechniques": ("mitre_techniques", "mitre-techniques",
+                        "MITRE Techniques", "Mitre Techniques"),
+    "mitre": ("mitre_attack", "mitre-attack", "MITRE Attack", "Mitre Attack"),
 
     # The console's severity again, for a dropdown rather than a text field.
     # Three fields carry the same fact in different shapes: severity as the
@@ -2114,11 +2115,12 @@ def describe(alerts, app):
     except Exception as error:
         print("  could not read FilterInput ({})".format(error))
 
-    global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS
+    global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS, LOOSE_NAMES
     KEY_NAMES = key_to_name(app)
     KNOWN_NAMES = set(app_field_names(app))
     SELECTION_OPTIONS = selection_options(app)
     BARE_KEYS = bare_keys(app)
+    LOOSE_NAMES = loose_names(app)
     dump_field_defs(app)
 
     print("\n=== fields on '{}' (display name <- key) ===".format(app_name))
@@ -2354,6 +2356,20 @@ def _one_field(field):
         if str(field) != matched:
             PREFIX_MATCHED[str(field)] = matched
         return matched
+    # Then the same name written with different separators. mitre_tactic and
+    # mitre-tactics are one field to a person and two strings to a lookup,
+    # and a mapping written from one tenant's builder routinely differs from
+    # another's by exactly that. Singular and plural are also tried, since a
+    # field holding several values gets named either way.
+    for probe in (normalised(field), normalised(field).rstrip("s"),
+                  normalised(field) + "s"):
+        if not probe:
+            continue
+        matched = LOOSE_NAMES.get(probe)
+        if matched:
+            if str(field) != matched:
+                PREFIX_MATCHED[str(field)] = matched
+            return matched
     # A key the application did not report, or an app whose field list could
     # not be read: send it as given and let the write decide.
     return None if KNOWN_NAMES else field
@@ -2362,6 +2378,26 @@ def _one_field(field):
 #: Candidates matched only by dropping the applet prefix, reported at the end
 #: of a run so the mapping can be corrected to the spelling the app uses.
 PREFIX_MATCHED = {}
+
+#: Every field name and key reduced to letters and single spaces -> the
+#: display name. An ambiguous reduction is dropped rather than guessed at.
+LOOSE_NAMES = {}
+
+
+def loose_names(app):
+    """name and key, separator-insensitive, for the last-resort match."""
+    seen = {}
+    for name, key in field_pairs(app):
+        if not name:
+            continue
+        for spelling in (name, key):
+            if not spelling:
+                continue
+            bare = normalised(str(spelling).rsplit(".", 1)[-1])
+            if bare:
+                seen.setdefault(bare, set()).add(name)
+    return {bare: next(iter(names)) for bare, names in seen.items()
+            if len(names) == 1}
 
 
 def resolve_field(field):
@@ -2952,12 +2988,13 @@ def main():
               "the lists above, set DISCOVERY = False, and run again.")
         return {"mode": "discovery", "alerts_seen": len(alerts)}
 
-    global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS
+    global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS, LOOSE_NAMES
     KEY_NAMES = key_to_name(app)
     field_names = app_field_names(app)
     KNOWN_NAMES = set(field_names)
     SELECTION_OPTIONS = selection_options(app)
     BARE_KEYS = bare_keys(app)
+    LOOSE_NAMES = loose_names(app)
     print("\ndropdowns whose options could be read: {}".format(
         ", ".join(sorted(SELECTION_OPTIONS)) or "none - see the definitions below"))
     if not SELECTION_OPTIONS:
