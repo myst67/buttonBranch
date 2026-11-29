@@ -288,7 +288,7 @@ NEVER_TRIGGER = ("quarantine", "kill", "disconnect", "remediate", "rollback",
 
 #: Print every action id the alert offers, with whether it is enabled. This
 #: is the list to pick from, and it is short.
-LIST_ALERT_ACTIONS = True
+LIST_ALERT_ACTIONS = False
 
 #: The alert field holding them, and the keys inside each entry.
 #: One query for everything this task needs off the alert. It was two - the
@@ -339,6 +339,11 @@ NOTE_TEMPLATE = (
 DUMP_INPUT_TYPES = ("TriggerActionInput", "TriggerPayloadInput",
                     "OrFilterSelectionInput", "ScopeSelectorInput")
 
+#: Print the mutation list on every run. OFF now: it is four round trips of
+#: introspection for a list that has already been read, and the probe task
+#: prints it whenever it is wanted again.
+LIST_MUTATIONS_DEFAULT = False
+
 #: Action ids to try when the alert's own availableActions offers none that
 #: fit.
 #:
@@ -359,11 +364,25 @@ FALLBACK_ACTION_IDS = {
                "S1/alert/setStatus"),
 }
 
-#: Try every fallback id until one is accepted, rather than only the first.
-#: A rejected id costs one call and names itself; the alternative is a button
-#: that silently does nothing and a schema that will not say which id it
-#: wanted.
-TRY_ALL_FALLBACK_IDS = True
+#: Try every fallback id until one is accepted. OFF: ten rejected ids is ten
+#: round trips, and that is what turned a slow button into a timed-out one.
+#: Finding the id belongs in the probe task, not in the button.
+TRY_ALL_FALLBACK_IDS = False
+
+#: How much of the claim to push to SentinelOne.
+#:
+#:   "note"  a note only. Fast, reliable, and it carries who did what, when,
+#:           how long it took and whether that met the SLA - which is what
+#:           the status push was for. One call.
+#:   "full"  also try to set the status and the assignee through
+#:           alertTriggerActions. Only worth it once the console's action id
+#:           is known, because the ids are not published and not advertised
+#:           on the alert: every wrong guess is a round trip against a button
+#:           that has a timeout.
+#:
+#: Run test/H_probe_actions.py from the task debugger to find the id, put it
+#: at the front of FALLBACK_ACTION_IDS, then set this to "full".
+CONSOLE_PUSH = "note"
 
 #: Stop calling the console after this many seconds and report what is left
 #: undone.
@@ -382,7 +401,7 @@ BACKOFF_SECONDS = 1
 #: Print the console's mutation list on every run. It is a dozen lines and it
 #: is the only way to see what this token may actually do; set False once the
 #: assign and status mutations are confirmed working.
-LIST_MUTATIONS = True
+LIST_MUTATIONS = False
 
 #: Per-request timeout. Shorter than the task's own, so a hung console
 #: surfaces as a named failure rather than as the task being killed.
@@ -1123,6 +1142,22 @@ def tell_console(who, facts=None):
 
     ids = {"alertId": alert_id, "alertIds": [alert_id], "id": alert_id,
            "ids": [alert_id], "alertIdList": [alert_id]}
+
+    if CONSOLE_PUSH != "full":
+        # Straight to the note: it is the one write this console reliably
+        # accepts, and it carries what the other two were for.
+        noted, problem = console_note(who, facts)
+        if noted:
+            done.append(noted)
+        elif problem:
+            problems.append("note: {}".format(problem))
+        if PLAN.get("assign") or PLAN.get("console_status"):
+            problems.append(
+                "status and assignee not pushed: CONSOLE_PUSH is {!r}. Run "
+                "the probe task to find this console's action id, then set it "
+                "to 'full'.".format(CONSOLE_PUSH))
+        print("console calls took {:.1f}s".format(time.time() - _console_started))
+        return done, problems
 
     assign = (pick_mutation(ASSIGN_MUTATIONS)
               if PLAN.get("assign") and not over_budget() else None)
