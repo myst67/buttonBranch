@@ -477,6 +477,154 @@ def status_now():
     return value
 
 
+# ----------------------------------------------------------------------
+# The raw record
+#
+# The console's Raw data tab is a different document from the unified
+# alert: an OCSF record, snake_case, with state and state_id where the
+# alert has status. Which of the two moves when an action runs is the
+# question, so both are read, before and after, and neither is taken on
+# trust.
+# ----------------------------------------------------------------------
+
+#: Field names that hold the raw record, likeliest first.
+RAW_FIELDS = ("rawData", "rawJson", "raw", "ocsf", "ocsfEvidence", "evidence")
+
+#: Root queries shaped like "one alert by id", tried before anything else.
+SINGLE_ALERT_QUERIES = ("alert", "unifiedAlert", "alertById", "getAlert")
+
+#: Keys worth reporting wherever they appear in that record.
+STATE_KEYS = ("state", "state_id", "status", "status_id", "status_detail",
+              "analyst_verdict", "verdict")
+
+ROOT_QUERY = """
+query Q { __type(name: "Query") { fields {
+  name
+  args { name type { kind name ofType { kind name ofType { kind name } } } }
+  type { kind name ofType { kind name ofType { kind name } } }
+} } }
+"""
+
+_RAW_PLAN = [None]           # None = not looked, False = none to be had
+
+
+def raw_selection(type_name, depth=3, trail=()):
+    """A selection for an object-shaped raw field, scalars first."""
+    if depth <= 0 or not type_name or type_name in trail:
+        return ""
+    parts = []
+    for field in describe(type_name).get("fields") or []:
+        kind, ftype = type_of(field.get("type"))
+        if kind in ("SCALAR", "ENUM"):
+            parts.append(field.get("name"))
+        elif kind in ("OBJECT", "INTERFACE") and depth > 1:
+            inner = raw_selection(ftype, depth - 1, trail + (type_name,))
+            if inner:
+                parts.append("{} {{ {} }}".format(field.get("name"), inner))
+        if len(parts) > 60:
+            break
+    return " ".join(parts)
+
+
+def raw_plan():
+    """How this console serves the raw record, read from the schema."""
+    if _RAW_PLAN[0] is not None:
+        return _RAW_PLAN[0] or None
+    _RAW_PLAN[0] = False
+    payload, problem = call(ROOT_QUERY, {}, "reading the root queries")
+    if problem:
+        return None
+    roots = ((payload.get("data") or {}).get("__type") or {}).get("fields") or []
+
+    def id_argument(field):
+        """The one required id-shaped argument, if that is all it takes."""
+        needed = [a for a in field.get("args") or []
+                  if (a.get("type") or {}).get("kind") == "NON_NULL"]
+        if len(needed) != 1:
+            return None
+        arg = needed[0]
+        kind, name = type_of(arg.get("type"))
+        if kind != "SCALAR" or "id" not in (arg.get("name") or "").lower():
+            return None
+        return arg.get("name"), name or "String"
+
+    ordered = sorted(roots, key=lambda f: (
+        SINGLE_ALERT_QUERIES.index(f.get("name"))
+        if f.get("name") in SINGLE_ALERT_QUERIES else len(SINGLE_ALERT_QUERIES)))
+    for field in ordered:
+        argument = id_argument(field)
+        if not argument:
+            continue
+        kind, type_name = type_of(field.get("type"))
+        if kind not in ("OBJECT", "INTERFACE") or not type_name:
+            continue
+        carried = {f.get("name"): f for f in describe(type_name).get("fields") or []}
+        for wanted in RAW_FIELDS:
+            if wanted not in carried:
+                continue
+            raw_kind, raw_type = type_of(carried[wanted].get("type"))
+            if raw_kind in ("SCALAR", "ENUM"):
+                body = wanted
+            else:
+                inner = raw_selection(raw_type)
+                if not inner:
+                    continue
+                body = "{} {{ {} }}".format(wanted, inner)
+            _RAW_PLAN[0] = {"query": field["name"], "arg": argument[0],
+                            "argType": argument[1], "field": wanted,
+                            "body": body}
+            say("raw record: {}({}: ...) {{ {} }}".format(
+                field["name"], argument[0], wanted))
+            return _RAW_PLAN[0]
+    say("raw record: no root query on this console takes an alert id and "
+        "returns a raw field, so the Raw data tab cannot be read here")
+    return None
+
+
+def harvest(document, keys, found=None, depth=0):
+    """Every value under one of `keys`, wherever it sits in the record."""
+    if found is None:
+        found = {}
+    if depth > 12:
+        return found
+    if isinstance(document, dict):
+        for key, value in document.items():
+            if key in keys and not isinstance(value, (dict, list)):
+                found.setdefault(key, value)
+            harvest(value, keys, found, depth + 1)
+    elif isinstance(document, list):
+        for item in document:
+            harvest(item, keys, found, depth + 1)
+    return found
+
+
+def raw_state(label="raw data"):
+    """state / state_id and their neighbours, as the Raw data tab has them."""
+    plan = raw_plan()
+    if not plan:
+        return None
+    query = ("query R(${arg}: {argType}!) {{ {query}({arg}: ${arg}) "
+             "{{ {body} }} }}").format(**plan)
+    payload, problem = call(query, {plan["arg"]: alert_id}, "reading " + label)
+    if problem:
+        return None
+    holder = (payload.get("data") or {}).get(plan["query"]) or {}
+    record = holder.get(plan["field"]) if isinstance(holder, dict) else None
+    if isinstance(record, str):
+        try:
+            record = json.loads(record)
+        except ValueError:
+            pass
+    found = harvest(record, STATE_KEYS)
+    if found:
+        say("  {}: {}".format(label, ", ".join(
+            "{}={!r}".format(k, v) for k, v in sorted(found.items()))))
+    else:
+        say("  {}: none of {} appear in the record"
+            .format(label, ", ".join(STATE_KEYS)))
+    return found
+
+
 def build_filter():
     """A filter that names this one alert, built from the schema.
 
@@ -588,6 +736,7 @@ def send(action_id, body, label, target=None):
 def try_status():
     """Find the id the console accepts, then the payload that applies."""
     before = status_now()
+    raw_before = raw_state("raw data before")
     learn_mutation_args()
     learn_result_shape()
     fields = type_fields("TriggerPayloadInput")
@@ -595,18 +744,42 @@ def try_status():
     say("payload shapes to try: {}".format(json.dumps(shapes)))
     targets = build_targets()
 
+    wanted = str(WANT_STATUS).upper()
+
+    def moved(raw):
+        """True if the raw record's own state has become what was asked for."""
+        for key in ("state", "status"):
+            value = (raw or {}).get(key)
+            if value and str(value).replace(" ", "_").upper() == wanted:
+                return True
+        number = STATE_IDS.get(wanted)
+        for key in ("state_id", "status_id"):
+            if number is not None and (raw or {}).get(key) == number:
+                return True
+        return False
+
     def applied(patient=False):
-        """Read the status back, giving an accepted action time to run."""
+        """Read it all back, giving an accepted action time to run.
+
+        Both documents are read: the unified alert's status and the Raw data
+        tab's state. Either one moving is the action having worked - and if
+        they disagree, that is worth seeing rather than guessing at.
+        """
         deadline = time.time() + (APPLY_WAIT if patient else 0)
         while True:
             after = status_now()
-            if after and str(after).upper() == str(WANT_STATUS).upper():
+            raw_after[0] = raw_state("raw data now")
+            if after and str(after).upper() == wanted:
                 return after
+            if moved(raw_after[0]):
+                say("  the raw record moved but the alert's status did not")
+                return (raw_after[0] or {}).get("state") or wanted
             if time.time() >= deadline:
                 return None
             say("  not yet - reading again in {:.0f}s".format(APPLY_POLL))
             time.sleep(APPLY_POLL)
 
+    raw_after = [raw_before]
     accepted = []
     for action_id in STATUS_IDS:
         if any(w in action_id.lower() for w in NEVER):
@@ -628,7 +801,8 @@ def try_status():
                 action_id, json.dumps(shapes[0]), json.dumps(targets[0])))
             return {"action_id": action_id, "payload": shapes[0],
                     "target": targets[0], "status_before": before,
-                    "status_after": after}
+                    "status_after": after, "raw_before": raw_before,
+                    "raw_after": raw_after[0]}
         say("  {} accepted, state still {!r}".format(action_id, before))
 
         if took_it:
@@ -639,7 +813,8 @@ def try_status():
             # rather than by sending the call again.
             return {"action_id": None, "accepted_ids": accepted,
                     "status_before": before, "last_reply": reply,
-                    "target": targets[0], "payload": shapes[0]}
+                    "target": targets[0], "payload": shapes[0],
+                    "raw_before": raw_before, "raw_after": raw_after[0]}
 
         # The id is one the console has. Now the two things that could still
         # be wrong: what the payload says, and what the call is pointed at.
@@ -657,11 +832,13 @@ def try_status():
                         action_id, json.dumps(body), json.dumps(target)))
                     return {"action_id": action_id, "payload": body,
                             "target": target, "status_before": before,
-                            "status_after": after}
+                            "status_after": after, "raw_before": raw_before,
+                            "raw_after": raw_after[0]}
         break      # the id is right; the payload or the target is not
 
     return {"action_id": None, "accepted_ids": accepted,
-            "status_before": before, "last_reply": LAST_REPLY[0]}
+            "status_before": before, "last_reply": LAST_REPLY[0],
+            "raw_before": raw_before, "raw_after": raw_after[0]}
 
 
 def main():
@@ -707,6 +884,8 @@ def main():
             "status_after": found.get("status_after"),
             "accepted_ids": found.get("accepted_ids"),
             "last_reply": found.get("last_reply") or LAST_REPLY[0],
+            "raw_before": found.get("raw_before"),
+            "raw_after": found.get("raw_after"),
             "target": found.get("target"),
             "message": (
                 ("status set. The action's id is the ALERT id and the "
