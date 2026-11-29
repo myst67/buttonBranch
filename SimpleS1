@@ -79,9 +79,15 @@ STATE_NAMES = {"NEW": "New", "IN PROGRESS": "In Progress",
                "RESOLVED": "Resolved"}
 want_state = STATE_NAMES.get(want_state.upper(), want_state)
 
+#: No scope here. accountIds and siteIds were a guess at what
+#: SimpleScopeResponse carries, the type does not declare them, and GraphQL
+#: rejects the whole query over one undefined field - so a guess at a field
+#: nobody needs cost the alert read itself. The scope is harvested from the
+#: raw record instead, where it can be looked for by name rather than
+#: assumed.
 ALERT = """
 query A($f: [FilterInput!]) { alerts(filters: $f, first: 1) { edges { node {
-  id name status updatedAt detectionTime { scope { accountIds siteIds } }
+  id name status updatedAt
 } } } }
 """
 
@@ -162,16 +168,46 @@ def update_document(record, uid, name):
     return body
 
 
-def scope_of(node):
+def find_id(document, word):
+    """The first id-shaped value whose path mentions `word`.
+
+    The path, not the key: the account id is at cloud.account.uid on this
+    record, where the key alone is "uid" and says nothing. Matching the
+    whole path finds it, and finds metadata.siteId too.
+    """
+    out = []
+
+    def walk(node, path="", depth=0):
+        if depth > 10 or out:
+            return
+        if isinstance(node, list):
+            for item in node[:20]:
+                walk(item, path, depth + 1)
+        elif isinstance(node, dict):
+            for key, value in node.items():
+                here = "{}.{}".format(path, key).lower()
+                if isinstance(value, (dict, list)):
+                    walk(value, "{}.{}".format(path, key), depth + 1)
+                elif str(value).strip() and word in here:
+                    leaf = key.lower()
+                    if leaf in ("uid", "id") or "id" in leaf:
+                        out.append(str(value))
+                        return
+
+    walk(document)
+    return out[0] if out else None
+
+
+def scope_of(record):
+    """accountId:siteId, off the raw record, or whatever half of it exists."""
     given = _input("s1_scope")
     if given:
         return str(given)
-    scope = ((node.get("detectionTime") or {}).get("scope") or {})
-    account = (scope.get("accountIds") or [None])[0]
-    site = (scope.get("siteIds") or [None])[0]
+    account = find_id(record, "account")
+    site = find_id(record, "site")
     if account and site:
         return "{}:{}".format(account, site)
-    return str(account) if account else None
+    return account or None
 
 
 def post(body, scope):
@@ -205,6 +241,17 @@ def main():
     if missing:
         return {"ok": False, "message": "missing " + ", ".join(missing)}
 
+    # An input nobody filled in arrives as the placeholder Swimlane shows in
+    # the box, not as empty - so "Text Value" reached the console as an
+    # alert id and came back as a UUID parse error from the far end.
+    text = str(alert_id).strip()
+    if text.lower() in ("text value", "alert id", "none", "null") \
+            or " " in text:
+        return {"ok": False, "alert_id": text,
+                "message": "alert_id is {!r}, which is the placeholder from "
+                           "an unfilled input rather than an alert id - bind "
+                           "it to the record's Alert ID field".format(text)}
+
     node, record = look()
     if not node:
         return {"ok": False, "message": "the alert could not be read"}
@@ -221,7 +268,8 @@ def main():
 
     say("updating to {!r} (state_id {})".format(
         want_state, STATE_IDS.get(want_state.upper())))
-    sent = post(update_document(record, uid, node.get("name")), scope_of(node))
+    sent = post(update_document(record, uid, node.get("name")),
+                scope_of(record))
     if sent.get("http") not in (200, 201, 202):
         return {"ok": False, "before": before, "ingest": sent,
                 "message": "the ingest endpoint did not accept it"}
