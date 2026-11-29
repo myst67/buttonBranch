@@ -72,9 +72,20 @@ mutation AddNote($alertId: ID!, $text: String!, $type: ContentType) {
 """
 
 
-def call(query, variables, label):
+#: Print the whole request and the whole reply for the trigger calls.
+#:
+#: Everything so far has been inferred from a summary of what happened. The
+#: exact text sent and the exact text returned is the thing that settles it,
+#: and it is four lines.
+SHOW_TRIGGER_CALLS = True
+
+
+def call(query, variables, label, verbose=False):
     """One POST, with everything that can go wrong named rather than raised."""
     say("{}...".format(label))
+    if verbose and SHOW_TRIGGER_CALLS:
+        say("  SENDING: {}".format(" ".join(query.split())))
+        say("  WITH:    {}".format(json.dumps(variables)))
     began = time.time()
     try:
         response = requests.post(URL, headers=HEADERS, timeout=TIMEOUT,
@@ -108,6 +119,8 @@ def call(query, variables, label):
             .format(label, took, message[:300]))
         return None, message[:300]
     say("{}: OK in {:.1f}s".format(label, took))
+    if verbose and SHOW_TRIGGER_CALLS:
+        say("  REPLIED: {}".format(json.dumps(payload.get("data"))[:400]))
     return payload, None
 
 
@@ -234,7 +247,7 @@ def status_value(fields):
 
 STATUS_NOW = """
 query S($filters: [FilterInput!]) { alerts(filters: $filters, first: 1) {
-  edges { node { id status } }
+  edges { node { id status updatedAt } }
 } }
 """
 
@@ -276,8 +289,10 @@ def status_now():
         return None
     edges = (((payload.get("data") or {}).get("alerts") or {})
              .get("edges") or [])
-    value = ((edges[0].get("node") or {}).get("status")) if edges else None
-    say("  status is {!r}".format(value))
+    node = (edges[0].get("node") or {}) if edges else {}
+    value = node.get("status")
+    say("  the alert's status is {!r} (updatedAt {})"
+        .format(value, node.get("updatedAt")))
     return value
 
 
@@ -345,10 +360,10 @@ def send(action_id, body, label, target=None):
          "payload": body}]
     query = TRIGGER_SCOPED if "scope" in variables else TRIGGER
     selected = TRIGGER_SCOPED_SELECTED if "scope" in variables else TRIGGER_SELECTED
-    payload, problem = call(query, variables, label)
+    payload, problem = call(query, variables, label, verbose=True)
     if problem and "subselection" in str(problem).lower():
         payload, problem = call(selected, variables,
-                                label + " (with a selection)")
+                                label + " (with a selection)", verbose=True)
     return problem
 
 
