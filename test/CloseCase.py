@@ -90,6 +90,13 @@ CLAIM_FIELDS = {
     "timeToResolve": ("Time To Resolve", "time-to-resolve"),
     "verdict": ("analyst-verdict", "Analyst Verdict", "Ti Tag", "ti-tag"),
     "notes": ("Case Notes", "case-notes", "Notes", "notes"),
+    # The multi-line field the sync fills with the whole alert. The read-back
+    # is appended here, so what SentinelOne holds can be read in Swimlane
+    # without opening the console.
+    "rawData": ("ssa.sentinelone-siem-alert-details",
+                "SentinelOne SIEM Alert Details",
+                "sentinelone-siem-alert-details", "raw-data", "Raw Data",
+                "raw_data"),
 }
 
 #: What each button does. One script serves all four: the task behind each
@@ -381,6 +388,26 @@ CONSOLE_PUSH = "note"
 #: and a claim that reached Swimlane and not the console is a known state,
 #: where a timeout is not.
 CONSOLE_BUDGET_SECONDS = 25
+
+#: After acting, ask SentinelOne what it NOW holds and write that into the
+#: raw-data field.
+#:
+#: This is the answer to "did the console actually take it". The note proves
+#: the connection works and proves nothing about the status, because a
+#: mutation can be accepted and applied to nothing. Reading the alert back
+#: and putting its own words on the record means the question is settled in
+#: Swimlane, next to the claim, rather than by opening the console and
+#: comparing by eye.
+#:
+#: Costs one console call, skipped when the task is out of time.
+READ_BACK_AFTER = True
+
+#: What to read back. Each is a field on the alert.
+READ_BACK_FIELDS = ("status", "analystVerdict", "assignee", "updatedAt")
+
+#: Keep this many previous read-backs in the field, newest first. The point
+#: is to compare a press against the one before it.
+READ_BACK_KEEP = 5
 
 #: Seconds from the START of the script after which no console call is made.
 #:
@@ -1204,7 +1231,96 @@ def over_budget():
     return (time.time() - _console_started) > CONSOLE_BUDGET_SECONDS
 
 
-def tell_console(who, facts=None):
+READ_BACK_QUERY = """
+query AlertNow($filters: [FilterInput!]) {
+  alerts(filters: $filters, first: 1) {
+    edges { node { id status analystVerdict updatedAt
+                   assignee { userId fullName email } } }
+  }
+}
+"""
+
+
+def read_back(record, done, problems):
+    """Ask the console what it holds now, and put that on the record.
+
+    Written whatever the answer. A read-back showing the status unchanged is
+    the useful result, not a failure to report - it is the difference between
+    "the mutation was accepted" and "the alert changed", which is the whole
+    question.
+    """
+    if not (READ_BACK_AFTER and alert_id):
+        return None
+    field = resolve(CLAIM_FIELDS["rawData"])
+    if not field:
+        print("  no raw-data field on this application, so nothing was "
+              "read back into it")
+        return None
+    if out_of_time():
+        print("  skipping the read-back: out of time")
+        return None
+
+    try:
+        payload = post_graphql(READ_BACK_QUERY, {
+            "filters": [{"fieldId": "id",
+                         "stringEqual": {"value": alert_id}}]})
+    except Exception as error:
+        node, failure = {}, str(error)[:200]
+    else:
+        edges = (((payload.get("data") or {}).get("alerts") or {})
+                 .get("edges") or [])
+        node, failure = ((edges[0].get("node") or {}) if edges else {}), None
+
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    lines = ["=" * 58,
+             "{}  SentinelOne after '{}'".format(stamp, action)]
+    if failure:
+        lines.append("  could not read the alert back: {}".format(failure))
+    elif not node:
+        lines.append("  the console returned no alert for id {}".format(alert_id))
+    else:
+        assignee = node.get("assignee") or {}
+        shown = {
+            "status": node.get("status"),
+            "analystVerdict": node.get("analystVerdict"),
+            "assignee": (assignee.get("email") or assignee.get("fullName")
+                         or assignee.get("userId")) if assignee else None,
+            "updatedAt": node.get("updatedAt"),
+        }
+        for key in READ_BACK_FIELDS:
+            lines.append("  {:<16} {!r}".format(key, shown.get(key)))
+        # The comparison that matters, stated rather than left to the reader.
+        wanted = PLAN.get("console_status")
+        if wanted:
+            got = str(shown.get("status") or "")
+            lines.append("  wanted status {!r} -> console says {!r}: {}"
+                         .format(wanted, got,
+                                 "APPLIED" if got.upper() == wanted.upper()
+                                 else "NOT APPLIED"))
+    lines.append("  Swimlane did: {}".format("; ".join(done) or "nothing"))
+    for line in problems:
+        lines.append("  not done: {}".format(line[:160]))
+
+    block = "\n".join(lines)
+    previous = stored(record, field) or ""
+    kept = [b for b in str(previous).split("=" * 58) if b.strip()]
+    text = block + ("\n" + ("=" * 58).join(kept[:READ_BACK_KEEP - 1])
+                    if kept else "")
+    for line in lines:
+        print(line)
+    if DRY_RUN:
+        print("  (dry run: the raw-data field was not written)")
+        return None
+    try:
+        record[field] = text
+        record.save()
+    except Exception as error:
+        print("  could not write the raw-data field: {}".format(str(error)[:160]))
+        return None
+    return field
+
+
+def tell_console(who, record=None, facts=None):
     """Assign the alert in SentinelOne and move its status. Never fatal."""
     global _console_started
     _console_started = time.time()
@@ -1235,7 +1351,11 @@ def tell_console(who, facts=None):
                 "status and assignee not pushed: CONSOLE_PUSH is {!r}. Run "
                 "the probe task to find this console's action id, then set it "
                 "to 'full'.".format(CONSOLE_PUSH))
+        # No read-back here: main does it for every path, and doing it in
+        # both ran it twice - two blocks on the record and one console round
+        # trip spent for nothing, on the one call that has a timeout.
         print("console calls took {:.1f}s".format(time.time() - _console_started))
+        flush()
         return done, problems
 
     assign = (pick_mutation(ASSIGN_MUTATIONS)
@@ -1661,7 +1781,7 @@ def main():
     # happened in Swimlane, so failing the task here would be a lie.
     step("call SentinelOne")
     stamp_field = resolve(CLAIM_FIELDS[PLAN["stamp"]]) if PLAN.get("stamp") else None
-    done, problems = tell_console(who, {
+    done, problems = tell_console(who, record, {
         "measured": measured, "sla": sla,
         "claimed_at": values.get(stamp_field) if stamp_field else None,
     })
@@ -1669,6 +1789,11 @@ def main():
         print("console: {}".format(line))
     for line in problems:
         print("console NOT updated: {}".format(line))
+
+    written_to = read_back(record, done, problems)
+    if written_to:
+        print("read-back written to {!r}".format(written_to))
+
     if _console_started:
         print("console calls took {:.1f}s".format(time.time() - _console_started))
 
