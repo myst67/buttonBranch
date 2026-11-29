@@ -143,6 +143,22 @@ STATUS_IDS = (
     "S1/alert/status", "S1/alert/setStatus", "updateStatus",
 )
 
+#: The members of TriggerActionsResult that mean the console took it.
+#: ActionsTriggered is what a working call returns; TriggerActionsScheduled
+#: carries a bulkActionTriggerId and an executionId, which is the console
+#: saying it has queued the work rather than done it.
+TRIGGERED = ("ActionsTriggered", "TriggerActionsScheduled",
+             "TriggerActionsSuccess")
+
+#: How long to keep reading the status after the console accepts the action.
+#:
+#: These are bulk actions and they are asynchronous. The run that finally
+#: got ActionsTriggered read the status back a tenth of a second later and
+#: saw NEW - which is not the action failing, it is the action not having
+#: happened yet.
+APPLY_WAIT = float(_input("apply_wait", 10))
+APPLY_POLL = 1.5
+
 #: state -> state_id, as the raw data pairs them. A numeric field wants the
 #: number rather than the word.
 STATE_IDS = {"NEW": 1, "IN_PROGRESS": 2, "IN PROGRESS": 2, "CLOSED": 3,
@@ -521,13 +537,13 @@ def build_targets():
     built = build_filter()
     if built:
         shapes.append({"filter": built})
+    # No scope variant. ScopeSelectorInput declares scopeIds and scopeType,
+    # but the console refuses both together -
+    #   Value: {scopeIds=[...], scopeType=ACCOUNT} could not be parsed into
+    #   an instance of ...common.filter.ScopeSelector
+    # - and a scope is an account or a site in any case, not an alert. The
+    # filter is what names the alert.
     shapes.append({})
-    if "scope" in ARGS:
-        scope_type = enum_default("ScopeType", ("account", "site"))
-        scope = {"scopeIds": [alert_id]}
-        if scope_type:
-            scope["scopeType"] = scope_type
-        shapes.append({"scope": scope})
     say("ways to target the alert: {}".format(json.dumps(shapes)))
     return shapes
 
@@ -579,10 +595,17 @@ def try_status():
     say("payload shapes to try: {}".format(json.dumps(shapes)))
     targets = build_targets()
 
-    def applied():
-        after = status_now()
-        return (after if after and
-                str(after).upper() == str(WANT_STATUS).upper() else None)
+    def applied(patient=False):
+        """Read the status back, giving an accepted action time to run."""
+        deadline = time.time() + (APPLY_WAIT if patient else 0)
+        while True:
+            after = status_now()
+            if after and str(after).upper() == str(WANT_STATUS).upper():
+                return after
+            if time.time() >= deadline:
+                return None
+            say("  not yet - reading again in {:.0f}s".format(APPLY_POLL))
+            time.sleep(APPLY_POLL)
 
     accepted = []
     for action_id in STATUS_IDS:
@@ -594,7 +617,12 @@ def try_status():
         if problem:
             continue
         accepted.append(action_id)
-        after = applied()
+        reply = LAST_REPLY[0] or {}
+        took_it = reply.get("__typename") in TRIGGERED
+        if took_it:
+            say("  the console took it: {} - waiting up to {:.0f}s for it "
+                "to run".format(reply.get("__typename"), APPLY_WAIT))
+        after = applied(patient=took_it)
         if after:
             say("APPLIED: {} / {} / {}".format(
                 action_id, json.dumps(shapes[0]), json.dumps(targets[0])))
@@ -602,6 +630,16 @@ def try_status():
                     "target": targets[0], "status_before": before,
                     "status_after": after}
         say("  {} accepted, state still {!r}".format(action_id, before))
+
+        if took_it:
+            # The console named the alert, took the action and said so.
+            # Nothing is learned by pointing the same action somewhere else:
+            # either it is still queued, or something on the alert itself is
+            # refusing it, and both are answered by looking at the console
+            # rather than by sending the call again.
+            return {"action_id": None, "accepted_ids": accepted,
+                    "status_before": before, "last_reply": reply,
+                    "target": targets[0], "payload": shapes[0]}
 
         # The id is one the console has. Now the two things that could still
         # be wrong: what the payload says, and what the call is pointed at.
@@ -612,7 +650,8 @@ def try_status():
                 if send(action_id, body, "    {} / {}".format(
                         json.dumps(body), json.dumps(target)), target):
                     continue
-                after = applied()
+                after = applied(
+                    patient=(LAST_REPLY[0] or {}).get("__typename") in TRIGGERED)
                 if after:
                     say("APPLIED: {} / {} / {}".format(
                         action_id, json.dumps(body), json.dumps(target)))
@@ -679,6 +718,13 @@ def main():
                 "status set with the action id {!r} and payload {}".format(
                     found["action_id"], json.dumps(found.get("payload")))
                 if done else
+                "the console took the action ({}) but the status still "
+                "read {!r} after {:.0f}s - it is queued, or something on the "
+                "alert is refusing it".format(
+                    (found.get("last_reply") or {}).get("__typename"),
+                    found.get("status_before"), APPLY_WAIT)
+                if (found.get("last_reply") or {}).get("__typename") in TRIGGERED
+                else
                 "the note was written; no action id changed the state. "
                 "Accepted but did nothing: {}".format(
                     found.get("accepted_ids") or "none - every id was unknown")
