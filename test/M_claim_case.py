@@ -1,0 +1,329 @@
+"""Claim a case.
+
+One press: stamp it, own it, measure it, and tell SentinelOne.
+
+  Claimed Time          now
+  Offense Assigned To   whoever pressed it
+  Alert Status          In Progress
+  Time To Respond       now - when the alert arrived
+  SLA Time Respond      the target for this severity
+  SLA Respond Met       Yes / No
+  SLA Respond Over By   minutes past the target, when missed
+
+Then a note on the alert in SentinelOne saying who did what and when.
+That note is the last thing and cannot hold anything up: the record is
+already saved by the time it is attempted, and it is wrapped so a slow or
+refusing console costs the press nothing.
+
+Nothing here can quietly decide not to run. Every field it writes and
+every one it cannot is printed with the reason.
+
+----------------------------------------------------------------------
+Inputs
+
+  swimlane_user          required   credentials
+  swimlane_pwd           required   credentials
+  record_id              required   record : Record ID
+  claimed_by             optional   record : Assigned To - User/Groups
+  alert_id               optional   record : Alert ID - for the note
+  sentinelone_api_token  optional   credentials - for the note
+  s1_console_url         optional   credentials - for the note
+  app_name               optional   overrides APP_NAME
+----------------------------------------------------------------------
+"""
+
+import json
+from datetime import datetime, timezone
+
+from swimlane import Swimlane
+
+APP_NAME = "Test | SentinelOne Case Management Application"
+
+#: Each of these is tried in turn; the first spelling the application has
+#: is the one written to. A field addressed by a name it does not have
+#: takes the value silently and keeps nothing, which is why every one of
+#: these carries both the key and the display name.
+FIELDS = {
+    "claimed_at":   ("claimed_at", "Claimed Time", "claimed-time"),
+    "assigned_to":  ("na.offense-assigned-to", "Offense Assigned To"),
+    "status":       ("alert-status", "Alert Status"),
+    "respond":      ("time-to-respond", "time_to_respond", "Time To Respond"),
+    "sla_target":   ("sla-time-respond", "SLA Time Respond"),
+    "sla_met":      ("sla-respond-met", "SLA Respond Met"),
+    "sla_over":     ("sla-respond-over-by", "SLA Respond Over By"),
+    "severity":     ("alert-severity", "Alert Severity", "sev-tag", "Sev Tag"),
+}
+
+#: When the alert arrived, in order of preference.
+ARRIVED_FROM = ("Detection Time", "detection-time", "Detected At",
+                "detected-at", "Opened Time", "opened-time",
+                "Created At", "created-at", "First Seen At", "first-seen-at")
+
+CLAIM_STATUS = "In Progress"
+UNIT = "minutes"
+
+#: severity -> minutes allowed to respond. Keep in step with the sync
+#: script's table, or the two will disagree about the same case.
+SLA_RESPOND = {"critical": 15, "high": 30, "medium": 120, "low": 480,
+               "info": None, "informational": None}
+
+#: How long to give the console. The record is saved before this runs, so
+#: the only thing a timeout costs is the note.
+NOTE_TIMEOUT = 10
+
+
+def _input(name, default=None):
+    value = sw_context.inputs.get(name, default)
+    return default if value in (None, "", []) else value
+
+
+def clean(value):
+    """An input nobody filled in arrives as its placeholder, not as empty."""
+    text = str(value or "").strip()
+    return None if text.lower() in ("text value", "none", "null", "") else text
+
+
+def to_datetime(value):
+    if isinstance(value, datetime):
+        return value
+    if not value:
+        return None
+    text = str(value).strip().replace("Z", "+00:00")
+    for pattern in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
+                    "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S",
+                    "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, pattern)
+        except ValueError:
+            continue
+    return None
+
+
+def aware(value):
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def app_field_names(app):
+    """Every name and key this application answers to."""
+    names = set()
+    for attribute in ("field_definitions", "_fields_by_name", "fields"):
+        value = getattr(app, attribute, None)
+        items = []
+        if isinstance(value, dict):
+            items = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            items = [(None, body) for body in value]
+        for key, body in items:
+            if isinstance(key, str):
+                names.add(key)
+            if isinstance(body, dict):
+                for which in ("name", "key"):
+                    if body.get(which):
+                        names.add(body[which])
+            elif isinstance(body, str):
+                names.add(body)
+        if names:
+            break
+    return names
+
+
+def note_text(who, when, minutes, target, met, over):
+    lines = ["Swimlane claim by {}".format(who or "unknown"),
+             "Case status: {}".format(CLAIM_STATUS),
+             "Claimed at: {}".format(when.isoformat())]
+    if minutes is None:
+        lines.append("Time to respond: not measured")
+    else:
+        lines.append("Time to respond: {} {}".format(minutes, UNIT))
+    if target is None:
+        lines.append("SLA: no target for this severity")
+    elif met is None:
+        lines.append("SLA: {} {} target".format(target, UNIT))
+    else:
+        lines.append("SLA: {} {} target, {}{}".format(
+            target, UNIT, "met" if met else "MISSED",
+            "" if met else " by {} {}".format(over, UNIT)))
+    return "\n".join(lines)
+
+
+def tell_console(text):
+    """A note on the alert. Best effort - the record is already saved."""
+    token = clean(_input("sentinelone_api_token"))
+    console = clean(_input("s1_console_url"))
+    alert_id = clean(_input("alert_id"))
+    if not (token and console and alert_id):
+        print("console: not told (needs sentinelone_api_token, "
+              "s1_console_url and alert_id)")
+        return None
+    import requests
+    query = ("mutation N($alertId: ID!, $text: String!, $plainText: String) "
+             "{ addAlertNote(alertId: $alertId, text: $text, "
+             "plainText: $plainText) { __typename } }")
+    try:
+        response = requests.post(
+            "{}/web/api/v2.1/unifiedalerts/graphql".format(
+                console.rstrip("/")),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "ApiToken {}".format(token)},
+            timeout=NOTE_TIMEOUT,
+            data=json.dumps({"query": query,
+                             "variables": {"alertId": alert_id, "text": text,
+                                           "plainText": text}}))
+        body = response.json()
+    except Exception as error:
+        print("console: the note failed ({}) - the claim is saved regardless"
+              .format(str(error)[:160]))
+        return False
+    if body.get("errors"):
+        print("console: refused the note: {}".format(
+            "; ".join(str(e.get("message")) for e in body["errors"])[:200]))
+        return False
+    print("console: note written")
+    return True
+
+
+def main():
+    swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
+                        _input("swimlane_user"), _input("swimlane_pwd"),
+                        verify_ssl=False)
+    app = swimlane.apps.get(name=_input("app_name", APP_NAME))
+
+    record_id = clean(_input("record_id"))
+    if not record_id:
+        print("record_id is empty - bind it to the record's Record ID")
+        return {"ok": False, "message": "no record_id"}
+    record = app.records.get(id=record_id)
+    names = app_field_names(app)
+    print("record {}".format(record_id))
+
+    def field(key):
+        for candidate in FIELDS[key]:
+            if candidate in names:
+                return candidate
+        return None
+
+    def read(key):
+        name = field(key)
+        if not name:
+            return None
+        try:
+            return record[name]
+        except Exception:
+            return None
+
+    now = datetime.now(timezone.utc)
+
+    # When did the alert arrive?
+    arrived, arrived_from = None, None
+    for candidate in ARRIVED_FROM:
+        if candidate not in names:
+            continue
+        try:
+            value = record[candidate]
+        except Exception:
+            continue
+        print("  {} = {!r}".format(candidate, value))
+        if value:
+            arrived = aware(to_datetime(value))
+            if arrived:
+                arrived_from = candidate
+                break
+            print("    ...not readable as a time")
+
+    minutes = None
+    if arrived is None:
+        print("no arrival time on this record; time to respond cannot be "
+              "calculated. Looked for: {}".format(", ".join(ARRIVED_FROM)))
+    else:
+        divisor = {"seconds": 1, "minutes": 60, "hours": 3600}[UNIT]
+        minutes = round((now - arrived).total_seconds() / divisor, 2)
+        print("arrived {} ({}), claimed {} -> {} {}".format(
+            arrived.isoformat(), arrived_from, now.isoformat(), minutes, UNIT))
+        if minutes < 0:
+            print("  negative, so not written - the arrival time is ahead of "
+                  "this server's clock")
+            minutes = None
+
+    # The SLA for this severity.
+    severity = str(read("severity") or "").strip().lower()
+    target = SLA_RESPOND.get(severity)
+    met = over = None
+    if target is None:
+        print("SLA: no respond target for severity {!r}".format(
+            severity or "unknown"))
+    elif minutes is not None:
+        met = minutes <= target
+        over = 0 if met else round(minutes - target, 2)
+        print("SLA: {} {} target, {}{}".format(
+            target, UNIT, "met" if met else "MISSED",
+            "" if met else " by {} {}".format(over, UNIT)))
+
+    # Who pressed it.
+    who = clean(_input("claimed_by"))
+    if not who:
+        context = getattr(sw_context, "user", None)
+        who = (getattr(context, "email", None)
+               or getattr(context, "display_name", None)
+               or (context if isinstance(context, str) else None))
+    print("claimed by {!r}".format(who))
+
+    # Write everything, once.
+    writing = {"claimed_at": now, "status": CLAIM_STATUS}
+    if who:
+        writing["assigned_to"] = who
+    if minutes is not None:
+        writing["respond"] = minutes
+    if target is not None:
+        writing["sla_target"] = target
+        if met is not None:
+            writing["sla_met"] = "Yes" if met else "No"
+            writing["sla_over"] = over
+
+    written, skipped = {}, []
+    for key, value in writing.items():
+        name = field(key)
+        if not name:
+            skipped.append("{} (no field matches {})".format(
+                key, ", ".join(repr(c) for c in FIELDS[key])))
+            continue
+        try:
+            record[name] = value
+            written[name] = value
+            print("  {} <- {!r}".format(name, value))
+        except Exception as error:
+            skipped.append("{} ({})".format(name, str(error)[:140]))
+    for line in skipped:
+        print("  not written: {}".format(line))
+
+    if written:
+        record.save()
+        print("saved")
+
+    noted = tell_console(note_text(who, now, minutes, target, met, over))
+
+    return {"ok": True, "claimed": True, "record_updated": bool(written),
+            "time_to_respond": minutes, "unit": UNIT,
+            "arrived_from": arrived_from, "claimed_at": now.isoformat(),
+            "claimed_by": who, "severity": severity or None,
+            "sla_target": target, "sla_met": met, "sla_over_by": over,
+            "console_noted": noted, "skipped": skipped,
+            "written": sorted(written),
+            "message": "claimed by {}{}".format(
+                who or "unknown",
+                "; time to respond {} {}".format(minutes, UNIT)
+                if minutes is not None else
+                "; time to respond not measured")}
+
+
+result = main()
+try:
+    sw_outputs
+except NameError:
+    print("RESULT: {}".format(json.dumps(result, default=str)))
+else:
+    if isinstance(sw_outputs, dict):
+        sw_outputs.update(result)
+    elif isinstance(sw_outputs, list):
+        sw_outputs.append(result)
