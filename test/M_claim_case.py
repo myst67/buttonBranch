@@ -35,9 +35,50 @@ Inputs
 """
 
 import json
+import sys
+import time
 from datetime import datetime, timezone
 
+import requests
+
+#: Every HTTP call gets a deadline, and this happens before the SDK is
+#: imported so that the SDK's own calls are covered too.
+#:
+#: requests has no default timeout and the swimlane SDK sets none, so a call
+#: that never answers blocks for ever: the fields get written, the note gets
+#: sent, and then the task sits there because a later call - a lazy field
+#: read, a directory lookup - is waiting on a socket with no deadline on it.
+#: A press that does all its work and never finishes is exactly that.
+HTTP_TIMEOUT = 20
+
+_send = requests.Session.request
+
+
+def _with_deadline(self, method, url, **kwargs):
+    kwargs.setdefault("timeout", HTTP_TIMEOUT)
+    return _send(self, method, url, **kwargs)
+
+
+requests.Session.request = _with_deadline
+
 from swimlane import Swimlane
+
+STARTED = time.time()
+
+
+def step(label):
+    """Say what is about to happen, and flush.
+
+    A killed task loses whatever is sitting in the buffer, so the log of a
+    press that hung ends at the last thing that finished rather than at the
+    thing that hung. Printing before each step, and flushing, means the last
+    line is the one that did not come back.
+    """
+    print("[{:>6.1f}s] {}".format(time.time() - STARTED, label))
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
 
 APP_NAME = "Test | SentinelOne Case Management Application"
 
@@ -209,9 +250,11 @@ def tell_console(text):
 
 
 def main():
+    step("connecting to Swimlane")
     swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
                         _input("swimlane_user"), _input("swimlane_pwd"),
                         verify_ssl=False)
+    step("fetching the application")
     app = swimlane.apps.get(name=_input("app_name", APP_NAME))
 
     tracking_id = clean(_input("tracking_id"))
@@ -432,9 +475,11 @@ def main():
         print("  not written: {}".format(line))
 
     if written:
+        step("saving")
         record.save()
         print("saved")
 
+        step("reading the fields back")
         # Read every field back. A selection field given a value that is not
         # one of its options keeps nothing and says nothing - no error, no
         # exception, the write simply does not happen - and the only way to
@@ -449,9 +494,11 @@ def main():
                 print("  {} did not stick. If it is a dropdown, {!r} is "
                       "probably not one of its options.".format(name, value))
 
+    step("telling SentinelOne")
     noted = tell_console(note_text(email or who, now, minutes,
                                    target, met, over))
 
+    step("done")
     return {"ok": True, "claimed": True, "record_updated": bool(written),
             "time_to_respond": minutes, "unit": UNIT,
             "arrived_from": arrived_from, "claimed_at": now.isoformat(),
