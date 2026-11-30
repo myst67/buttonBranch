@@ -202,7 +202,32 @@ def main():
                    .format(str(_input("record_id"))))
         print(message)
         return {"ok": False, "message": message}
-    record = app.records.get(id=record_id)
+    # Two different things wear the name "record id". The internal id is a
+    # long hex string and is what records.get(id=) wants; the tracking id is
+    # what the case shows on screen - TSCM-4652 - and needs a different
+    # lookup. Binding the wrong one is easy and the failure is a flat "not
+    # found", so both are accepted.
+    looks_tracking = "-" in record_id and not record_id.replace("-", "").isalnum() \
+        or ("-" in record_id and any(c.isalpha() for c in record_id.split("-")[0]))
+    record = None
+    if not looks_tracking:
+        try:
+            record = app.records.get(id=record_id)
+        except Exception as error:
+            print("not found by internal id ({}); trying it as a tracking id"
+                  .format(str(error)[:120]))
+    if record is None:
+        try:
+            record = app.records.get(tracking_id=record_id)
+            print("found by tracking id")
+        except Exception as error:
+            message = ("no record for {!r}. The record_id input wants the "
+                       "internal id (a long hex string), which 'record : "
+                       "Record ID' supplies; the tracking id (TSCM-1234) "
+                       "works too. {}".format(record_id, str(error)[:120]))
+            print(message)
+            return {"ok": False, "message": message}
+
     names = app_field_names(app)
     print("record {}".format(record_id))
 
