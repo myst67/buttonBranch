@@ -54,6 +54,10 @@ FIELDS = {
     "severity":     ("alert-severity", "Alert Severity", "sev-tag", "Sev Tag"),
 }
 
+#: Where the alert id lives on the application, for finding a case when no
+#: record id arrives.
+ALERT_ID_FIELDS = ("Alert ID", "alert-id", "alert_id")
+
 #: When the alert arrived, in order of preference.
 ARRIVED_FROM = ("Detection Time", "detection-time", "Detected At",
                 "detected-at", "Opened Time", "opened-time",
@@ -191,45 +195,58 @@ def main():
     app = swimlane.apps.get(name=_input("app_name", APP_NAME))
 
     record_id = clean(_input("record_id"))
-    if not record_id:
-        # A record-bound input arrives as the placeholder, not as empty,
-        # when nothing supplies a record - which in the debugger means no
-        # record was selected to run against.
-        message = ("record_id came through as {!r}, which is the placeholder "
-                   "shown when no record is supplying it. In the debugger, "
-                   "pick one under 'Select a Record to Run Task Against'; "
-                   "from the button on a case it is always there."
-                   .format(str(_input("record_id"))))
+    alert_id = clean(_input("alert_id"))
+    record = None
+
+    # Two different things wear the name "record id", and on this
+    # application a third: a field on the layout called Record ID that is
+    # blank on every case. An input bound to that arrives empty and nothing
+    # says so. So the id is tried every way it might have come, and the
+    # alert id - which is on the record and is what the case is really keyed
+    # by - stands in when none of them work.
+    if record_id:
+        looks_tracking = ("-" in record_id
+                          and any(c.isalpha() for c in record_id.split("-")[0]))
+        if not looks_tracking:
+            try:
+                record = app.records.get(id=record_id)
+                print("record {} (by internal id)".format(record_id))
+            except Exception as error:
+                print("not found by internal id ({})".format(str(error)[:110]))
+        if record is None:
+            try:
+                record = app.records.get(tracking_id=record_id)
+                print("record {} (by tracking id)".format(record_id))
+            except Exception as error:
+                print("not found by tracking id ({})".format(str(error)[:110]))
+
+    if record is None and alert_id:
+        print("looking for the case with alert id {}".format(alert_id))
+        for field_name in ALERT_ID_FIELDS:
+            try:
+                found = list(app.records.search((field_name, "equals",
+                                                 alert_id)))
+            except Exception as error:
+                print("  {}: {}".format(field_name, str(error)[:110]))
+                continue
+            if found:
+                record = found[0]
+                record_id = record_id or alert_id
+                print("  found it by {}".format(field_name))
+                break
+            print("  {}: no match".format(field_name))
+
+    if record is None:
+        message = ("no case found. record_id came through as {!r} and "
+                   "alert_id as {!r}. Bind record_id to the system Record "
+                   "ID or to Tracking ID - not to a layout field of the "
+                   "same name - or bind alert_id, which is enough on its "
+                   "own.".format(str(_input("record_id")),
+                                 str(_input("alert_id"))))
         print(message)
         return {"ok": False, "message": message}
-    # Two different things wear the name "record id". The internal id is a
-    # long hex string and is what records.get(id=) wants; the tracking id is
-    # what the case shows on screen - TSCM-4652 - and needs a different
-    # lookup. Binding the wrong one is easy and the failure is a flat "not
-    # found", so both are accepted.
-    looks_tracking = "-" in record_id and not record_id.replace("-", "").isalnum() \
-        or ("-" in record_id and any(c.isalpha() for c in record_id.split("-")[0]))
-    record = None
-    if not looks_tracking:
-        try:
-            record = app.records.get(id=record_id)
-        except Exception as error:
-            print("not found by internal id ({}); trying it as a tracking id"
-                  .format(str(error)[:120]))
-    if record is None:
-        try:
-            record = app.records.get(tracking_id=record_id)
-            print("found by tracking id")
-        except Exception as error:
-            message = ("no record for {!r}. The record_id input wants the "
-                       "internal id (a long hex string), which 'record : "
-                       "Record ID' supplies; the tracking id (TSCM-1234) "
-                       "works too. {}".format(record_id, str(error)[:120]))
-            print(message)
-            return {"ok": False, "message": message}
 
     names = app_field_names(app)
-    print("record {}".format(record_id))
 
     def field(key):
         for candidate in FIELDS[key]:
