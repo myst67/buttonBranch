@@ -47,6 +47,10 @@ APP_NAME = "Test | SentinelOne Case Management Application"
 #: these carries both the key and the display name.
 FIELDS = {
     "claimed_at":   ("claimed_at", "Claimed Time", "claimed-time"),
+    # Two different fields holding two different things: the Users/Groups
+    # field takes the user, the text field takes their email address.
+    "assigned_user": ("assigned_to", "Assigned To - User/Groups",
+                      "assigned-to-user-groups", "Assigned To"),
     "assigned_to":  ("na.offense-assigned-to", "Offense Assigned To"),
     "status":       ("alert-status", "Alert Status"),
     "respond":      ("time-to-respond", "time_to_respond", "Time To Respond"),
@@ -323,19 +327,50 @@ def main():
             target, UNIT, "met" if met else "MISSED",
             "" if met else " by {} {}".format(over, UNIT)))
 
-    # Who pressed it.
-    who = clean(_input("claimed_by"))
-    if not who:
-        context = getattr(sw_context, "user", None)
-        who = (getattr(context, "email", None)
-               or getattr(context, "display_name", None)
-               or (context if isinstance(context, str) else None))
-    print("claimed by {!r}".format(who))
+    # Who pressed it, and their email - which are not the same thing.
+    #
+    # claimed_by is bound to the Users/Groups field, so it arrives as a
+    # display name: "Sudip". Offense Assigned To wants the address. The
+    # task's own user carries both, and where it does not the directory is
+    # asked by name.
+    context = getattr(sw_context, "user", None)
+    who = clean(_input("claimed_by")) or clean(
+        getattr(context, "display_name", None)) or clean(
+        getattr(context, "username", None))
+    email = clean(getattr(context, "email", None))
+    user_record = None
+
+    if "@" in str(who or ""):
+        email = email or who
+
+    if not email and who:
+        for lookup in ({"display_name": who}, {"username": who},
+                       {"email": who}):
+            try:
+                found = swimlane.users.get(**lookup)
+            except Exception:
+                continue
+            if found is not None:
+                user_record = found
+                email = clean(getattr(found, "email", None)) or email
+                print("directory: {} -> {}".format(
+                    list(lookup)[0], email or "no email on the record"))
+                break
+        if not email:
+            print("directory: no user matched {!r}, so Offense Assigned To "
+                  "gets the name rather than an address".format(who))
+
+    print("claimed by {!r}, email {!r}".format(who, email))
 
     # Write everything, once.
     writing = {"claimed_at": now, "status": CLAIM_STATUS}
-    if who:
-        writing["assigned_to"] = who
+    # The text field gets the address; the name only if there is no address.
+    if email or who:
+        writing["assigned_to"] = email or who
+    # The Users/Groups field wants the user itself - a string is accepted
+    # and kept by nothing.
+    if user_record is not None:
+        writing["assigned_user"] = user_record
     if minutes is not None:
         writing["respond"] = minutes
     if target is not None:
@@ -364,12 +399,14 @@ def main():
         record.save()
         print("saved")
 
-    noted = tell_console(note_text(who, now, minutes, target, met, over))
+    noted = tell_console(note_text(email or who, now, minutes,
+                                   target, met, over))
 
     return {"ok": True, "claimed": True, "record_updated": bool(written),
             "time_to_respond": minutes, "unit": UNIT,
             "arrived_from": arrived_from, "claimed_at": now.isoformat(),
-            "claimed_by": who, "severity": severity or None,
+            "claimed_by": who, "claimed_by_email": email,
+            "severity": severity or None,
             "sla_target": target, "sla_met": met, "sla_over_by": over,
             "console_noted": noted, "skipped": skipped,
             "written": sorted(written),
