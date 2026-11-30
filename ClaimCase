@@ -120,6 +120,21 @@ FIELDS = {
 #: record id arrives.
 ALERT_ID_FIELDS = ("Alert ID", "alert-id", "alert_id")
 
+#: Which Claim Status values this button belongs to, and what to say when it
+#: is pressed on a case in some other state.
+#:
+#: Hiding the wrong buttons is a layout condition and does not always hold -
+#: a stale form, a case changed in another tab, a button left visible
+#: because the condition was not set. So the script says it too, by name,
+#: rather than doing something half-right on a case that was not in the
+#: state the press assumed.
+THIS_BUTTON = "Claim Case"
+ALLOWED_FROM = ("", "On Hold")
+ELSEWHERE = {
+    "Claimed": "it is already claimed - use Close Case or Hold Case",
+    "Closed": "it is closed - use Re - Investigate to reopen it",
+}
+
 #: When the alert arrived, in order of preference.
 ARRIVED_FROM = ("Detection Time", "detection-time", "Detected At",
                 "detected-at", "Opened Time", "opened-time",
@@ -350,6 +365,20 @@ def main():
 
     now = datetime.now(timezone.utc)
 
+    # Is this the right button for the case as it stands?
+    state = str(read("claim_status") or "").strip()
+    if state not in ALLOWED_FROM:
+        message = "{} does not apply to this case: {}.".format(
+            THIS_BUTTON,
+            ELSEWHERE.get(state)
+            or "its status is {!r}, and this button is for {}".format(
+                state, " or ".join(repr(a or "unclaimed")
+                                   for a in ALLOWED_FROM)))
+        print(message)
+        return {"ok": False, "claimed": False, "record_updated": False,
+                "case_status": state or None, "wrong_button": True,
+                "message": message}
+
     # Already claimed? Say so and write nothing.
     #
     # A save fires the application's own update triggers, so a task wired to
@@ -357,7 +386,10 @@ def main():
     # save, for as long as anything is watching. Nothing here needs to run
     # twice on the same case, so the second pass stops at this line and the
     # loop cannot start.
-    held = read("claimed_at")
+    # Only when it is actually held by someone. A case on hold has a claim
+    # timestamp too - it was claimed before it was held - and picking it
+    # back up is the whole point of the Claim button being there.
+    held = read("claimed_at") if state == "Claimed" else None
     if held and not str(_input("reclaim", "")).lower().startswith(("y", "t")):
         who_has_it = read("assigned_to") or read("assigned_user")
         message = ("already claimed at {} by {} - nothing written. Pass "
