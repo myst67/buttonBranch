@@ -277,6 +277,28 @@ def app_field_names(app):
     return names
 
 
+#: sw_context.user is a dictionary, not an object - Swimlane's own help
+#: text beside the debugger says so - and the spelling of its keys varies
+#: between versions, so each is tried in turn.
+DISPLAY_KEYS = ("displayName", "display_name", "name", "userName",
+                "username", "fullName", "full_name")
+EMAIL_KEYS = ("email", "emailAddress", "email_address", "mail")
+
+
+def context_value(container, names):
+    """A value out of sw_context.user, whether it is a dict or an object."""
+    if container is None:
+        return None
+    for name in names:
+        if isinstance(container, dict):
+            value = container.get(name)
+        else:
+            value = getattr(container, name, None)
+        if value not in (None, "", []):
+            return value
+    return None
+
+
 def set_user_field(record, name, user):
     """Put a user in a Users/Groups field, whichever shape the field is.
 
@@ -526,10 +548,20 @@ def main():
     # task's own user carries both, and where it does not the directory is
     # asked by name.
     context = getattr(sw_context, "user", None)
-    who = clean(_input("reopened_by")) or clean(_input("claimed_by")) or clean(
-        getattr(context, "display_name", None)) or clean(
-        getattr(context, "username", None))
-    email = clean(getattr(context, "email", None))
+    if isinstance(context, dict):
+        print("sw_context.user is a dict with keys: {}".format(
+            ", ".join(sorted(str(k) for k in context)) or "none"))
+    else:
+        print("sw_context.user is a {}".format(type(context).__name__))
+
+    # The presser comes first and the input is the fallback.
+    #
+    # It used to be the other way round, and the presser was read with
+    # getattr off a dictionary, which returns None every time. So the
+    # context contributed nothing, the input decided on its own, and the
+    # fields never followed whoever actually pressed the button.
+    who = clean(context_value(context, DISPLAY_KEYS)) or clean(_input("reopened_by")) or clean(_input("claimed_by"))
+    email = clean(context_value(context, EMAIL_KEYS))
     user_record = None
 
     if "@" in str(who or ""):
