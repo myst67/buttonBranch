@@ -173,6 +173,17 @@ CLOSE_STATUS = "Closed"
 #: Set to None to leave the field alone.
 CLOSED_FLAG = "Closed"
 
+#: Decimal places on the measured duration.
+#:
+#: The widget shows hours and minutes by dividing by sixty, and in binary
+#: floating point 1642.77 - 27*60 is 22.769999999999982. Any value with a
+#: fraction does that, so two decimals here still reads badly there.
+#:
+#: Whole minutes divide exactly and the widget shows 27:22. Set this to 0
+#: for that; the figure loses at most half a minute, which is not a
+#: distinction an SLA is measured on.
+DECIMALS = 2
+
 UNIT = "minutes"
 
 #: Write the SLA target field, or leave it alone.
@@ -473,7 +484,9 @@ def main():
               "calculated. Looked for: {}".format(", ".join(ARRIVED_FROM)))
     else:
         divisor = {"seconds": 1, "minutes": 60, "hours": 3600}[UNIT]
-        minutes = round((now - arrived).total_seconds() / divisor, 2)
+        minutes = round((now - arrived).total_seconds() / divisor, DECIMALS)
+        if DECIMALS == 0:
+            minutes = int(minutes)
         print("arrived {} ({}), closed {} -> {} {}".format(
             arrived.isoformat(), arrived_from, now.isoformat(), minutes, UNIT))
         if minutes < 0:
@@ -490,7 +503,7 @@ def main():
             severity or "unknown"))
     elif minutes is not None:
         met = minutes <= target
-        over = 0 if met else round(minutes - target, 2)
+        over = 0 if met else round(minutes - target, DECIMALS)
         print("SLA: {} {} target, {}{}".format(
             target, UNIT, "met" if met else "MISSED",
             "" if met else " by {} {}".format(over, UNIT)))

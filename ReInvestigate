@@ -185,6 +185,17 @@ REOPEN_STATUS = "In Progress"
 #: Set to None to leave the field alone.
 REOPENED_FLAG = "Claimed"
 
+#: Decimal places on the measured duration.
+#:
+#: The widget shows hours and minutes by dividing by sixty, and in binary
+#: floating point 1642.77 - 27*60 is 22.769999999999982. Any value with a
+#: fraction does that, so two decimals here still reads badly there.
+#:
+#: Whole minutes divide exactly and the widget shows 27:22. Set this to 0
+#: for that; the figure loses at most half a minute, which is not a
+#: distinction an SLA is measured on.
+DECIMALS = 2
+
 UNIT = "minutes"
 
 #: Figures that stop being true the moment a case is reopened. The case
