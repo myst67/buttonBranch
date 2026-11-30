@@ -169,6 +169,17 @@ ELSEWHERE = {
     "Closed": "it is closed - use Re - Investigate to reopen it",
 }
 
+#: Decimal places on the measured duration.
+#:
+#: The widget shows hours and minutes by dividing by sixty, and in binary
+#: floating point 1642.77 - 27*60 is 22.769999999999982. Any value with a
+#: fraction does that, so two decimals here still reads badly there.
+#:
+#: Whole minutes divide exactly and the widget shows 27:22. Set this to 0
+#: for that; the figure loses at most half a minute, which is not a
+#: distinction an SLA is measured on.
+DECIMALS = 2
+
 UNIT = "minutes"
 
 #: How long to give the console. The record is saved before this runs, so
