@@ -65,6 +65,41 @@ from swimlane import Swimlane
 
 STARTED = time.time()
 
+#: Where the outcome of a press is written, so the analyst can read it.
+#:
+#: Swimlane's toast says only "<task> failed" - the exception text is not
+#: in it. So whatever happened, success or refusal, is written to the first
+#: of these fields the application has, and that is what the analyst sees
+#: on the form. Add a plain text field called Action Message if there is
+#: not one already.
+MESSAGE_FIELD = ("action-message", "Action Message", "last-action-message",
+                 "Last Action Message", "action_message", "case-message",
+                 "Case Message")
+
+#: The record and its field names, kept so the outcome can be written to it
+#: from outside main().
+RECORD = [None]
+NAMES = [set()]
+
+
+def write_outcome(text):
+    """Put the outcome on the record, whatever the press decided."""
+    if not text or RECORD[0] is None:
+        return
+    for candidate in MESSAGE_FIELD:
+        if candidate not in NAMES[0]:
+            continue
+        try:
+            RECORD[0][candidate] = str(text)[:2000]
+            RECORD[0].save()
+            print("outcome written to {!r}".format(candidate))
+        except Exception as error:
+            print("could not write the outcome to {!r}: {}".format(
+                candidate, str(error)[:120]))
+        return
+    print("no field for the outcome - add a text field called Action "
+          "Message and the reason will show on the form")
+
 #: Raise when the press is refused, instead of returning quietly.
 #:
 #: Swimlane marks a task failed only when it raises. A refusal returned as
@@ -358,6 +393,7 @@ def main():
         return {"ok": False, "message": message}
 
     names = app_field_names(app)
+    RECORD[0], NAMES[0] = record, names
 
     def field(key):
         for candidate in FIELDS[key]:
@@ -603,6 +639,10 @@ def run_with_deadline():
 
 
 result = run_with_deadline()
+
+# Whatever happened, say so on the record. The toast carries only the task
+# name, so this is where the analyst reads why a press was refused.
+write_outcome(result.get("message"))
 try:
     sw_outputs
 except NameError:
