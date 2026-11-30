@@ -824,6 +824,33 @@ def resolve(field):
     return None
 
 
+def suggest(candidates, limit=6):
+    """App fields that look like what was being searched for.
+
+    A skipped field currently says what it looked for and nothing about
+    what is actually there, which leaves the reader to go and compare the
+    two by hand. Naming the near misses turns that into a glance.
+    """
+    words = set()
+    for candidate in (candidates if isinstance(candidates, (tuple, list))
+                      else (candidates,)):
+        for part in normalised(str(candidate)).replace("-", " ").split():
+            if len(part) > 2:
+                words.add(part)
+    if not words:
+        return ""
+    hits = []
+    for name in sorted(KNOWN_NAMES):
+        low = normalised(name).replace("-", " ")
+        if any(word in low for word in words):
+            hits.append(name)
+    if not hits:
+        return ""
+    shown = ", ".join(repr(h) for h in hits[:limit])
+    return " The application has {}{}.".format(
+        shown, " and others" if len(hits) > limit else "")
+
+
 def for_option(field, value):
     """The option this value means, or None when the field will not take it."""
     options = OPTIONS.get(field)
@@ -1749,8 +1776,9 @@ def claim(app, record, who):
     def put(key, value, as_option=False):
         field = resolve(CLAIM_FIELDS[key])
         if not field:
-            skipped.append("{} (no field matches {!r})"
-                           .format(key, CLAIM_FIELDS[key]))
+            skipped.append("{} (no field matches {!r}.{})"
+                           .format(key, CLAIM_FIELDS[key],
+                                   suggest(CLAIM_FIELDS[key])))
             return
         if as_option:
             value = for_option(field, value)
@@ -1815,8 +1843,12 @@ def claim(app, record, who):
                 measured = elapsed(
                     opened_at(record, ask_console=not out_of_time()), now)
                 if measured is None:
-                    skipped.append("{} (no arrival time on the record, and "
-                                   "none from the console)".format(key))
+                    skipped.append(
+                        "{} (nothing on the record says when the alert "
+                        "arrived, and the console was not asked or did not "
+                        "say. Looked for {}.{})".format(
+                            key, ", ".join(repr(c) for c in OPENED_FROM[:6]),
+                            suggest(OPENED_FROM[:8])))
                 else:
                     values[field] = measured
 
