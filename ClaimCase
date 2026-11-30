@@ -65,71 +65,6 @@ from swimlane import Swimlane
 
 STARTED = time.time()
 
-#: Where the outcome of a press is written, so the analyst can read it.
-#:
-#: Swimlane's toast says only "<task> failed" - the exception text is not
-#: in it. So whatever happened, success or refusal, is written to the first
-#: of these fields the application has, and that is what the analyst sees
-#: on the form. Add a plain text field called Action Message if there is
-#: not one already.
-MESSAGE_FIELD = ("action-message", "Action Message", "last-action-message",
-                 "Last Action Message", "action_message", "case-message",
-                 "Case Message")
-
-#: The record and its field names, kept so the outcome can be written to it
-#: from outside main().
-RECORD = [None]
-NAMES = [set()]
-
-
-def outcome_field():
-    """The field to write the outcome to, found loosely.
-
-    An exact name match is too brittle here: this application prefixes some
-    keys - na.offense-assigned-to - and a field added through the builder
-    gets whatever key the builder gave it. So the names are compared with
-    the separators and case taken out, and a name merely containing "action
-    message" counts.
-    """
-    for candidate in MESSAGE_FIELD:
-        if candidate in NAMES[0]:
-            return candidate
-
-    def plain(text):
-        out = str(text).lower()
-        for character in ("_", "-", ".", "/"):
-            out = out.replace(character, " ")
-        return " ".join(out.split())
-
-    for wanted in ("action message", "case message", "last action"):
-        for name in sorted(NAMES[0]):
-            if wanted in plain(name):
-                return name
-    for name in sorted(NAMES[0]):
-        if plain(name).endswith("message"):
-            return name
-    return None
-
-
-def write_outcome(text):
-    """Put the outcome on the record, whatever the press decided."""
-    if not text or RECORD[0] is None:
-        return
-    name = outcome_field()
-    if not name:
-        print("no field for the outcome. Add a text field whose name "
-              "contains 'Action Message' and the reason will show on the "
-              "form. The application has: {}".format(
-                  ", ".join(sorted(NAMES[0]))[:400]))
-        return
-    try:
-        RECORD[0][name] = str(text)[:2000]
-        RECORD[0].save()
-        print("outcome written to {!r}".format(name))
-    except Exception as error:
-        print("could not write the outcome to {!r}: {}".format(
-            name, str(error)[:160]))
-
 #: Raise when the press is refused, instead of returning quietly.
 #:
 #: Swimlane marks a task failed only when it raises. A refusal returned as
@@ -423,7 +358,6 @@ def main():
         return {"ok": False, "message": message}
 
     names = app_field_names(app)
-    RECORD[0], NAMES[0] = record, names
 
     def field(key):
         for candidate in FIELDS[key]:
@@ -669,10 +603,6 @@ def run_with_deadline():
 
 
 result = run_with_deadline()
-
-# Whatever happened, say so on the record. The toast carries only the task
-# name, so this is where the analyst reads why a press was refused.
-write_outcome(result.get("message"))
 try:
     sw_outputs
 except NameError:
