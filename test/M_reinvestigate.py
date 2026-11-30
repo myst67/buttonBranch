@@ -135,8 +135,9 @@ FIELDS = {
                      "hold-reason", "Hold Reason"),
     # Two different fields holding two different things: the Users/Groups
     # field takes the user, the text field takes their email address.
-    "assigned_user": ("assigned_to", "Assigned To - User/Groups",
-                      "assigned-to-user-groups", "Assigned To"),
+    "assigned_user": ("Assigned To - User/Groups", "assigned-to",
+                      "assigned_to", "assigned-to-user-groups",
+                      "Assigned To"),
     "assigned_to":  ("na.offense-assigned-to", "Offense Assigned To"),
     "status":       ("alert-status", "Alert Status"),
     "resolve":      ("time-to-resolve", "time_to_resolve", "Time To Resolve"),
@@ -469,23 +470,43 @@ def main():
     if "@" in str(who or ""):
         email = email or who
 
-    if not email and who:
-        # One lookup. Three were a round trip each against a directory that
-        # can be slow, on a press that has a user waiting on it.
-        lookup = {"email": who} if "@" in who else {"display_name": who}
+    # The directory is always asked, because the Users/Groups field will not
+    # take a name or an address - it wants the user record itself, and the
+    # task's context user is not one.
+    #
+    # This used to run only when the context carried no email, which is the
+    # unusual case. On a normal press the address was already known, the
+    # lookup was skipped, user_record stayed None, and the Users/Groups
+    # field was never written - no error, no line in the output, nothing on
+    # the record to suggest anything had been attempted.
+    tries = []
+    for lookup in ({"email": email},
+                   {"email": who} if "@" in str(who or "")
+                   else {"display_name": who}):
+        value = list(lookup.values())[0]
+        if value and lookup not in tries:
+            tries.append(lookup)
+
+    for lookup in tries:
+        wanted = list(lookup.values())[0]
         try:
             found = swimlane.users.get(**lookup)
         except Exception as error:
-            found = None
             print("directory: {} did not match {!r} ({})".format(
-                list(lookup)[0], who, str(error)[:90]))
+                list(lookup)[0], wanted, str(error)[:90]))
+            continue
         if found is not None:
             user_record = found
             email = clean(getattr(found, "email", None)) or email
             print("directory: {!r} -> {}".format(
-                who, email or "no email on that user"))
-        if not email:
-            print("no address found, so Offense Assigned To gets the name")
+                wanted, email or "no email on that user"))
+            break
+
+    if user_record is None:
+        print("no user record matched {!r}, so the Users/Groups field is "
+              "left alone".format(who))
+    if not email:
+        print("no address found, so Offense Assigned To gets the name")
 
     print("reopened by {!r}, email {!r}".format(who, email))
 
@@ -519,7 +540,21 @@ def main():
             written[name] = value
             print("  {} <- {!r}".format(name, value))
         except Exception as error:
-            skipped.append("{} ({})".format(name, str(error)[:140]))
+            # A Users/Groups field set to take more than one user refuses a
+            # plain assignment and hands out a cursor instead, which the
+            # user is added to.
+            added = False
+            if key == "assigned_user":
+                try:
+                    record[name].add(value)
+                    written[name] = value
+                    added = True
+                    print("  {} <- {!r} (added to the field's list)".format(
+                        name, value))
+                except Exception as second:
+                    error = second
+            if not added:
+                skipped.append("{} ({})".format(name, str(error)[:140]))
     for line in skipped:
         print("  not written: {}".format(line))
 
