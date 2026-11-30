@@ -55,7 +55,18 @@ _send = requests.Session.request
 
 
 def _with_deadline(self, method, url, **kwargs):
-    kwargs.setdefault("timeout", HTTP_TIMEOUT)
+    """A cap on every request, not a default.
+
+    This used to be a setdefault, which did nothing for the calls that
+    matter. The Swimlane SDK sets a timeout on every request of its own -
+    Swimlane.request does kwargs.setdefault('timeout', self._default_timeout)
+    and default_timeout is 60 - so the keyword was always already there and
+    one slow call could sit for the whole of this task's deadline.
+    """
+    given = kwargs.get("timeout")
+    if given is None or (isinstance(given, (int, float))
+                         and given > HTTP_TIMEOUT):
+        kwargs["timeout"] = HTTP_TIMEOUT
     return _send(self, method, url, **kwargs)
 
 
@@ -251,6 +262,51 @@ def app_field_names(app):
     return names
 
 
+def set_user_field(record, name, user):
+    """Put a user in a Users/Groups field, whichever shape the field is.
+
+    A single-select field takes the user object itself. A multi-select one
+    takes a list: handed the object, the SDK sees a User, decides it does
+    not need wrapping, and then tries to iterate it, which raises. Its
+    cursor's method is select(), not add().
+
+    The field is asked which it is and the right shape is tried first, but
+    all three are tried, because the answer depends on a field definition
+    this task does not control.
+    """
+    shape = None
+    try:
+        definition = record.get_field(name)
+        shape = "multi" if getattr(definition, "multiselect", False) else "single"
+        print("  {} is a {}-select {}".format(
+            name, shape, type(definition).__name__))
+    except Exception as error:
+        print("  could not read the definition of {} ({})".format(
+            name, str(error)[:80]))
+
+    attempts = [
+        ("set to the user itself", lambda: record.__setitem__(name, user)),
+        ("set to a list holding the user",
+         lambda: record.__setitem__(name, [user])),
+        ("added with the field's select()",
+         lambda: record[name].select(user)),
+    ]
+    if shape == "multi":
+        attempts = attempts[1:] + attempts[:1]
+
+    last = None
+    for how, attempt in attempts:
+        try:
+            attempt()
+            return how
+        except Exception as error:
+            last = error
+            print("  {} refused being {}: {}".format(
+                name, how, str(error)[:110]))
+    raise last if last is not None else Exception(
+        "nothing would set {}".format(name))
+
+
 def note_text(who, when, minutes, target, met, over):
     lines = ["Swimlane claim by {}".format(who or "unknown"),
              "Case status: {}".format(CLAIM_STATUS),
@@ -308,9 +364,18 @@ def tell_console(text):
 
 def main():
     step("connecting to Swimlane")
+    # default_timeout is the SDK's own per-request timeout and it is 60
+    # seconds out of the box - the whole of this task's deadline for a
+    # single call. verify_server_version costs a GET /settings on every
+    # connect and tells a press nothing. retry sleeps retry_interval
+    # seconds up to max_retries times on a 5xx, which is time this press
+    # does not have; a failure now is better than a slow one.
     swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
                         _input("swimlane_user"), _input("swimlane_pwd"),
-                        verify_ssl=False)
+                        verify_ssl=False,
+                        default_timeout=HTTP_TIMEOUT,
+                        verify_server_version=False,
+                        retry=False)
     step("fetching the application")
     app = swimlane.apps.get(name=_input("app_name", APP_NAME))
 
@@ -510,32 +575,33 @@ def main():
     # take a name or an address - it wants the user record itself, and the
     # task's context user is not one.
     #
-    # This used to run only when the context carried no email, which is the
-    # unusual case. On a normal press the address was already known, the
-    # lookup was skipped, user_record stayed None, and the Users/Groups
-    # field was never written - no error, no line in the output, nothing on
-    # the record to suggest anything had been attempted.
-    tries = []
-    for lookup in ({"email": email},
-                   {"email": who} if "@" in str(who or "")
-                   else {"display_name": who}):
-        value = list(lookup.values())[0]
-        if value and lookup not in tries:
-            tries.append(lookup)
+    # By display name only: the SDK's users.get takes id or display_name and
+    # nothing else, so an email keyword raises before a request is made.
+    # Where the address is all there is it is tried as a display name, which
+    # is what some tenants use, and the search matches on displayName
+    # exactly - a near miss finds nothing.
+    print("context user: display_name={!r} username={!r} email={!r}".format(
+        getattr(context, "display_name", None),
+        getattr(context, "username", None),
+        getattr(context, "email", None)))
 
-    for lookup in tries:
-        wanted = list(lookup.values())[0]
+    asked = []
+    for wanted in (who, email):
+        if not wanted or wanted in asked:
+            continue
+        asked.append(wanted)
         try:
-            found = swimlane.users.get(**lookup)
+            found = swimlane.users.get(display_name=wanted)
         except Exception as error:
-            print("directory: {} did not match {!r} ({})".format(
-                list(lookup)[0], wanted, str(error)[:90]))
+            print("directory: no user with display name {!r} ({})".format(
+                wanted, str(error)[:90]))
             continue
         if found is not None:
             user_record = found
             email = clean(getattr(found, "email", None)) or email
-            print("directory: {!r} -> {}".format(
-                wanted, email or "no email on that user"))
+            print("directory: {!r} -> {} (id {})".format(
+                wanted, email or "no email on that user",
+                getattr(found, "id", "?")))
             break
 
     if user_record is None:
@@ -576,25 +642,15 @@ def main():
                 key, ", ".join(repr(c) for c in FIELDS[key])))
             continue
         try:
-            record[name] = value
-            written[name] = value
-            print("  {} <- {!r}".format(name, value))
-        except Exception as error:
-            # A Users/Groups field set to take more than one user refuses a
-            # plain assignment and hands out a cursor instead, which the
-            # user is added to.
-            added = False
             if key == "assigned_user":
-                try:
-                    record[name].add(value)
-                    written[name] = value
-                    added = True
-                    print("  {} <- {!r} (added to the field's list)".format(
-                        name, value))
-                except Exception as second:
-                    error = second
-            if not added:
-                skipped.append("{} ({})".format(name, str(error)[:140]))
+                how = set_user_field(record, name, value)
+                print("  {} <- {!r} ({})".format(name, value, how))
+            else:
+                record[name] = value
+                print("  {} <- {!r}".format(name, value))
+            written[name] = value
+        except Exception as error:
+            skipped.append("{} ({})".format(name, str(error)[:140]))
     for line in skipped:
         print("  not written: {}".format(line))
 
