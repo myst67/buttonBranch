@@ -65,15 +65,26 @@ from swimlane import Swimlane
 
 STARTED = time.time()
 
+#: Give up after this many seconds and report, rather than hanging.
+#:
+#: Printing which step is running does not help when the task never
+#: finishes: Swimlane shows stdOutput once a task returns, so a press that
+#: hangs shows an empty Output panel and the log never arrives. The work is
+#: run on a thread instead and waited on for this long. If it is still going
+#: the thread is abandoned - it is a daemon, so it cannot hold the task open
+#: - and the press returns saying which step it was on.
+#:
+#: So the task always comes back, and a hang becomes a message naming where
+#: it hung instead of a spinner.
+DEADLINE = 60
+
+#: The step currently running, for the report if the deadline is reached.
+HERE = ["starting"]
+
 
 def step(label):
-    """Say what is about to happen, and flush.
-
-    A killed task loses whatever is sitting in the buffer, so the log of a
-    press that hung ends at the last thing that finished rather than at the
-    thing that hung. Printing before each step, and flushing, means the last
-    line is the one that did not come back.
-    """
+    """Say what is about to happen, and remember it."""
+    HERE[0] = label
     print("[{:>6.1f}s] {}".format(time.time() - STARTED, label))
     try:
         sys.stdout.flush()
@@ -514,7 +525,41 @@ def main():
                 "; time to respond not measured")}
 
 
-result = main()
+def run_with_deadline():
+    """main(), but it always comes back."""
+    import threading
+    box = {}
+
+    def work():
+        try:
+            box["result"] = main()
+        except Exception as error:          # a failure is a result too
+            import traceback
+            traceback.print_exc()
+            box["result"] = {"ok": False, "failed_at": HERE[0],
+                             "message": "{} at the step {!r}".format(
+                                 str(error)[:200], HERE[0])}
+
+    worker = threading.Thread(target=work)
+    worker.daemon = True                    # cannot hold the task open
+    worker.start()
+    worker.join(DEADLINE)
+
+    if worker.is_alive():
+        message = ("gave up after {}s while {}. Whatever was written before "
+                   "that point is saved; this press is not waiting for the "
+                   "rest.".format(DEADLINE, HERE[0]))
+        print(message)
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        return {"ok": False, "timed_out": True, "stuck_at": HERE[0],
+                "seconds": DEADLINE, "message": message}
+    return box.get("result") or {"ok": False, "message": "no result"}
+
+
+result = run_with_deadline()
 try:
     sw_outputs
 except NameError:
