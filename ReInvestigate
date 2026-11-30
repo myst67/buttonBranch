@@ -80,6 +80,17 @@ from swimlane import Swimlane
 
 STARTED = time.time()
 
+#: Raise when the press is refused, instead of returning quietly.
+#:
+#: Swimlane marks a task failed only when it raises. A refusal returned as
+#: a result is a task that succeeded and happened to say no, so the analyst
+#: gets the green "finished" toast and never reads the reason. Raising puts
+#: the message in front of them.
+#:
+#: The outputs are published first either way, so the result is on the
+#: record's task history whichever path it takes.
+RAISE_ON_REFUSAL = True
+
 #: Give up after this many seconds and report, rather than hanging.
 #:
 #: Printing which step is running does not help when the task never
@@ -406,7 +417,7 @@ def main():
         message = ("this case is not closed - nothing to re-investigate. "
                    "Pass force=yes to reopen it anyway.")
         print(message)
-        return {"ok": True, "reopened": False, "record_updated": False,
+        return {"ok": False, "reopened": False, "record_updated": False,
                 "message": message}
 
     reason = clean(_input("reason")) or clean(_input("reopen_reason"))
@@ -571,3 +582,8 @@ else:
         sw_outputs.update(result)
     elif isinstance(sw_outputs, list):
         sw_outputs.append(result)
+
+# Published first, then raised: the outputs are on the record either way,
+# and the analyst sees the reason rather than a green tick.
+if RAISE_ON_REFUSAL and not result.get("ok"):
+    raise Exception(result.get("message") or "the press was refused")
