@@ -58,6 +58,10 @@ FIELDS = {
     "sla_met":      ("sla-respond-met", "SLA Respond Met"),
     "sla_over":     ("sla-respond-over-by", "SLA Respond Over By"),
     "severity":     ("alert-severity", "Alert Severity", "sev-tag", "Sev Tag"),
+    # What the buttons key off. A task cannot enable or disable a button -
+    # that is a condition in the application builder - so it writes the
+    # thing the condition reads, and the builder does the rest.
+    "claim_status": ("claim-status", "Claim Status", "claim_status"),
 }
 
 #: Where the alert id lives on the application, for finding a case when no
@@ -70,6 +74,16 @@ ARRIVED_FROM = ("Detection Time", "detection-time", "Detected At",
                 "Created At", "created-at", "First Seen At", "first-seen-at")
 
 CLAIM_STATUS = "In Progress"
+
+#: Written to the Claim Status field, for the buttons to key off:
+#:
+#:   Claim Case    show when Claim Status is empty, or is not "Claimed"
+#:   Close Case    show when Claim Status is "Claimed"
+#:   Hold Case     show when Claim Status is "Claimed"
+#:
+#: Set to None to leave the field alone.
+CLAIMED_FLAG = "Claimed"
+
 UNIT = "minutes"
 
 #: severity -> minutes allowed to respond. Keep in step with the sync
@@ -364,6 +378,8 @@ def main():
 
     # Write everything, once.
     writing = {"claimed_at": now, "status": CLAIM_STATUS}
+    if CLAIMED_FLAG:
+        writing["claim_status"] = CLAIMED_FLAG
     # The text field gets the address; the name only if there is no address.
     if email or who:
         writing["assigned_to"] = email or who
