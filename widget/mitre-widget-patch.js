@@ -192,3 +192,24 @@ function countsFromSeries(series) {
 //
 // The forward slash is deliberately not a separator: Scheduled Task/Job and
 // SMB/Windows Admin Shares are single technique names.
+
+
+// === 4. Optional chaining, if the editor rejects it =======================
+//
+// Two lines in render() use `?.`, which an older parser will not accept.
+// They are the original widget's, not part of this change, but they stop
+// the file loading where `?.` is unsupported.
+//
+//   const maxHeight = this.config?.maxHeight;
+// becomes
+//   const maxHeight = this.config && this.config.maxHeight;
+//
+//   const useOriginalControls = this.config?.originalControls !== false;
+// becomes
+//   const useOriginalControls = !(this.config && this.config.originalControls === false);
+//
+// The second is not a direct swap. `this.config?.originalControls !== false`
+// is true when config is undefined, because undefined !== false - which is
+// how the classic controls stay the default when nobody set a config. The
+// rewrite keeps that; `this.config && this.config.originalControls !== false`
+// would not, and would silently switch the legend on an unconfigured widget.
