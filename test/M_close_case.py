@@ -132,6 +132,21 @@ FIELDS = {
 #: record id arrives.
 ALERT_ID_FIELDS = ("Alert ID", "alert-id", "alert_id")
 
+#: Which Claim Status values this button belongs to, and what to say when it
+#: is pressed on a case in some other state.
+#:
+#: Hiding the wrong buttons is a layout condition and does not always hold -
+#: a stale form, a case changed in another tab, a button left visible
+#: because the condition was not set. So the script says it too, by name,
+#: rather than doing something half-right on a case that was not in the
+#: state the press assumed.
+THIS_BUTTON = "Close Case"
+ALLOWED_FROM = ("Claimed", "On Hold")
+ELSEWHERE = {
+    "": "nobody has claimed it - press Claim Case first",
+    "Closed": "it is already closed - use Re - Investigate to reopen it",
+}
+
 #: When the alert arrived, in order of preference.
 ARRIVED_FROM = ("Detection Time", "detection-time", "Detected At",
                 "detected-at", "Opened Time", "opened-time",
@@ -361,6 +376,20 @@ def main():
             return None
 
     now = datetime.now(timezone.utc)
+
+    # Is this the right button for the case as it stands?
+    state = str(read("claim_status") or "").strip()
+    if state not in ALLOWED_FROM:
+        message = "{} does not apply to this case: {}.".format(
+            THIS_BUTTON,
+            ELSEWHERE.get(state)
+            or "its status is {!r}, and this button is for {}".format(
+                state, " or ".join(repr(a or "unclaimed")
+                                   for a in ALLOWED_FROM)))
+        print(message)
+        return {"ok": False, "closed": False, "record_updated": False,
+                "case_status": state or None, "wrong_button": True,
+                "message": message}
 
     # Already closed? Say so and write nothing.
     #
