@@ -395,7 +395,7 @@ def main():
             writing["sla_met"] = "Yes" if met else "No"
             writing["sla_over"] = over
 
-    written, skipped = {}, []
+    written, skipped, lost = {}, [], []
     for key, value in writing.items():
         name = field(key)
         if not name:
@@ -415,6 +415,20 @@ def main():
         record.save()
         print("saved")
 
+        # Read every field back. A selection field given a value that is not
+        # one of its options keeps nothing and says nothing - no error, no
+        # exception, the write simply does not happen - and the only way to
+        # know is to look afterwards.
+        for name, value in written.items():
+            try:
+                landed = record[name]
+            except Exception:
+                continue
+            if landed in (None, ""):
+                lost.append(name)
+                print("  {} did not stick. If it is a dropdown, {!r} is "
+                      "probably not one of its options.".format(name, value))
+
     noted = tell_console(note_text(email or who, now, minutes,
                                    target, met, over))
 
@@ -424,7 +438,7 @@ def main():
             "claimed_by": who, "claimed_by_email": email,
             "severity": severity or None,
             "sla_target": target, "sla_met": met, "sla_over_by": over,
-            "console_noted": noted, "skipped": skipped,
+            "console_noted": noted, "skipped": skipped, "not_kept": lost,
             "written": sorted(written),
             "message": "claimed by {}{}".format(
                 who or "unknown",
