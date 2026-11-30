@@ -378,13 +378,24 @@ def main():
         return None
 
     def read(key):
-        name = field(key)
-        if not name:
-            return None
-        try:
-            return record[name]
-        except Exception:
-            return None
+        """The first of a key's candidates that actually holds something.
+
+        Not the first that exists. Alert Severity is a field on this
+        application and is empty on alerts whose severity arrives as null;
+        Sev Tag holds the word. Reading only the first field that exists
+        found the empty one and stopped, so the severity came out blank and
+        with it the SLA target.
+        """
+        for candidate in FIELDS[key]:
+            if candidate not in names:
+                continue
+            try:
+                value = record[candidate]
+            except Exception:
+                continue
+            if value not in (None, "", []):
+                return value
+        return None
 
     now = datetime.now(timezone.utc)
 
