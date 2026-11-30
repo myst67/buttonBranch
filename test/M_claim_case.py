@@ -192,8 +192,16 @@ def main():
 
     record_id = clean(_input("record_id"))
     if not record_id:
-        print("record_id is empty - bind it to the record's Record ID")
-        return {"ok": False, "message": "no record_id"}
+        # A record-bound input arrives as the placeholder, not as empty,
+        # when nothing supplies a record - which in the debugger means no
+        # record was selected to run against.
+        message = ("record_id came through as {!r}, which is the placeholder "
+                   "shown when no record is supplying it. In the debugger, "
+                   "pick one under 'Select a Record to Run Task Against'; "
+                   "from the button on a case it is always there."
+                   .format(str(_input("record_id"))))
+        print(message)
+        return {"ok": False, "message": message}
     record = app.records.get(id=record_id)
     names = app_field_names(app)
     print("record {}".format(record_id))
