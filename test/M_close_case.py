@@ -90,23 +90,53 @@ RECORD = [None]
 NAMES = [set()]
 
 
+def outcome_field():
+    """The field to write the outcome to, found loosely.
+
+    An exact name match is too brittle here: this application prefixes some
+    keys - na.offense-assigned-to - and a field added through the builder
+    gets whatever key the builder gave it. So the names are compared with
+    the separators and case taken out, and a name merely containing "action
+    message" counts.
+    """
+    for candidate in MESSAGE_FIELD:
+        if candidate in NAMES[0]:
+            return candidate
+
+    def plain(text):
+        out = str(text).lower()
+        for character in ("_", "-", ".", "/"):
+            out = out.replace(character, " ")
+        return " ".join(out.split())
+
+    for wanted in ("action message", "case message", "last action"):
+        for name in sorted(NAMES[0]):
+            if wanted in plain(name):
+                return name
+    for name in sorted(NAMES[0]):
+        if plain(name).endswith("message"):
+            return name
+    return None
+
+
 def write_outcome(text):
     """Put the outcome on the record, whatever the press decided."""
     if not text or RECORD[0] is None:
         return
-    for candidate in MESSAGE_FIELD:
-        if candidate not in NAMES[0]:
-            continue
-        try:
-            RECORD[0][candidate] = str(text)[:2000]
-            RECORD[0].save()
-            print("outcome written to {!r}".format(candidate))
-        except Exception as error:
-            print("could not write the outcome to {!r}: {}".format(
-                candidate, str(error)[:120]))
+    name = outcome_field()
+    if not name:
+        print("no field for the outcome. Add a text field whose name "
+              "contains 'Action Message' and the reason will show on the "
+              "form. The application has: {}".format(
+                  ", ".join(sorted(NAMES[0]))[:400]))
         return
-    print("no field for the outcome - add a text field called Action "
-          "Message and the reason will show on the form")
+    try:
+        RECORD[0][name] = str(text)[:2000]
+        RECORD[0].save()
+        print("outcome written to {!r}".format(name))
+    except Exception as error:
+        print("could not write the outcome to {!r}: {}".format(
+            name, str(error)[:160]))
 
 #: Raise when the press is refused, instead of returning quietly.
 #:
