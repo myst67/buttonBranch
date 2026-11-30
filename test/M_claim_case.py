@@ -296,6 +296,25 @@ def main():
 
     now = datetime.now(timezone.utc)
 
+    # Already claimed? Say so and write nothing.
+    #
+    # A save fires the application's own update triggers, so a task wired to
+    # record-update as well as to the button re-enters itself: save, trigger,
+    # save, for as long as anything is watching. Nothing here needs to run
+    # twice on the same case, so the second pass stops at this line and the
+    # loop cannot start.
+    held = read("claimed_at")
+    if held and not str(_input("reclaim", "")).lower().startswith(("y", "t")):
+        who_has_it = read("assigned_to") or read("assigned_user")
+        message = ("already claimed at {} by {} - nothing written. Pass "
+                   "reclaim=yes to claim it again.".format(
+                       held, who_has_it or "someone"))
+        print(message)
+        return {"ok": True, "claimed": False, "record_updated": False,
+                "already_claimed_at": str(held),
+                "claimed_by": str(who_has_it) if who_has_it else None,
+                "message": message}
+
     # When did the alert arrive?
     arrived, arrived_from = None, None
     for candidate in ARRIVED_FROM:
@@ -358,21 +377,22 @@ def main():
         email = email or who
 
     if not email and who:
-        for lookup in ({"display_name": who}, {"username": who},
-                       {"email": who}):
-            try:
-                found = swimlane.users.get(**lookup)
-            except Exception:
-                continue
-            if found is not None:
-                user_record = found
-                email = clean(getattr(found, "email", None)) or email
-                print("directory: {} -> {}".format(
-                    list(lookup)[0], email or "no email on the record"))
-                break
+        # One lookup. Three were a round trip each against a directory that
+        # can be slow, on a press that has a user waiting on it.
+        lookup = {"email": who} if "@" in who else {"display_name": who}
+        try:
+            found = swimlane.users.get(**lookup)
+        except Exception as error:
+            found = None
+            print("directory: {} did not match {!r} ({})".format(
+                list(lookup)[0], who, str(error)[:90]))
+        if found is not None:
+            user_record = found
+            email = clean(getattr(found, "email", None)) or email
+            print("directory: {!r} -> {}".format(
+                who, email or "no email on that user"))
         if not email:
-            print("directory: no user matched {!r}, so Offense Assigned To "
-                  "gets the name rather than an address".format(who))
+            print("no address found, so Offense Assigned To gets the name")
 
     print("claimed by {!r}, email {!r}".format(who, email))
 
