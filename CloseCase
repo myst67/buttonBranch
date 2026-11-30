@@ -175,6 +175,14 @@ CLOSED_FLAG = "Closed"
 
 UNIT = "minutes"
 
+#: Write the SLA target field, or leave it alone.
+#:
+#: The target is a static figure per severity and this application already
+#: carries it, so the press does not overwrite it. The measurement and
+#: whether it was met are still worked out from the table below and
+#: written, because those are what the press establishes.
+WRITE_SLA_TARGET = False
+
 #: severity -> minutes allowed to resolve. Keep in step with the sync
 #: script's table, or the two will disagree about the same case.
 SLA_RESOLVE = {"critical": 240, "high": 480, "medium": 1440, "low": 4320,
@@ -537,7 +545,10 @@ def main():
     if minutes is not None:
         writing["resolve"] = minutes
     if target is not None:
-        writing["sla_target"] = target
+        if WRITE_SLA_TARGET:
+            writing["sla_target"] = target
+        else:
+            print("SLA target left as it is (WRITE_SLA_TARGET is False)")
         if met is not None:
             writing["sla_met"] = "Yes" if met else "No"
             writing["sla_over"] = over
