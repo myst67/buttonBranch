@@ -1,0 +1,506 @@
+"""Put a case on hold.
+
+One press: stamp it, mark it, say why, and tell SentinelOne.
+
+  Hold Time       now
+  Alert Status    On Hold
+  Claim Status    On Hold
+  Hold Reason     whatever was given, where the application has a field
+                  for it
+
+Then a note on the alert saying who put it on hold, when, and why.
+
+No SLA is touched. A hold is not a resolution and not a response - the
+clock the case is judged on keeps running, and recording a figure here
+would say it had stopped. Time To Respond, if the case was claimed first,
+stays as the claim measured it.
+
+SentinelOne has no On Hold either, so nothing is pushed to the console's
+status. The note carries it, which is the whole of what the console can be
+told.
+
+Built like the claim, and for the same reasons: every HTTP call carries a
+deadline because the SDK sets none; the whole press is run on a thread with
+a deadline of its own, because Swimlane only shows the log of a task that
+returns, so a press that hangs shows nothing at all; every field is read
+back after the save, because a selection field given a value it does not
+have keeps nothing and says nothing; and a case already on hold is left
+alone, because a save fires the application's update triggers and a task
+wired to those re-enters itself.
+
+----------------------------------------------------------------------
+Inputs
+
+  swimlane_user          required   credentials
+  swimlane_pwd           required   credentials
+  tracking_id            preferred  record : Tracking ID - TSCM-1234
+  record_id              optional   record : Record ID, if you prefer it
+  hold_reason            optional   why it is being held
+  held_by                optional   record : Assigned To - User/Groups
+  alert_id               optional   record : Alert ID - for the note, and
+                                    enough on its own to find the case
+  sentinelone_api_token  optional   credentials - for the note
+  s1_console_url         optional   credentials - for the note
+  app_name               optional   overrides APP_NAME
+  rehold                 optional   yes, to re-hold a case already held
+----------------------------------------------------------------------
+"""
+
+import json
+import sys
+import time
+from datetime import datetime, timezone
+
+import requests
+
+#: Every HTTP call gets a deadline, and this happens before the SDK is
+#: imported so that the SDK's own calls are covered too.
+#:
+#: requests has no default timeout and the swimlane SDK sets none, so a call
+#: that never answers blocks for ever: the fields get written, the note gets
+#: sent, and then the task sits there because a later call - a lazy field
+#: read, a directory lookup - is waiting on a socket with no deadline on it.
+#: A press that does all its work and never finishes is exactly that.
+HTTP_TIMEOUT = 20
+
+_send = requests.Session.request
+
+
+def _with_deadline(self, method, url, **kwargs):
+    kwargs.setdefault("timeout", HTTP_TIMEOUT)
+    return _send(self, method, url, **kwargs)
+
+
+requests.Session.request = _with_deadline
+
+from swimlane import Swimlane
+
+STARTED = time.time()
+
+#: Give up after this many seconds and report, rather than hanging.
+#:
+#: Printing which step is running does not help when the task never
+#: finishes: Swimlane shows stdOutput once a task returns, so a press that
+#: hangs shows an empty Output panel and the log never arrives. The work is
+#: run on a thread instead and waited on for this long. If it is still going
+#: the thread is abandoned - it is a daemon, so it cannot hold the task open
+#: - and the press returns saying which step it was on.
+#:
+#: So the task always comes back, and a hang becomes a message naming where
+#: it hung instead of a spinner.
+DEADLINE = 60
+
+#: The step currently running, for the report if the deadline is reached.
+HERE = ["starting"]
+
+
+def step(label):
+    """Say what is about to happen, and remember it."""
+    HERE[0] = label
+    print("[{:>6.1f}s] {}".format(time.time() - STARTED, label))
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+APP_NAME = "Test | SentinelOne Case Management Application"
+
+#: Each of these is tried in turn; the first spelling the application has
+#: is the one written to. A field addressed by a name it does not have
+#: takes the value silently and keeps nothing, which is why every one of
+#: these carries both the key and the display name.
+FIELDS = {
+    "claimed_at":   ("claimed_at", "Claimed Time", "claimed-time"),
+    "held_at":      ("held_at", "Hold Time", "hold-time", "Held At",
+                     "held-at", "On Hold Time"),
+    "hold_reason":  ("hold-reason", "Hold Reason", "hold_reason",
+                     "hold-notes", "Hold Notes"),
+    # Two different fields holding two different things: the Users/Groups
+    # field takes the user, the text field takes their email address.
+    "assigned_user": ("assigned_to", "Assigned To - User/Groups",
+                      "assigned-to-user-groups", "Assigned To"),
+    "assigned_to":  ("na.offense-assigned-to", "Offense Assigned To"),
+    "status":       ("alert-status", "Alert Status"),
+    "severity":     ("alert-severity", "Alert Severity", "sev-tag", "Sev Tag"),
+    # What the buttons key off. A task cannot enable or disable a button -
+    # that is a condition in the application builder - so it writes the
+    # thing the condition reads, and the builder does the rest.
+    "claim_status": ("claim-status", "Claim Status", "claim_status"),
+}
+
+#: Where the alert id lives on the application, for finding a case when no
+#: record id arrives.
+ALERT_ID_FIELDS = ("Alert ID", "alert-id", "alert_id")
+
+HOLD_STATUS = "On Hold"
+
+#: Written to the Claim Status field, for the buttons to key off:
+#:
+#:   Hold Case        show while Claim Status is "Claimed"
+#:   Claim Case       show again once it is "On Hold"
+#:
+#: Set to None to leave the field alone.
+HELD_FLAG = "On Hold"
+
+UNIT = "minutes"
+
+#: How long to give the console. The record is saved before this runs, so
+#: the only thing a timeout costs is the note.
+NOTE_TIMEOUT = 10
+
+
+def _input(name, default=None):
+    value = sw_context.inputs.get(name, default)
+    return default if value in (None, "", []) else value
+
+
+def clean(value):
+    """An input nobody filled in arrives as its placeholder, not as empty."""
+    text = str(value or "").strip()
+    return None if text.lower() in ("text value", "none", "null", "") else text
+
+
+def to_datetime(value):
+    if isinstance(value, datetime):
+        return value
+    if not value:
+        return None
+    text = str(value).strip().replace("Z", "+00:00")
+    for pattern in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
+                    "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S",
+                    "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, pattern)
+        except ValueError:
+            continue
+    return None
+
+
+def aware(value):
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def app_field_names(app):
+    """Every name and key this application answers to."""
+    names = set()
+    for attribute in ("field_definitions", "_fields_by_name", "fields"):
+        value = getattr(app, attribute, None)
+        items = []
+        if isinstance(value, dict):
+            items = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            items = [(None, body) for body in value]
+        for key, body in items:
+            if isinstance(key, str):
+                names.add(key)
+            if isinstance(body, dict):
+                for which in ("name", "key"):
+                    if body.get(which):
+                        names.add(body[which])
+            elif isinstance(body, str):
+                names.add(body)
+        if names:
+            break
+    return names
+
+
+def note_text(who, when, reason):
+    return "\n".join([
+        "Swimlane hold by {}".format(who or "unknown"),
+        "Case status: {}".format(HOLD_STATUS),
+        "Held at: {}".format(when.isoformat()),
+        "Reason: {}".format(reason or "not given"),
+        "The SLA clock keeps running; a hold is not a resolution."])
+
+
+def tell_console(text):
+    """A note on the alert. Best effort - the record is already saved."""
+    token = clean(_input("sentinelone_api_token"))
+    console = clean(_input("s1_console_url"))
+    alert_id = clean(_input("alert_id"))
+    if not (token and console and alert_id):
+        print("console: not told (needs sentinelone_api_token, "
+              "s1_console_url and alert_id)")
+        return None
+    import requests
+    query = ("mutation N($alertId: ID!, $text: String!, $plainText: String) "
+             "{ addAlertNote(alertId: $alertId, text: $text, "
+             "plainText: $plainText) { __typename } }")
+    try:
+        response = requests.post(
+            "{}/web/api/v2.1/unifiedalerts/graphql".format(
+                console.rstrip("/")),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "ApiToken {}".format(token)},
+            timeout=NOTE_TIMEOUT,
+            data=json.dumps({"query": query,
+                             "variables": {"alertId": alert_id, "text": text,
+                                           "plainText": text}}))
+        body = response.json()
+    except Exception as error:
+        print("console: the note failed ({}) - the hold is saved regardless"
+              .format(str(error)[:160]))
+        return False
+    if body.get("errors"):
+        print("console: refused the note: {}".format(
+            "; ".join(str(e.get("message")) for e in body["errors"])[:200]))
+        return False
+    print("console: note written")
+    return True
+
+
+def main():
+    step("connecting to Swimlane")
+    swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
+                        _input("swimlane_user"), _input("swimlane_pwd"),
+                        verify_ssl=False)
+    step("fetching the application")
+    app = swimlane.apps.get(name=_input("app_name", APP_NAME))
+
+    tracking_id = clean(_input("tracking_id"))
+    record_id = clean(_input("record_id"))
+    alert_id = clean(_input("alert_id"))
+    record = None
+
+    # The tracking id first - TSCM-4652, the one on the case, always
+    # populated, and unambiguous in a log.
+    if tracking_id:
+        try:
+            record = app.records.get(tracking_id=tracking_id)
+            print("record {} (by tracking id)".format(tracking_id))
+        except Exception as error:
+            print("no case with tracking id {} ({})"
+                  .format(tracking_id, str(error)[:110]))
+
+    # Two different things wear the name "record id", and on this
+    # application a third: a field on the layout called Record ID that is
+    # blank on every case. An input bound to that arrives empty and nothing
+    # says so. So the id is tried every way it might have come, and the
+    # alert id - which is on the record and is what the case is really keyed
+    # by - stands in when none of them work.
+    if record is None and record_id:
+        looks_tracking = ("-" in record_id
+                          and any(c.isalpha() for c in record_id.split("-")[0]))
+        if not looks_tracking:
+            try:
+                record = app.records.get(id=record_id)
+                print("record {} (by internal id)".format(record_id))
+            except Exception as error:
+                print("not found by internal id ({})".format(str(error)[:110]))
+        if record is None:
+            try:
+                record = app.records.get(tracking_id=record_id)
+                print("record {} (by tracking id)".format(record_id))
+            except Exception as error:
+                print("not found by tracking id ({})".format(str(error)[:110]))
+
+    if record is None and alert_id:
+        print("looking for the case with alert id {}".format(alert_id))
+        for field_name in ALERT_ID_FIELDS:
+            try:
+                found = list(app.records.search((field_name, "equals",
+                                                 alert_id)))
+            except Exception as error:
+                print("  {}: {}".format(field_name, str(error)[:110]))
+                continue
+            if found:
+                record = found[0]
+                record_id = record_id or alert_id
+                print("  found it by {}".format(field_name))
+                break
+            print("  {}: no match".format(field_name))
+
+    if record is None:
+        message = ("no case found. tracking_id came through as {!r}, "
+                   "record_id as {!r}, alert_id as {!r}. Any one of the "
+                   "three is enough; tracking_id wants the case's own id, "
+                   "TSCM-1234.".format(str(_input("tracking_id")),
+                                       str(_input("record_id")),
+                                       str(_input("alert_id"))))
+        print(message)
+        return {"ok": False, "message": message}
+
+    names = app_field_names(app)
+
+    def field(key):
+        for candidate in FIELDS[key]:
+            if candidate in names:
+                return candidate
+        return None
+
+    def read(key):
+        name = field(key)
+        if not name:
+            return None
+        try:
+            return record[name]
+        except Exception:
+            return None
+
+    now = datetime.now(timezone.utc)
+
+    # Already on hold? Say so and write nothing.
+    #
+    # A save fires the application's own update triggers, so a task wired to
+    # record-update as well as to the button re-enters itself: save, trigger,
+    # save, for as long as anything is watching. Nothing here needs to run
+    # twice on the same case, so the second pass stops at this line and the
+    # loop cannot start.
+    already = read("held_at")
+    if already and not str(_input("rehold", "")).lower().startswith(("y", "t")):
+        message = ("already on hold since {} - nothing written. Pass "
+                   "rehold=yes to hold it again.".format(already))
+        print(message)
+        return {"ok": True, "held": False, "record_updated": False,
+                "on_hold_since": str(already), "message": message}
+
+    reason = clean(_input("hold_reason"))
+    print("reason: {}".format(reason or "not given"))
+
+    # Who pressed it, and their email - which are not the same thing.
+    #
+    # claimed_by is bound to the Users/Groups field, so it arrives as a
+    # display name: "Sudip". Offense Assigned To wants the address. The
+    # task's own user carries both, and where it does not the directory is
+    # asked by name.
+    context = getattr(sw_context, "user", None)
+    who = clean(_input("held_by")) or clean(_input("claimed_by")) or clean(
+        getattr(context, "display_name", None)) or clean(
+        getattr(context, "username", None))
+    email = clean(getattr(context, "email", None))
+    user_record = None
+
+    if "@" in str(who or ""):
+        email = email or who
+
+    if not email and who:
+        # One lookup. Three were a round trip each against a directory that
+        # can be slow, on a press that has a user waiting on it.
+        lookup = {"email": who} if "@" in who else {"display_name": who}
+        try:
+            found = swimlane.users.get(**lookup)
+        except Exception as error:
+            found = None
+            print("directory: {} did not match {!r} ({})".format(
+                list(lookup)[0], who, str(error)[:90]))
+        if found is not None:
+            user_record = found
+            email = clean(getattr(found, "email", None)) or email
+            print("directory: {!r} -> {}".format(
+                who, email or "no email on that user"))
+        if not email:
+            print("no address found, so Offense Assigned To gets the name")
+
+    print("held by {!r}, email {!r}".format(who, email))
+
+    # Write everything, once.
+    writing = {"held_at": now, "status": HOLD_STATUS}
+    if HELD_FLAG:
+        writing["claim_status"] = HELD_FLAG
+    if reason:
+        writing["hold_reason"] = reason
+    # The text field gets the address; the name only if there is no address.
+    if email or who:
+        writing["assigned_to"] = email or who
+    # The Users/Groups field wants the user itself - a string is accepted
+    # and kept by nothing.
+    if user_record is not None:
+        writing["assigned_user"] = user_record
+
+    written, skipped, lost = {}, [], []
+    for key, value in writing.items():
+        name = field(key)
+        if not name:
+            skipped.append("{} (no field matches {})".format(
+                key, ", ".join(repr(c) for c in FIELDS[key])))
+            continue
+        try:
+            record[name] = value
+            written[name] = value
+            print("  {} <- {!r}".format(name, value))
+        except Exception as error:
+            skipped.append("{} ({})".format(name, str(error)[:140]))
+    for line in skipped:
+        print("  not written: {}".format(line))
+
+    if written:
+        step("saving")
+        record.save()
+        print("saved")
+
+        step("reading the fields back")
+        # Read every field back. A selection field given a value that is not
+        # one of its options keeps nothing and says nothing - no error, no
+        # exception, the write simply does not happen - and the only way to
+        # know is to look afterwards.
+        for name, value in written.items():
+            try:
+                landed = record[name]
+            except Exception:
+                continue
+            if landed in (None, ""):
+                lost.append(name)
+                print("  {} did not stick. If it is a dropdown, {!r} is "
+                      "probably not one of its options.".format(name, value))
+
+    step("telling SentinelOne")
+    noted = tell_console(note_text(email or who, now, reason))
+
+    step("done")
+    return {"ok": True, "held": True, "record_updated": bool(written),
+            "held_at": now.isoformat(), "held_by": who,
+            "held_by_email": email, "hold_reason": reason,
+            "console_noted": noted, "skipped": skipped, "not_kept": lost,
+            "written": sorted(written),
+            "message": "on hold, by {}{}".format(
+                who or "unknown",
+                " - {}".format(reason) if reason else
+                " - no reason given")}
+
+
+def run_with_deadline():
+    """main(), but it always comes back."""
+    import threading
+    box = {}
+
+    def work():
+        try:
+            box["result"] = main()
+        except Exception as error:          # a failure is a result too
+            import traceback
+            traceback.print_exc()
+            box["result"] = {"ok": False, "failed_at": HERE[0],
+                             "message": "{} at the step {!r}".format(
+                                 str(error)[:200], HERE[0])}
+
+    worker = threading.Thread(target=work)
+    worker.daemon = True                    # cannot hold the task open
+    worker.start()
+    worker.join(DEADLINE)
+
+    if worker.is_alive():
+        message = ("gave up after {}s while {}. Whatever was written before "
+                   "that point is saved; this press is not waiting for the "
+                   "rest.".format(DEADLINE, HERE[0]))
+        print(message)
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        return {"ok": False, "timed_out": True, "stuck_at": HERE[0],
+                "seconds": DEADLINE, "message": message}
+    return box.get("result") or {"ok": False, "message": "no result"}
+
+
+result = run_with_deadline()
+try:
+    sw_outputs
+except NameError:
+    print("RESULT: {}".format(json.dumps(result, default=str)))
+else:
+    if isinstance(sw_outputs, dict):
+        sw_outputs.update(result)
+    elif isinstance(sw_outputs, list):
+        sw_outputs.append(result)
