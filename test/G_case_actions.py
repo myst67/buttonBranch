@@ -1685,13 +1685,19 @@ def opened_at(record, ask_console=True):
     delays the save - which is how a press came to leave nothing behind at
     all. The figure is filled in afterwards instead.
     """
+    looked = []
     for candidate in OPENED_FROM:
         field = resolve(candidate)
         if not field:
             continue
         value = stored(record, field)
+        looked.append("{}={!r}".format(field, value))
         if value:
+            print("  measuring from {} = {!r}".format(field, value))
             return value
+    if looked:
+        print("  every arrival field on this record is empty: {}"
+              .format(", ".join(looked)))
     if not ask_console:
         return None
     tried = ", ".join(repr(c) for c in OPENED_FROM[:4])
@@ -1857,6 +1863,11 @@ def claim(app, record, who):
                            .format(key, CLAIM_FIELDS[key]))
         else:
             existing = stored(record, field)
+            if existing in (0, 0.0):
+                # A numeric field reading zero is empty, not measured. Left
+                # as "already recorded" it would block the real figure for
+                # the life of the case.
+                existing = None
             # Only the response is kept at its first value: re-closing a case
             # that was reopened should record the new resolution time.
             keep = KEEP_FIRST_RESPONSE and measure == "respond"
@@ -1876,6 +1887,8 @@ def claim(app, record, who):
                             key, ", ".join(repr(c) for c in OPENED_FROM[:6]),
                             suggest(OPENED_FROM[:8])))
                 else:
+                    print("  {} = {} {} (into {!r})".format(
+                        key, measured, DURATION_UNIT, field))
                     values[field] = measured
 
     sla = (sla_outcome(record, measured, values, skipped)
