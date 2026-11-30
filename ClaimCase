@@ -5,6 +5,7 @@ One press: stamp it, own it, measure it, and tell SentinelOne.
   Claimed Time          now
   Offense Assigned To   whoever pressed it
   Alert Status          In Progress
+  Threat Detection      Benign Positive, unless one is already chosen
   Time To Respond       now - when the alert arrived
   SLA Time Respond      the target for this severity
   SLA Respond Met       Yes / No
@@ -137,6 +138,8 @@ FIELDS = {
     # that is a condition in the application builder - so it writes the
     # thing the condition reads, and the builder does the rest.
     "claim_status": ("claim-status", "Claim Status", "claim_status"),
+    "verdict":      ("threat-detections", "Threat Detection",
+                     "threat_detection", "threat-detection"),
 }
 
 #: Where the alert id lives on the application, for finding a case when no
@@ -173,6 +176,19 @@ CLAIM_STATUS = "In Progress"
 #:
 #: Set to None to leave the field alone.
 CLAIMED_FLAG = "Claimed"
+
+#: The verdict to put under Threat Detection when a case is claimed, or
+#: None to leave the field alone.
+#:
+#: It is a starting position, not a finding - the investigation has not
+#: happened yet when this button is pressed. Close Case reads this same
+#: field, so a case claimed and then closed without anyone revisiting it
+#: closes as whatever is set here.
+CLAIM_VERDICT = "Benign Positive"
+
+#: Whether a verdict already on the case is left alone. True means an
+#: analyst who has chosen one keeps it; False means every claim resets it.
+CLAIM_VERDICT_ONLY_IF_EMPTY = True
 
 #: Decimal places on the measured duration.
 #:
@@ -648,6 +664,13 @@ def main():
     writing = {"claimed_at": now, "status": CLAIM_STATUS}
     if CLAIMED_FLAG:
         writing["claim_status"] = CLAIMED_FLAG
+    if CLAIM_VERDICT:
+        already = read("verdict")
+        if already and CLAIM_VERDICT_ONLY_IF_EMPTY:
+            print("Threat Detection already says {!r}, so it is left as it "
+                  "is".format(already))
+        else:
+            writing["verdict"] = CLAIM_VERDICT
     # The text field gets the address; the name only if there is no address.
     if email or who:
         writing["assigned_to"] = email or who
