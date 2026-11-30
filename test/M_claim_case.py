@@ -23,9 +23,11 @@ Inputs
 
   swimlane_user          required   credentials
   swimlane_pwd           required   credentials
-  record_id              required   record : Record ID
+  tracking_id            preferred  record : Tracking ID - TSCM-1234
+  record_id              optional   record : Record ID, if you prefer it
   claimed_by             optional   record : Assigned To - User/Groups
-  alert_id               optional   record : Alert ID - for the note
+  alert_id               optional   record : Alert ID - for the note, and
+                                    enough on its own to find the case
   sentinelone_api_token  optional   credentials - for the note
   s1_console_url         optional   credentials - for the note
   app_name               optional   overrides APP_NAME
@@ -194,9 +196,20 @@ def main():
                         verify_ssl=False)
     app = swimlane.apps.get(name=_input("app_name", APP_NAME))
 
+    tracking_id = clean(_input("tracking_id"))
     record_id = clean(_input("record_id"))
     alert_id = clean(_input("alert_id"))
     record = None
+
+    # The tracking id first - TSCM-4652, the one on the case, always
+    # populated, and unambiguous in a log.
+    if tracking_id:
+        try:
+            record = app.records.get(tracking_id=tracking_id)
+            print("record {} (by tracking id)".format(tracking_id))
+        except Exception as error:
+            print("no case with tracking id {} ({})"
+                  .format(tracking_id, str(error)[:110]))
 
     # Two different things wear the name "record id", and on this
     # application a third: a field on the layout called Record ID that is
@@ -204,7 +217,7 @@ def main():
     # says so. So the id is tried every way it might have come, and the
     # alert id - which is on the record and is what the case is really keyed
     # by - stands in when none of them work.
-    if record_id:
+    if record is None and record_id:
         looks_tracking = ("-" in record_id
                           and any(c.isalpha() for c in record_id.split("-")[0]))
         if not looks_tracking:
@@ -237,12 +250,12 @@ def main():
             print("  {}: no match".format(field_name))
 
     if record is None:
-        message = ("no case found. record_id came through as {!r} and "
-                   "alert_id as {!r}. Bind record_id to the system Record "
-                   "ID or to Tracking ID - not to a layout field of the "
-                   "same name - or bind alert_id, which is enough on its "
-                   "own.".format(str(_input("record_id")),
-                                 str(_input("alert_id"))))
+        message = ("no case found. tracking_id came through as {!r}, "
+                   "record_id as {!r}, alert_id as {!r}. Any one of the "
+                   "three is enough; tracking_id wants the case's own id, "
+                   "TSCM-1234.".format(str(_input("tracking_id")),
+                                       str(_input("record_id")),
+                                       str(_input("alert_id"))))
         print(message)
         return {"ok": False, "message": message}
 
