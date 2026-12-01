@@ -472,6 +472,28 @@ DETECT_RESPONSE_ON_SYNC = True
 #: match is on Alert ID, so nothing is fetched twice and nothing duplicates.
 UPDATE_EXISTING = False
 
+#: How the "is this alert already stored" question is asked.
+#:
+#: "bulk" reads the Alert IDs already on the application once, at the start
+#: of the run, and answers from that set. One search, one column, a
+#: thousand records a page.
+#:
+#: "each" asks Swimlane once per alert, which is what this did before. On a
+#: fifteen minute window that is a handful of searches and costs nothing. On
+#: a twenty-four hour sweep it is one Swimlane round trip for every alert in
+#: the day, serially, and that is what runs out of time - not SentinelOne,
+#: which hands over a thousand alerts in one request.
+#:
+#: With UPDATE_EXISTING False the bulk set answers completely and no
+#: per-alert search is made at all. With it True the set still saves the
+#: search for every alert that turns out to be new.
+EXISTING_CHECK = "bulk"
+
+#: Alert IDs already on the application, filled once per run when
+#: EXISTING_CHECK is "bulk". Added to as records are created, so an alert
+#: appearing twice in one window is not created twice.
+KNOWN_IDS = None
+
 #: Values meaning "nobody has acted yet". Anything else counts as a response.
 UNTOUCHED_VERDICTS = {"undefined", "", "none"}
 UNTOUCHED_STATUSES = {"new", "", "none"}
@@ -2993,6 +3015,37 @@ def trace_selections(flat, values):
         print("      in the write  {}".format(reason))
 
 
+def load_known_ids(app):
+    """Every Alert ID already on the application, in one search.
+
+    columns is the whole point: without it Swimlane returns every field of
+    every record, which is the thing that would be slow. limit 0 means all
+    of them, and they arrive a page of a thousand at a time.
+
+    A failure here is not fatal. The set goes to None and the run falls back
+    to asking per alert, which is slower but correct.
+    """
+    try:
+        found = app.records.search(limit=0, page_size=1000,
+                                   columns=[KEY_FIELD])
+    except Exception as error:
+        print("could not read the stored Alert IDs in one go ({}); falling "
+              "back to one search per alert, which is slower."
+              .format(str(error)[:120]))
+        return None
+
+    ids = set()
+    for record in found:
+        try:
+            value = record[KEY_FIELD]
+        except Exception:
+            continue
+        if value not in (None, ""):
+            ids.add(str(value))
+    print("{} alert id(s) already on '{}'".format(len(ids), app.name))
+    return ids
+
+
 def upsert(app, flat, field_names):
     """Create the record, or update the one already holding this alert id.
 
@@ -3008,8 +3061,22 @@ def upsert(app, flat, field_names):
     if not values:
         return "skipped"
 
-    existing = list(app.records.search((KEY_FIELD, EQ, alert_id)))
+    # Does a record for this alert already exist? The bulk set answers
+    # without a round trip; without it, one search per alert.
+    if KNOWN_IDS is not None:
+        stored_already = str(alert_id) in KNOWN_IDS
+        if stored_already and not UPDATE_EXISTING:
+            return "already stored"
+        existing = (list(app.records.search((KEY_FIELD, EQ, alert_id)))
+                    if stored_already else [])
+    else:
+        existing = list(app.records.search((KEY_FIELD, EQ, alert_id)))
+
     if not existing:
+        # Remembered now rather than after the create, so the same alert
+        # twice in one window cannot produce two records.
+        if KNOWN_IDS is not None:
+            KNOWN_IDS.add(str(alert_id))
         try:
             created = app.records.create(**values)
             verify_written(created, values, alert_id)
@@ -3097,6 +3164,10 @@ def main():
         ", ".join(sorted(SELECTION_OPTIONS)) or "none - see the definitions below"))
     if not SELECTION_OPTIONS:
         dump_field_defs(app)
+    global KNOWN_IDS
+    if EXISTING_CHECK == "bulk":
+        KNOWN_IDS = load_known_ids(app)
+
     counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0,
               "failed": 0, "excluded": 0, "already stored": 0}
     failures = []
