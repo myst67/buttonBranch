@@ -39,6 +39,26 @@ from swimlane.core.search import EQ
 # Settings
 # ======================================================================
 
+#: Print the running commentary, or say nothing.
+#:
+#: False is right for a scheduled task. A run every two minutes that talks
+#: about every alert it saw buries the one run that went wrong, and nobody
+#: reads the other seven hundred a day.
+#:
+#: What still prints with this False: the one line summary at the end, and
+#: anything that actually failed. Those are the two things worth having in
+#: a task's output.
+#:
+#: Set it True to get the commentary back. It is how every problem in this
+#: script has been found so far, so it is switched off rather than deleted.
+VERBOSE = False
+
+
+def say(*args, **kwargs):
+    """print(), unless the run is meant to be quiet."""
+    if VERBOSE:
+        print(*args, **kwargs)
+
 #: True inspects and prints; False writes records. Start with True.
 DISCOVERY = False
 
@@ -246,7 +266,7 @@ EXCLUDE_STATUSES = set()
 #: Print the first response body exactly as SentinelOne sent it, before any
 #: parsing or flattening. This is the only view that shows what the API really
 #: returned rather than what this script made of it.
-RAW_RESPONSE = True
+RAW_RESPONSE = False
 
 #: How much of a raw dump to print. The task log truncates eventually; raise
 #: this if an alert is cut off mid-object.
@@ -677,7 +697,7 @@ ONLY_ALERT_ID = str(_input("alert_id", ONLY_ALERT_ID) or "").strip()
 #: out of the window on this side instead.
 _id_filter_ok = bool(ONLY_ALERT_ID)
 if ONLY_ALERT_ID:
-    print("fetching the single alert {!r}: the time window, the severity "
+    say("fetching the single alert {!r}: the time window, the severity "
           "filter and the severity exclusions are all set aside for it."
           .format(ONLY_ALERT_ID))
 
@@ -686,7 +706,7 @@ API_URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console_url)
 # Printed every run. A 404 here is almost always the URL rather than the
 # token, and the only way to tell is to see the one that was actually called -
 # a base URL that already carries the path doubles it.
-print("POST {}".format(API_URL))
+say("POST {}".format(API_URL))
 if API_URL.count("/web/api/") > 1:
     raise ValueError(
         "The API path appears twice in {!r}. s1_console_url takes the console's "
@@ -889,7 +909,7 @@ def raw_data_plan(post):
     try:
         roots = type_fields("Query", post)
     except Exception as error:
-        print("could not read the root Query type ({}); not fetching raw "
+        say("could not read the root Query type ({}); not fetching raw "
               "records.".format(error))
         return None
 
@@ -936,10 +956,10 @@ def raw_data_plan(post):
                 "query": field["name"], "arg": argument[0],
                 "argType": argument[1], "field": wanted, "body": body,
             }
-            print("raw record: {}({}: ${}) {{ {} }} - fetching it per alert."
+            say("raw record: {}({}: ${}) {{ {} }} - fetching it per alert."
                   .format(field["name"], argument[0], argument[0], wanted))
             return _RAW_PLAN
-    print("raw record: no root query on this console takes an alert id and "
+    say("raw record: no root query on this console takes an alert id and "
           "returns a raw or OCSF field, so the Raw data tab's record is not "
           "reachable from this endpoint. The root queries and the matching "
           "schema fields are listed under DISCOVERY.")
@@ -956,7 +976,7 @@ def fetch_raw_data(alert_id, post):
     try:
         payload = post(query, {plan["arg"]: alert_id})
     except Exception as error:
-        print("  {}: could not fetch the raw record ({})".format(
+        say("  {}: could not fetch the raw record ({})".format(
             alert_id, str(error)[:160]))
         return None
     holder = (payload.get("data") or {}).get(plan["query"]) or {}
@@ -1033,27 +1053,27 @@ def dump_response(text):
     try:
         parsed = json.loads(text)
     except ValueError:
-        print("\n=== raw response body (not JSON) ===")
-        print(text[:RAW_CHARS])
-        print("=== end ===\n")
+        say("\n=== raw response body (not JSON) ===")
+        say(text[:RAW_CHARS])
+        say("=== end ===\n")
         return
 
-    print("\n=== response, field by field ===")
+    say("\n=== response, field by field ===")
     shown = 0
     for line in paths(parsed):
-        print("  " + line)
+        say("  " + line)
         shown += 1
         if shown >= RAW_LINES:
-            print("  ... stopped at {} lines; raise RAW_LINES".format(RAW_LINES))
+            say("  ... stopped at {} lines; raise RAW_LINES".format(RAW_LINES))
             break
 
-    print("\n=== the same response as indented JSON ===")
+    say("\n=== the same response as indented JSON ===")
     pretty = json.dumps(parsed, indent=2, sort_keys=True)
-    print(pretty[:RAW_CHARS])
+    say(pretty[:RAW_CHARS])
     if len(pretty) > RAW_CHARS:
-        print("... truncated at {} of {} characters; raise RAW_CHARS"
+        say("... truncated at {} of {} characters; raise RAW_CHARS"
               .format(RAW_CHARS, len(pretty)))
-    print("=== end response ===\n")
+    say("=== end response ===\n")
 
 
 def post_graphql(query, variables):
@@ -1127,7 +1147,7 @@ def post_graphql(query, variables):
             except (TypeError, ValueError):
                 pass
         wait = min(wait, MAX_DELAY)
-        print("attempt {}/{} failed ({}); waiting {}s"
+        say("attempt {}/{} failed ({}); waiting {}s"
               .format(attempt, MAX_ATTEMPTS, last_error, wait))
         time.sleep(wait)
 
@@ -1215,7 +1235,7 @@ def fetch_page(after=None):
             # Not every FilterInput exposes the id. Fall back to the window
             # and pick the alert out on this side - which only finds it if it
             # was created inside lookback_hours, so say so plainly.
-            print("this console will not filter on {!r} ({}). Fetching the "
+            say("this console will not filter on {!r} ({}). Fetching the "
                   "last {} instead and picking the alert out here - it will "
                   "only be found if it was created in that window; widen it "
                   "if it was not."
@@ -1228,7 +1248,7 @@ def fetch_page(after=None):
                                       "Unknown field", "is undefined"))
         if not rejected:
             raise
-        print("the console rejected the severity filter ({}); fetching without "
+        say("the console rejected the severity filter ({}); fetching without "
               "it and excluding on this side instead. Set SEVERITY_FILTER to a "
               "shape its FilterInput accepts - discovery prints the list."
               .format(text[:160]))
@@ -1248,7 +1268,7 @@ def resolve_query():
     say so, rather than failing before a single alert is read.
     """
     if not AUTO_QUERY:
-        print("AUTO_QUERY off: using the static field list.")
+        say("AUTO_QUERY off: using the static field list.")
         return build_query(STATIC_QUERY_FIELDS)
     global _raw_printed
     try:
@@ -1257,15 +1277,15 @@ def resolve_query():
         _raw_printed = not RAW_RESPONSE
     except Exception as error:
         _raw_printed = not RAW_RESPONSE
-        print("Could not introspect the schema ({}); falling back to the "
+        say("Could not introspect the schema ({}); falling back to the "
               "static field list. If this run then fails on an undefined "
               "field, remove it from STATIC_QUERY_FIELDS.".format(error))
         return build_query(STATIC_QUERY_FIELDS)
     if not selection:
-        print("Introspection returned no fields for UnifiedAlert; falling back "
+        say("Introspection returned no fields for UnifiedAlert; falling back "
               "to the static field list.")
         return build_query(STATIC_QUERY_FIELDS)
-    print("schema: built the selection from UnifiedAlert itself at depth {} "
+    say("schema: built the selection from UnifiedAlert itself at depth {} "
           "({} characters). No field in it can be undefined."
           .format(AUTO_QUERY_DEPTH, len(selection)))
     report_skipped()
@@ -1279,17 +1299,17 @@ def report_skipped():
     fact, and a field missing from the raw data could be any of four things.
     """
     if not SKIPPED:
-        print("  nothing on UnifiedAlert was left out of the selection.")
+        say("  nothing on UnifiedAlert was left out of the selection.")
         return
-    print("  left out of the selection:")
+    say("  left out of the selection:")
     for reason, fields in sorted(SKIPPED.items()):
         shown = sorted(fields)
-        print("    {} ({}):".format(reason, len(shown)))
+        say("    {} ({}):".format(reason, len(shown)))
         for path in shown[:25]:
-            print("      {}".format(path))
+            say("      {}".format(path))
         if len(shown) > 25:
-            print("      ... and {} more".format(len(shown) - 25))
-    print("  anything in the console's Raw Data tab but not listed here and "
+            say("      ... and {} more".format(len(shown) - 25))
+    say("  anything in the console's Raw Data tab but not listed here and "
           "not in the response is not on UnifiedAlert at all - that tab shows "
           "the underlying threat or event, which is a different API.")
 
@@ -1326,7 +1346,7 @@ def rebuild_shallower():
         return None
     QUERY = build_query(selection)
     report_skipped()
-    print("retrying at depth {} ({} characters). Fields below that depth will "
+    say("retrying at depth {} ({} characters). Fields below that depth will "
           "be missing from the response and from the raw data field; lower "
           "AUTO_QUERY_DEPTH to start here and skip the refused attempt."
           .format(AUTO_QUERY_DEPTH, len(selection)))
@@ -1346,7 +1366,7 @@ def attach_raw_data(nodes):
     if raw_data_plan(post_graphql) is None:
         return
     if len(nodes) > budget:
-        print("raw records: fetching for the first {} of {} alerts "
+        say("raw records: fetching for the first {} of {} alerts "
               "(RAW_DATA_MAX_ALERTS).".format(budget, len(nodes)))
     got, printed = 0, 0
     for node in nodes[:budget]:
@@ -1363,28 +1383,28 @@ def attach_raw_data(nodes):
         if RAW_RESPONSE and wanted:
             printed += 1
             dump_raw_record(alert_id, raw)
-    print("raw records: {} of {} alert(s) carried one{}."
+    say("raw records: {} of {} alert(s) carried one{}."
           .format(got, budget,
                   "; {} printed in full".format(printed) if printed else ""))
 
 
 def dump_raw_record(alert_id, raw):
     """One alert's raw record, printed so it can be read in the task log."""
-    print("\n=== raw record for alert {}, field by field ===".format(alert_id))
+    say("\n=== raw record for alert {}, field by field ===".format(alert_id))
     shown = 0
     for line in paths(raw):
-        print("  " + line)
+        say("  " + line)
         shown += 1
         if shown >= RAW_LINES:
-            print("  ... stopped at {} lines; raise RAW_LINES".format(RAW_LINES))
+            say("  ... stopped at {} lines; raise RAW_LINES".format(RAW_LINES))
             break
     pretty = json.dumps(raw, indent=2, sort_keys=True, default=str)
-    print("\n=== the same record as indented JSON ===")
-    print(pretty[:RAW_CHARS])
+    say("\n=== the same record as indented JSON ===")
+    say(pretty[:RAW_CHARS])
     if len(pretty) > RAW_CHARS:
-        print("... truncated at {} of {} characters; raise RAW_CHARS"
+        say("... truncated at {} of {} characters; raise RAW_CHARS"
               .format(RAW_CHARS, len(pretty)))
-    print("=== end raw record ===\n")
+    say("=== end raw record ===\n")
 
 
 def fetch_alerts():
@@ -1413,7 +1433,7 @@ def fetch_alerts():
         if not info.get("hasNextPage") or not cursor:
             break
     else:
-        print("WARNING: stopped at the {}-page limit; raise max_pages if the "
+        say("WARNING: stopped at the {}-page limit; raise max_pages if the "
               "window really holds this many alerts.".format(max_pages))
 
     if ONLY_ALERT_ID:
@@ -1422,14 +1442,14 @@ def fetch_alerts():
         # spend a call per alert in it to keep one.
         wanted = [n for n in nodes if str(n.get("id")) == ONLY_ALERT_ID]
         if not wanted:
-            print("alert {!r} was not returned. {}".format(
+            say("alert {!r} was not returned. {}".format(
                 ONLY_ALERT_ID,
                 "Check the id - it is the alert's id, not its external or "
                 "storyline id." if _id_filter_ok else
                 "It was not in the last {}; widen the window."
                 .format(WINDOW_TEXT)))
         elif not _id_filter_ok:
-            print("picked alert {!r} out of {} fetched for the window."
+            say("picked alert {!r} out of {} fetched for the window."
                   .format(ONLY_ALERT_ID, len(nodes)))
         if FETCH_RAW_DATA and wanted:
             attach_raw_data(wanted)
@@ -1438,7 +1458,7 @@ def fetch_alerts():
     if FETCH_RAW_DATA and nodes:
         attach_raw_data(nodes)
 
-    print("window {} to {} ({}): API reports {} alert(s), {} fetched over {} page(s)"
+    say("window {} to {} ({}): API reports {} alert(s), {} fetched over {} page(s)"
           .format(start_time.isoformat(timespec="seconds"),
                   end_time.isoformat(timespec="seconds"),
                   WINDOW_TEXT, total, len(nodes), pages))
@@ -1964,7 +1984,7 @@ def timings(node, flat):
                     DURATION_UNIT, 1 / 60.0)
                 drift = abs(ours - seconds * scale)
                 if drift > max(2 * scale, abs(ours) * 0.01):
-                    print("  {}: time to resolve {} disagrees with the "
+                    say("  {}: time to resolve {} disagrees with the "
                           "console's {} - check which timestamps each measures"
                           .format(flat.get("id"), ours,
                                   values["resolvedDurationReported"]))
@@ -2029,7 +2049,7 @@ def to_datetime(value):
             return datetime.strptime(head, pattern)
         except ValueError:
             continue
-    print("could not parse timestamp {!r}; stored as empty".format(value))
+    say("could not parse timestamp {!r}; stored as empty".format(value))
     return None
 
 
@@ -2063,18 +2083,18 @@ def describe(alerts, app):
     instead of by assumption.
     """
     if not alerts:
-        print("No alerts in the window. Widen it - lookback_minutes, or "
+        say("No alerts in the window. Widen it - lookback_minutes, or "
               "lookback_hours - and run again; an empty window tells you "
               "nothing about the shape.")
         return
 
-    print("\n=== one alert, field by field ===")
+    say("\n=== one alert, field by field ===")
     shown = 0
     for line in paths(alerts[0]):
-        print("  " + line)
+        say("  " + line)
         shown += 1
         if shown >= RAW_LINES:
-            print("  ... stopped at {} lines; raise RAW_LINES".format(RAW_LINES))
+            say("  ... stopped at {} lines; raise RAW_LINES".format(RAW_LINES))
             break
 
     flats = [flatten(a) for a in alerts]
@@ -2084,24 +2104,24 @@ def describe(alerts, app):
         sample = next((f[key] for f in flats if f.get(key) not in (None, "", [])), None)
         (populated if sample is not None else always_null).append((key, sample))
 
-    print("\n=== keys with data ({} of {}) ===".format(len(populated), len(keys)))
+    say("\n=== keys with data ({} of {}) ===".format(len(populated), len(keys)))
     for key, sample in populated:
         text = str(sample)
-        print("  {:<24} {:<10} {}".format(
+        say("  {:<24} {:<10} {}".format(
             key, type(sample).__name__, text[:60] + ("..." if len(text) > 60 else "")))
 
-    print("\n=== keys that were null in all {} alert(s) ===".format(len(flats)))
-    print("  " + (", ".join(k for k, _ in always_null) or "none"))
+    say("\n=== keys that were null in all {} alert(s) ===".format(len(flats)))
+    say("  " + (", ".join(k for k, _ in always_null) or "none"))
 
     # A blank duration has two quite different causes - the timestamps it
     # needs were missing, or it was computed and the field did not take it -
     # and only the first is visible from here. Say which.
-    print("\n=== why a duration is blank ===")
+    say("\n=== why a duration is blank ===")
     total = len(flats)
     for stamp in ("firstSeenAt", "detectedAt", "createdAt", "updatedAt",
                   "lastSeenAt", "resolvedTime"):
         have = sum(1 for f in flats if f.get(stamp))
-        print("  {:<16} present on {} of {} alert(s)".format(stamp, have, total))
+        say("  {:<16} present on {} of {} alert(s)".format(stamp, have, total))
 
     for label, computed, sources in (
             ("timeToDetect", "timeToDetect", TIME_TO_DETECT_FROM),
@@ -2109,7 +2129,7 @@ def describe(alerts, app):
             ("timeToResolve", "timeToResolve", ("createdAt", "resolvedTime"))):
         got = sum(1 for f in flats if f.get(computed) is not None)
         if sources is None:
-            print("  {:<16} not computed - TIME_TO_RESPOND_FROM is None, and "
+            say("  {:<16} not computed - TIME_TO_RESPOND_FROM is None, and "
                   "no alert carries an analyst-action timestamp".format(label))
             continue
         missing = [s for s in sources
@@ -2117,16 +2137,16 @@ def describe(alerts, app):
         note = ""
         if got == 0 and missing:
             note = "  <- {} is null on every alert".format(" and ".join(missing))
-        print("  {:<16} computed on {} of {} ({} -> {}){}".format(
+        say("  {:<16} computed on {} of {} ({} -> {}){}".format(
             label, got, total, sources[0], sources[1], note))
-    print("  durations are written in {}; a Swimlane time-span field expects "
+    say("  durations are written in {}; a Swimlane time-span field expects "
           "milliseconds".format(DURATION_UNIT))
 
     counts = {}
     for f in flats:
         key = str(f.get("severity"))
         counts[key] = counts.get(key, 0) + 1
-    print("\n=== severity distribution ===")
+    say("\n=== severity distribution ===")
     keeping = 0
     scored = []
     for value, count in sorted(counts.items(), key=lambda i: -i[1]):
@@ -2135,7 +2155,7 @@ def describe(alerts, app):
         weight = SEVERITY_WEIGHTS.get(str(value).strip().lower())
         if not dropped and weight is not None:
             scored.append((weight, count))
-        print("  {:<14} {:>4}   rbp-max {:<6}{}".format(
+        say("  {:<14} {:>4}   rbp-max {:<6}{}".format(
             value, count,
             "-" if weight is None else weight,
             "   <- excluded" if dropped else "   kept"))
@@ -2144,92 +2164,92 @@ def describe(alerts, app):
         # against a real queue rather than in the abstract.
         total = sum(w * c for w, c in scored)
         alerts_scored = sum(c for _, c in scored)
-        print("  rbp-max over the kept alerts: total {}, mean {:.1f}, peak {}"
+        say("  rbp-max over the kept alerts: total {}, mean {:.1f}, peak {}"
               .format(total, total / alerts_scored, max(w for w, _ in scored)))
     unweighted = [v for v in counts
                   if SEVERITY_WEIGHTS.get(str(v).strip().lower()) is None]
     if unweighted:
-        print("  no SEVERITY_WEIGHTS entry, so rbp-max stays empty: {}"
+        say("  no SEVERITY_WEIGHTS entry, so rbp-max stays empty: {}"
               .format(", ".join(sorted(unweighted))))
     rule = ("ONLY_SEVERITIES = {}".format(sorted(ONLY_SEVERITIES)) if ONLY_SEVERITIES
             else "EXCLUDE_SEVERITIES = {}".format(sorted(EXCLUDE_SEVERITIES) or "nothing"))
-    print("  {} keeps {} of {} alert(s)".format(rule, keeping, len(flats)))
+    say("  {} keeps {} of {} alert(s)".format(rule, keeping, len(flats)))
 
     if LIST_ROOT_QUERIES:
-        print("\n=== every query this console exposes ===")
+        say("\n=== every query this console exposes ===")
         try:
             roots = type_fields("Query", post_graphql)
         except Exception as error:
             roots = []
-            print("  could not read the root Query type ({})".format(error))
+            say("  could not read the root Query type ({})".format(error))
         for field in sorted(roots, key=lambda f: f.get("name") or ""):
             kind, name = base_type(field.get("type"))
             args = ", ".join(
                 "{}: {}".format(a.get("name"), base_type(a.get("type"))[1]
                                 or base_type(a.get("type"))[0])
                 for a in field.get("args") or [])
-            print("  {:<34} -> {:<28} ({})".format(
+            say("  {:<34} -> {:<28} ({})".format(
                 field.get("name"), name or kind, args or "no arguments"))
         if roots:
-            print("  this script uses 'alerts' only. A raw or OCSF record, if "
+            say("  this script uses 'alerts' only. A raw or OCSF record, if "
                   "the console serves one at all, comes from one of the "
                   "others - name it and it can be fetched per alert.")
 
-    print("\n=== schema fields matching {} ===".format(
+    say("\n=== schema fields matching {} ===".format(
         ", ".join(FIND_IN_SCHEMA)))
     try:
         hunted = list(schema_tree("UnifiedAlert", post_graphql, budget=4))
     except Exception as error:
         hunted = []
-        print("  could not read the schema ({})".format(error))
+        say("  could not read the schema ({})".format(error))
     matched = [line for line in hunted
                if any(word in line.lower() for word in FIND_IN_SCHEMA)]
     if matched:
         for line in matched[:120]:
-            print("  " + line)
-        print("  a match needing an argument is fetchable once the argument "
+            say("  " + line)
+        say("  a match needing an argument is fetchable once the argument "
               "is supplied; say which and it can be added.")
     else:
-        print("  none. Nothing on UnifiedAlert carries the raw record.")
+        say("  none. Nothing on UnifiedAlert carries the raw record.")
 
-    print("\n=== UnifiedAlert, as the schema describes it ===")
+    say("\n=== UnifiedAlert, as the schema describes it ===")
     try:
         lines = list(schema_tree("UnifiedAlert", post_graphql, budget=3))
     except Exception as error:
         lines = []
-        print("  could not read the schema ({})".format(error))
+        say("  could not read the schema ({})".format(error))
     shown = 0
     for line in lines:
-        print("  " + line)
+        say("  " + line)
         shown += 1
         if shown >= 400:
-            print("  ... stopped at 400 lines")
+            say("  ... stopped at 400 lines")
             break
     if lines:
         hits = [l for l in lines
                 if any(word in l.lower()
                        for word in ("mitre", "tactic", "technique", "attack",
                                     "indicator"))]
-        print("\n=== anything MITRE-shaped in that tree ===")
+        say("\n=== anything MITRE-shaped in that tree ===")
         if hits:
             for line in hits[:60]:
-                print("  " + line)
-            print("  a branch listed here but missing from the response was "
+                say("  " + line)
+            say("  a branch listed here but missing from the response was "
                   "not followed deep enough: add its name to DEEP_FIELDS.")
         else:
-            print("  nothing. This console does not carry tactics or "
+            say("  nothing. This console does not carry tactics or "
                   "techniques on the alert itself - the Raw Data tab is "
                   "showing the underlying threat, which is a different API "
                   "(/web/api/v2.1/threats) and a separate call.")
 
-    print("\n=== FilterInput accepts ===")
+    say("\n=== FilterInput accepts ===")
     try:
         names = [f.get("name") for f in type_fields("FilterInput", post_graphql)]
-        print("  " + (", ".join(n for n in names if n) or "none reported"))
-        print("  (to filter server-side instead, add a clause to fetch_page's "
+        say("  " + (", ".join(n for n in names if n) or "none reported"))
+        say("  (to filter server-side instead, add a clause to fetch_page's "
               "filters list using one of these)")
     except Exception as error:
-        print("  could not read FilterInput ({})".format(error))
+        say("  could not read FilterInput ({})".format(error))
 
     global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS, LOOSE_NAMES
     KEY_NAMES = key_to_name(app)
@@ -2239,20 +2259,20 @@ def describe(alerts, app):
     LOOSE_NAMES = loose_names(app)
     dump_field_defs(app)
 
-    print("\n=== fields on '{}' (display name <- key) ===".format(app_name))
+    say("\n=== fields on '{}' (display name <- key) ===".format(app_name))
     pairs = field_pairs(app)
     if pairs:
         for name, key in pairs:
-            print("  {:<34} {}".format(name, key or "(no key reported)"))
-        print("  FIELD_MAP must use the display name on the left. A key on the "
+            say("  {:<34} {}".format(name, key or "(no key reported)"))
+        say("  FIELD_MAP must use the display name on the left. A key on the "
               "right is accepted by records.create and silently ignored.")
     else:
-        print("  could not read the field list from this SDK version")
-    print("\n=== dropdowns, and the options they will accept ===")
+        say("  could not read the field list from this SDK version")
+    say("\n=== dropdowns, and the options they will accept ===")
     if SELECTION_OPTIONS:
         for name in sorted(SELECTION_OPTIONS):
-            print("  {:<26} {}".format(name, ", ".join(SELECTION_OPTIONS[name])))
-        print("  SELECTION_VALUES must map each SentinelOne value to one of "
+            say("  {:<26} {}".format(name, ", ".join(SELECTION_OPTIONS[name])))
+        say("  SELECTION_VALUES must map each SentinelOne value to one of "
               "these, spelled exactly. A dropdown stores nothing else.")
         for key, table in sorted(SELECTION_VALUES.items()):
             field = resolve_field(FIELD_MAP.get(key))
@@ -2262,10 +2282,10 @@ def describe(alerts, app):
             wrong = sorted({v for v in table.values()
                             if v is not None and str(v) not in options})
             if wrong:
-                print("  {} -> {}: not options: {}".format(
+                say("  {} -> {}: not options: {}".format(
                     key, field, ", ".join(wrong)))
     else:
-        print("  this SDK version does not report a field's options; the "
+        say("  this SDK version does not report a field's options; the "
               "wording has to come from the application builder")
 
     names = app_field_names(app)
@@ -2275,16 +2295,16 @@ def describe(alerts, app):
                    if resolve_field(v) not in names]
         unmapped = [k for k, _ in populated
                     if k not in FIELD_MAP and k not in SOURCES_ONLY]
-        print("\n=== mapping check ===")
+        say("\n=== mapping check ===")
         if missing:
-            print("  FIELD_MAP points at fields the app does not have:")
+            say("  FIELD_MAP points at fields the app does not have:")
             for key, field in missing:
-                print("    {!r} -> {!r}".format(key, field))
+                say("    {!r} -> {!r}".format(key, field))
         else:
-            print("  every FIELD_MAP target exists on the application")
+            say("  every FIELD_MAP target exists on the application")
         if unmapped:
-            print("  populated keys not in FIELD_MAP (data you are discarding):")
-            print("    " + ", ".join(unmapped))
+            say("  populated keys not in FIELD_MAP (data you are discarding):")
+            say("    " + ", ".join(unmapped))
 
 
 def field_pairs(app):
@@ -2691,7 +2711,7 @@ def blame_fields(error, values):
     # reported instead.
     refused = {field for field in named if field in SELECTION_OPTIONS}
     for field in sorted(refused):
-        print("  {!r} refused {!r}; it accepts only: {}".format(
+        say("  {!r} refused {!r}; it accepts only: {}".format(
             field, values.get(field), ", ".join(SELECTION_OPTIONS[field])))
         BAD_OPTIONS.setdefault(field, set()).add(str(values.get(field)))
     UNKNOWN_FIELDS.update(named - refused)
@@ -2728,18 +2748,18 @@ def verify_written(record, values, alert_id):
             options = SELECTION_OPTIONS.get(field)
             if options:
                 # A dropdown, so the name resolved and the value is the suspect.
-                print("  {}: {!r} stored nothing - sent {!r}, and the dropdown "
+                say("  {}: {!r} stored nothing - sent {!r}, and the dropdown "
                       "accepts only: {}".format(
                           alert_id, field, sent, ", ".join(options)))
             else:
-                print("  {}: {!r} was accepted but stored nothing - it is "
+                say("  {}: {!r} was accepted but stored nothing - it is "
                       "probably a field key where the display name is wanted"
                       .format(alert_id, field))
         elif (field in SELECTION_OPTIONS and sent not in (None, "")
               and str(stored) != str(sent)):
             # Accepted, non-empty, and not what was sent. Worth saying: a
             # dropdown that rewrites the value is not storing what we think.
-            print("  {}: {!r} holds {!r}, not the {!r} that was sent"
+            say("  {}: {!r} holds {!r}, not the {!r} that was sent"
                   .format(alert_id, field, stored, sent))
 
 
@@ -2825,7 +2845,7 @@ def response_values(record, flat, field_names):
     elapsed = duration(flat.get("openedTime"), seen_at.isoformat())
     if elapsed is None:
         return {}
-    print("  {}: picked up between syncs ({} -> {}); time to respond {} {}"
+    say("  {}: picked up between syncs ({} -> {}); time to respond {} {}"
           .format(flat.get("id"),
                   stored(record, FIELD_MAP.get("status")) or "untouched",
                   flat.get("status"), elapsed, DURATION_UNIT))
@@ -2944,22 +2964,22 @@ def dump_field_defs(app):
             if not any(w and w in haystack for w in wanted):
                 continue
             if not shown:
-                print("\n=== raw field definitions, from app.{} ==="
+                say("\n=== raw field definitions, from app.{} ==="
                       .format(attribute))
             shown += 1
-            print("  {}".format(label.strip()))
+            say("  {}".format(label.strip()))
             for shown_line, line in enumerate(paths(body)):
                 if shown_line >= 60:
-                    print("      ... truncated")
+                    say("      ... truncated")
                     break
-                print("      " + line)
+                say("      " + line)
         if shown:
-            print("  the option list is whichever key above holds the "
+            say("  the option list is whichever key above holds the "
                   "dropdown's wording; selection_options looks under values, "
                   "options, selectionValues, valuesList, items and choices")
             return
-    print("\n=== raw field definitions ===")
-    print("  this SDK version exposes no field list to read them from")
+    say("\n=== raw field definitions ===")
+    say("  this SDK version exposes no field list to read them from")
 
 
 def trace_selections(flat, values):
@@ -2974,10 +2994,10 @@ def trace_selections(flat, values):
     if not TRACE_SELECTIONS or _TRACED:
         return
     _TRACED.append(True)
-    print("\n=== fields, for alert {} ===".format(flat.get("id")))
+    say("\n=== fields, for alert {} ===".format(flat.get("id")))
     for key in sorted(set(SELECTION_VALUES) | set(TRACE_FIELDS)):
         if key not in FIELD_MAP:
-            print("  {}   <- not a FIELD_MAP key, so nothing is written for it"
+            say("  {}   <- not a FIELD_MAP key, so nothing is written for it"
                   .format(key))
             continue
         mapping = FIELD_MAP.get(key)
@@ -2986,22 +3006,22 @@ def trace_selections(flat, values):
         mapped = for_selection(key, as_text(raw, key), field)
         options = SELECTION_OPTIONS.get(field)
         resolved_ok = field in KNOWN_NAMES
-        print("  {}".format(key))
-        print("      FIELD_MAP     {!r}".format(mapping))
-        print("      resolves to   {!r}{}".format(
+        say("  {}".format(key))
+        say("      FIELD_MAP     {!r}".format(mapping))
+        say("      resolves to   {!r}{}".format(
             field, "" if resolved_ok else
             "   <- NO field on this app answers to any of those"))
         if options:
-            print("      options       {}".format(", ".join(options)))
-            print("      alert sends   {!r}".format(raw))
-            print("      mapped to     {!r}{}".format(
+            say("      options       {}".format(", ".join(options)))
+            say("      alert sends   {!r}".format(raw))
+            say("      mapped to     {!r}{}".format(
                 mapped, "" if mapped is None or str(mapped) in options
                 else "   <- NOT an option, so it will store nothing"))
         else:
-            print("      field type    {}".format(
+            say("      field type    {}".format(
                 "not a dropdown (text, number or date)" if resolved_ok
                 else "unknown - the name did not resolve"))
-            print("      alert sends   {!r}{}".format(
+            say("      alert sends   {!r}{}".format(
                 raw, "   <- the alert carried no value, so nothing to write"
                 if raw in (None, "", []) else ""))
         if not resolved_ok:
@@ -3012,7 +3032,7 @@ def trace_selections(flat, values):
             reason = "no - the alert sent nothing"
         else:
             reason = "no - dropped on the way to the write"
-        print("      in the write  {}".format(reason))
+        say("      in the write  {}".format(reason))
 
 
 def load_known_ids(app):
@@ -3029,7 +3049,7 @@ def load_known_ids(app):
         found = app.records.search(limit=0, page_size=1000,
                                    columns=[KEY_FIELD])
     except Exception as error:
-        print("could not read the stored Alert IDs in one go ({}); falling "
+        say("could not read the stored Alert IDs in one go ({}); falling "
               "back to one search per alert, which is slower."
               .format(str(error)[:120]))
         return None
@@ -3042,7 +3062,7 @@ def load_known_ids(app):
             continue
         if value not in (None, ""):
             ids.add(str(value))
-    print("{} alert id(s) already on '{}'".format(len(ids), app.name))
+    say("{} alert id(s) already on '{}'".format(len(ids), app.name))
     return ids
 
 
@@ -3094,10 +3114,10 @@ def upsert(app, flat, field_names):
             missing = sorted(named & UNKNOWN_FIELDS)
             refused = sorted(named - UNKNOWN_FIELDS)
             if missing:
-                print("  the application does not have, dropping for the run: "
+                say("  the application does not have, dropping for the run: "
                       "{}".format(", ".join(missing)))
             if refused:
-                print("  {}: writing without {} - the value it refused is "
+                say("  {}: writing without {} - the value it refused is "
                       "named above".format(alert_id, ", ".join(refused)))
             retry = {k: v for k, v in values.items() if k not in named}
             if not retry:
@@ -3121,7 +3141,7 @@ def upsert(app, flat, field_names):
                 record[field] = value
                 changed = True
         except Exception as error:        # one bad field must not lose the rest
-            print("  {}: could not set {!r}: {}".format(alert_id, field, error))
+            say("  {}: could not set {!r}: {}".format(alert_id, field, error))
     if not changed:
         return "unchanged"
     record.save()
@@ -3149,7 +3169,7 @@ def main():
 
     if DISCOVERY:
         describe(alerts, app)
-        print("\nDISCOVERY mode: nothing was written. Fill in FIELD_MAP from "
+        say("\nDISCOVERY mode: nothing was written. Fill in FIELD_MAP from "
               "the lists above, set DISCOVERY = False, and run again.")
         return {"mode": "discovery", "alerts_seen": len(alerts)}
 
@@ -3160,7 +3180,7 @@ def main():
     SELECTION_OPTIONS = selection_options(app)
     BARE_KEYS = bare_keys(app)
     LOOSE_NAMES = loose_names(app)
-    print("\ndropdowns whose options could be read: {}".format(
+    say("\ndropdowns whose options could be read: {}".format(
         ", ".join(sorted(SELECTION_OPTIONS)) or "none - see the definitions below"))
     if not SELECTION_OPTIONS:
         dump_field_defs(app)
@@ -3189,81 +3209,84 @@ def main():
             failures.append("{}: {}: {}".format(
                 flat.get("id"), type(error).__name__, error))
 
-    print("\n{} alert(s): {created} created, {already} already stored, "
+    # Always printed. One line is what a scheduled run should leave behind.
+    print("{} alert(s): {created} created, {already} already stored, "
           "{updated} updated, {unchanged} unchanged, {excluded} excluded, "
           "{skipped} skipped, {failed} failed".format(
               len(alerts), already=counts["already stored"], **{
                   key: value for key, value in counts.items()
                   if key != "already stored"}))
     if not UPDATE_EXISTING and counts["already stored"]:
-        print("  an alert already in Swimlane was left untouched "
+        say("  an alert already in Swimlane was left untouched "
               "(UPDATE_EXISTING is False)")
     for reason, count in sorted(excluded_by.items(), key=lambda i: -i[1]):
-        print("  excluded {} on {}".format(count, reason))
+        say("  excluded {} on {}".format(count, reason))
     if UNKNOWN_FIELDS:
         # The real field list, learned the hard way. Remove these from
         # FIELD_MAP, or add them to the application.
-        print("the application does not have: {}"
+        say("the application does not have: {}"
               .format(", ".join(sorted(UNKNOWN_FIELDS))))
     if MITRE_PATHS:
-        print("MITRE detail was found at:")
+        say("MITRE detail was found at:")
         for where, ids in sorted(MITRE_PATHS.items()):
-            print("  {:<52} on {} alert(s)".format(where, len(ids)))
-        print("  set REPORT_MITRE_PATHS = False once the fields are mapped")
+            say("  {:<52} on {} alert(s)".format(where, len(ids)))
+        say("  set REPORT_MITRE_PATHS = False once the fields are mapped")
     elif REPORT_MITRE_PATHS and FIELD_MAP.get("mitre"):
-        print("no MITRE detail anywhere in the response. Either this console "
+        say("no MITRE detail anywhere in the response. Either this console "
               "does not expose tactics on the alert - they may be on the "
               "threat rather than the alert - or the branch holding them was "
               "not followed: run with DISCOVERY = True, read the schema tree "
               "it prints, and add the branch to DEEP_FIELDS.")
     if RETITLED:
-        print("options could not be read, so these were retitled as a guess:")
+        say("options could not be read, so these were retitled as a guess:")
         for field, pairs in sorted(RETITLED.items()):
-            print("  {}: {}".format(field, "; ".join(sorted(pairs))))
-        print("  if a field above is still empty, its options are worded "
+            say("  {}: {}".format(field, "; ".join(sorted(pairs))))
+        say("  if a field above is still empty, its options are worded "
               "differently - put the exact wording in SELECTION_VALUES")
     if FELL_BACK:
-        print("no option matched, so the field took its fallback:")
+        say("no option matched, so the field took its fallback:")
         for field, pairs in sorted(FELL_BACK.items()):
-            print("  {}: {}".format(field, "; ".join(sorted(pairs))))
+            say("  {}: {}".format(field, "; ".join(sorted(pairs))))
     if OPTION_MATCHED:
-        print("matched to a dropdown option by spelling:")
+        say("matched to a dropdown option by spelling:")
         for field, pairs in sorted(OPTION_MATCHED.items()):
-            print("  {}: {}".format(field, "; ".join(sorted(pairs))))
+            say("  {}: {}".format(field, "; ".join(sorted(pairs))))
     if PREFIX_MATCHED:
-        print("matched only after dropping the applet prefix - worth "
+        say("matched only after dropping the applet prefix - worth "
               "correcting in FIELD_MAP:")
         for wanted, matched in sorted(PREFIX_MATCHED.items()):
-            print("  {!r} -> {!r}".format(wanted, matched))
+            say("  {!r} -> {!r}".format(wanted, matched))
     if UNRESOLVED_FIELDS:
         # Never written, and nothing about the record would show it. The
         # candidates are printed because the fix is a name: run with
         # DISCOVERY = True and copy the spelling the application reports.
-        print("no field on '{}' matches these FIELD_MAP entries, so they were "
+        say("no field on '{}' matches these FIELD_MAP entries, so they were "
               "never written:".format(app_name))
         for key, mapping in sorted(UNRESOLVED_FIELDS.items()):
             tried = mapping if isinstance(mapping, (tuple, list)) else (mapping,)
-            print("  {:<18} tried {}".format(
+            say("  {:<18} tried {}".format(
                 key, ", ".join(repr(t) for t in tried)))
     if SILENT_FIELDS:
-        print("accepted but stored nothing (use the display name, not the key): "
+        say("accepted but stored nothing (use the display name, not the key): "
               "{}".format(", ".join(sorted(SILENT_FIELDS))))
     if UNMAPPED_SELECTIONS:
         # Written through as-is, so they landed only if the dropdown happens to
         # carry them. Add them to SELECTION_VALUES, or to the dropdown.
-        print("values with no entry in SELECTION_VALUES:")
+        say("values with no entry in SELECTION_VALUES:")
         for key, seen in sorted(UNMAPPED_SELECTIONS.items()):
-            print("  {:<18} {}".format(key, ", ".join(sorted(seen))))
+            say("  {:<18} {}".format(key, ", ".join(sorted(seen))))
     if BAD_OPTIONS:
         # Both lists are printed because the fix is either a SELECTION_VALUES
         # entry on the left or a new option on the field on the right.
-        print("no option matches these, so the field was left alone:")
+        say("no option matches these, so the field was left alone:")
         for field, seen in sorted(BAD_OPTIONS.items()):
-            print("  {}: had {}".format(field, ", ".join(sorted(seen))))
-            print("  {}  accepts {}".format(
+            say("  {}: had {}".format(field, ", ".join(sorted(seen))))
+            say("  {}  accepts {}".format(
                 " " * len(field), ", ".join(SELECTION_OPTIONS.get(field, []))))
+    # Always printed. A failed alert is the one thing a quiet run must not
+    # swallow; it is also in the task's outputs, under "failures".
     for line in failures[:20]:
-        print("  FAILED {}".format(line))
+        print("FAILED {}".format(line))
 
     result = {"mode": "sync", "alerts_seen": len(alerts), "failures": failures[:20],
               "unknown_fields": sorted(UNKNOWN_FIELDS),
@@ -3292,7 +3315,7 @@ def publish(result):
         else:
             scope["sw_outputs"] = dict(result)
     except Exception as error:
-        print("could not publish outputs ({}); the run itself succeeded"
+        say("could not publish outputs ({}); the run itself succeeded"
               .format(error))
     return result
 
