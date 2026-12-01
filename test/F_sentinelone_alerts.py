@@ -18,6 +18,10 @@ swimlane_user, swimlane_pwd, sentinelone_api_token   (required)
 s1_console_url    e.g. "https://xyz.sentinelone.net"  (required)
 app_name          overrides APP_NAME below           (optional)
 lookback_hours    default 2                          (optional)
+lookback_minutes  wins over lookback_hours when set   (optional)
+                  Use it for a frequent poll: lookback_hours is a whole
+                  number of hours, so the smallest window it can ask for
+                  is an hour, re-fetched in full on every run.
 page_size         default 100, max 1000              (optional)
 max_pages         default 10, a stop on runaway paging (optional)
 """
@@ -597,7 +601,31 @@ api_token = _input("sentinelone_api_token", required=True)
 console_url = str(_input("s1_console_url", required=True)).rstrip("/")
 
 app_name = _input("app_name", APP_NAME)
-lookback_hours = int(_input("lookback_hours", 2))
+#: How far back the window reaches, in minutes.
+#:
+#: lookback_hours is a whole number of hours. That is the wrong unit for a
+#: task running every minute or two: the smallest window it can ask for is
+#: an hour, fetched in full on every run. lookback_minutes takes precedence
+#: where it is given, so a frequent poll can ask for the fifteen minutes it
+#: actually needs.
+_minutes = _input("lookback_minutes", None)
+if _minutes in (None, ""):
+    lookback_minutes = int(_input("lookback_hours", 2)) * 60
+else:
+    lookback_minutes = int(_minutes)
+if lookback_minutes < 1:
+    raise ValueError(
+        "The window must be at least a minute. lookback_minutes came "
+        "through as {!r}.".format(_minutes))
+
+#: The window in words, for the messages that report it. "15 minutes" reads
+#: better than "0.25h" and is what the input was given as.
+if lookback_minutes < 60 or lookback_minutes % 60:
+    WINDOW_TEXT = "{} minute{}".format(
+        lookback_minutes, "" if lookback_minutes == 1 else "s")
+else:
+    _hours = lookback_minutes // 60
+    WINDOW_TEXT = "{} hour{}".format(_hours, "" if _hours == 1 else "s")
 page_size = min(int(_input("page_size", 100)), 1000)
 max_pages = int(_input("max_pages", 10))
 
@@ -633,7 +661,7 @@ HEADERS = {
 # window and a separate 2-hour cutoff and then filtered on the 24-hour one, so
 # the comment and the behaviour disagreed. One value now decides it.
 end_time = datetime.now(timezone.utc)
-start_time = end_time - timedelta(hours=lookback_hours)
+start_time = end_time - timedelta(minutes=lookback_minutes)
 start_ms = int(start_time.timestamp() * 1000)
 end_ms = int(end_time.timestamp() * 1000)
 
@@ -1146,10 +1174,10 @@ def fetch_page(after=None):
             # and pick the alert out on this side - which only finds it if it
             # was created inside lookback_hours, so say so plainly.
             print("this console will not filter on {!r} ({}). Fetching the "
-                  "last {}h instead and picking the alert out here - it will "
-                  "only be found if it was created in that window; raise "
-                  "lookback_hours if it was not."
-                  .format(ALERT_ID_FILTER_FIELD, text[:140], lookback_hours))
+                  "last {} instead and picking the alert out here - it will "
+                  "only be found if it was created in that window; widen it "
+                  "if it was not."
+                  .format(ALERT_ID_FILTER_FIELD, text[:140], WINDOW_TEXT))
             _id_filter_ok = False
             return call()
         rejected = _server_filter and any(
@@ -1356,8 +1384,8 @@ def fetch_alerts():
                 ONLY_ALERT_ID,
                 "Check the id - it is the alert's id, not its external or "
                 "storyline id." if _id_filter_ok else
-                "It was not in the last {}h; raise lookback_hours."
-                .format(lookback_hours)))
+                "It was not in the last {}; widen the window."
+                .format(WINDOW_TEXT)))
         elif not _id_filter_ok:
             print("picked alert {!r} out of {} fetched for the window."
                   .format(ONLY_ALERT_ID, len(nodes)))
@@ -1368,10 +1396,10 @@ def fetch_alerts():
     if FETCH_RAW_DATA and nodes:
         attach_raw_data(nodes)
 
-    print("window {} to {} ({}h): API reports {} alert(s), {} fetched over {} page(s)"
+    print("window {} to {} ({}): API reports {} alert(s), {} fetched over {} page(s)"
           .format(start_time.isoformat(timespec="seconds"),
                   end_time.isoformat(timespec="seconds"),
-                  lookback_hours, total, len(nodes), pages))
+                  WINDOW_TEXT, total, len(nodes), pages))
     return nodes
 
 
@@ -1993,8 +2021,9 @@ def describe(alerts, app):
     instead of by assumption.
     """
     if not alerts:
-        print("No alerts in the window. Widen lookback_hours and run again - "
-              "an empty window tells you nothing about the shape.")
+        print("No alerts in the window. Widen it - lookback_minutes, or "
+              "lookback_hours - and run again; an empty window tells you "
+              "nothing about the shape.")
         return
 
     print("\n=== one alert, field by field ===")
