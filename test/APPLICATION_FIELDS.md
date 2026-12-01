@@ -1,0 +1,149 @@
+# Fields to add to the application
+
+Generated from `FIELD_MAP` in `test/F_sentinelone_alerts.py`. Each row
+gives the name the script writes under. The script tries several
+spellings for each field, so a field your application already has may
+match without renaming; the run reports any it could not place.
+
+**Only one field is required: `Alert ID`.** It is the key the sync
+de-duplicates on, so a record cannot be matched without it. Every other
+field is optional - a field you leave out is simply not written, and
+the run names it rather than failing.
+
+A **Single-select** field must have exactly the options listed, spelled
+as shown. Swimlane accepts a value that is not one of a selection
+field's options and then keeps nothing - no error - so a misspelled
+option is a field that silently stays empty.
+
+## The alert itself
+
+| Field name | Type | Options |
+|---|---|---|
+| `Alert ID` | Text |  |
+| `Alert_Name` | Text |  |
+| `Alert_Description` | Text Area |  |
+| `uid` | Text |  |
+| `StoryLine ID` | Text |  |
+| `alert-status` | Single-select | Closed, In Progress, New |
+| `status_code` | Text |  |
+| `alert-severity` | Text |  |
+| `Sev Tag` | Single-select | Critical, High, Info, Low, Medium |
+| `severity-dropdown` | Single-select | Informational |
+| `analyst_verdict` | Single-select | Benign, False Positive, Suspicious, True Positive |
+| `alert-classification` | Single-select | Malware, Manual, PUA, Ransomware |
+| `confidence-level` | Single-select | Malicious, Suspicious |
+| `Result` | Single-select | Benign, Malicious, Mitigated, Unmitigated |
+| `Primary Indicator Type` | Text |  |
+| `Attack Surfaces` | Text |  |
+| `Data Sources` | Text |  |
+| `Labels` | Text |  |
+| `Note Exists` | Text |  |
+| `Ticket ID` | Text |  |
+
+## Times and durations
+
+| Field name | Type | Options |
+|---|---|---|
+| `Detected At` | Date & Time |  |
+| `Created At` | Date & Time |  |
+| `Updated At` | Date & Time |  |
+| `First Seen At` | Date & Time |  |
+| `Last Seen At` | Date & Time |  |
+| `Detection Time` | Date & Time |  |
+| `Opened Time` | Date & Time |  |
+| `Resolved Time` | Date & Time |  |
+| `Time To Detect` | Numeric |  |
+| `Time To Respond` | Numeric |  |
+| `Time To Resolve` | Numeric |  |
+| `SLA Time Respond` | Numeric |  |
+| `SLA Time Resolve` | Numeric |  |
+
+## Who has it
+
+| Field name | Type | Options |
+|---|---|---|
+| `na.offense-assigned-to` | Text |  |
+| `Assignee Name` | Text |  |
+| `Assignee Id` | Text |  |
+
+## The file
+
+| Field name | Type | Options |
+|---|---|---|
+| `File_Name` | Text |  |
+| `File Hash` | Text |  |
+| `File Path` | Text |  |
+
+## The asset
+
+| Field name | Type | Options |
+|---|---|---|
+| `Asset Id` | Text |  |
+| `Asset Name` | Text |  |
+| `Asset Category` | Text |  |
+| `Asset Type` | Text |  |
+| `Asset Os Type` | Text |  |
+| `Asset Status` | Text |  |
+| `Asset Subcategory` | Text |  |
+| `Asset Os Version` | Text |  |
+| `Asset Last User` | Text |  |
+| `Asset Connectivity` | Text |  |
+| `Asset Tags` | Text |  |
+| `Asset Ip V4` | Text |  |
+| `Asset Ip V6` | Text |  |
+| `Asset Domain` | Text |  |
+| `Asset Os Name` | Text |  |
+| `Asset Os Revision` | Text |  |
+| `Asset Policy` | Text |  |
+| `Asset Console Ip` | Text |  |
+
+## Detection source
+
+| Field name | Type | Options |
+|---|---|---|
+| `Detection Product` | Text |  |
+| `Detection Vendor` | Text |  |
+
+## MITRE ATT&CK
+
+| Field name | Type | Options |
+|---|---|---|
+| `mitre_tactic` | Text |  |
+| `mitre_techniques` | Text |  |
+| `mitre_attack` | Text Area |  |
+
+## Scoring and tags
+
+| Field name | Type | Options |
+|---|---|---|
+| `rbp-max` | Numeric |  |
+| `Ti Tag` | Text |  |
+| `Ti Type` | Text |  |
+
+## Also needed by the four case buttons
+
+These are not written by the sync. Add them only if you are also using
+`ClaimCase`, `CloseCase`, `HoldCase` and `ReInvestigate`.
+
+| Field name | Type | Options / note |
+|---|---|---|
+| `Claim Status` | Single-select | Claimed, On Hold, Closed |
+| `Claimed Time` | Date & Time | stamped by Claim Case |
+| `Held Time` | Date & Time | stamped by Hold Case |
+| `Closed Time` | Date & Time | stamped by Close Case |
+| `Reopened Time` | Date & Time | stamped by Re-Investigate |
+| `Reopen Count` | Numeric | incremented by Re-Investigate |
+| `Hold Reason` | Text | optional |
+| `Reopen Reason` | Text | optional |
+| `Threat Detection` | Single-select | True Positive, False Positive, Benign Positive, Duplicate |
+| `Assigned To - User/Groups` | Users & Groups | whoever pressed the button |
+| `SLA Respond Met` | Single-select | Yes, No |
+| `SLA Resolve Met` | Single-select | Yes, No |
+| `SLA Respond Over By` | Numeric | minutes past the target |
+| `SLA Resolve Over By` | Numeric | minutes past the target |
+
+## Finding the names your application already uses
+
+Set `DISCOVERY = True` and run once. Nothing is written; the run prints
+every field the application has beside the alert keys it could not
+place, which is the list to work from. Set it back to `False` after.
