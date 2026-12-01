@@ -452,6 +452,26 @@ ANALYST_OWNED = {
 #: an invented duration is worse than an empty field.
 DETECT_RESPONSE_ON_SYNC = True
 
+#: What a run does with an alert whose record is already in Swimlane.
+#:
+#: False leaves it entirely alone. This is the setting a frequent poll
+#: wants. SentinelOne's alert status cannot be written back from here - the
+#: console was exhaustively proved to refuse it - so the console's view of
+#: an alert never changes, and every run brings back the same values the
+#: first run brought. Laying them over the record again undoes the triage:
+#: Alert Status goes back to New over the analyst's In Progress, Offense
+#: Assigned To is cleared outright because the console has no assignee to
+#: send, and Time To Respond is overwritten with a figure measured between
+#: syncs rather than the one the claim measured. At a two minute interval
+#: that happens thirty times an hour.
+#:
+#: True refreshes an existing record from the console on every run, which
+#: is right only where nobody works the records in Swimlane.
+#:
+#: Either way a record is still created for an alert that has none, and the
+#: match is on Alert ID, so nothing is fetched twice and nothing duplicates.
+UPDATE_EXISTING = False
+
 #: Values meaning "nobody has acted yet". Anything else counts as a response.
 UNTOUCHED_VERDICTS = {"undefined", "", "none"}
 UNTOUCHED_STATUSES = {"new", "", "none"}
@@ -3020,6 +3040,9 @@ def upsert(app, flat, field_names):
         return "created"
 
     record = existing[0]
+    if not UPDATE_EXISTING:
+        # Already stored, and this run has nothing new to tell it.
+        return "already stored"
     if DETECT_RESPONSE_ON_SYNC:
         values.update(response_values(record, flat, field_names))
     values = clear_emptied(record, flat, values, field_names)
@@ -3075,7 +3098,7 @@ def main():
     if not SELECTION_OPTIONS:
         dump_field_defs(app)
     counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0,
-              "failed": 0, "excluded": 0}
+              "failed": 0, "excluded": 0, "already stored": 0}
     failures = []
     excluded_by = {}
 
@@ -3095,9 +3118,15 @@ def main():
             failures.append("{}: {}: {}".format(
                 flat.get("id"), type(error).__name__, error))
 
-    print("\n{} alert(s): {created} created, {updated} updated, "
-          "{unchanged} unchanged, {excluded} excluded, {skipped} skipped, "
-          "{failed} failed".format(len(alerts), **counts))
+    print("\n{} alert(s): {created} created, {already} already stored, "
+          "{updated} updated, {unchanged} unchanged, {excluded} excluded, "
+          "{skipped} skipped, {failed} failed".format(
+              len(alerts), already=counts["already stored"], **{
+                  key: value for key, value in counts.items()
+                  if key != "already stored"}))
+    if not UPDATE_EXISTING and counts["already stored"]:
+        print("  an alert already in Swimlane was left untouched "
+              "(UPDATE_EXISTING is False)")
     for reason, count in sorted(excluded_by.items(), key=lambda i: -i[1]):
         print("  excluded {} on {}".format(count, reason))
     if UNKNOWN_FIELDS:
