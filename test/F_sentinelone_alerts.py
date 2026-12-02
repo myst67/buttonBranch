@@ -323,20 +323,9 @@ SEVERITY_WEIGHTS = {
     "informational": 0,
 }
 
-#: Write ti-tag at all.
-#:
-#: False leaves the field empty on every record this sync writes. ti-tag is
-#: a threat-intelligence verdict, and SentinelOne's own verdict is not one:
-#: it is the engine's opinion of a detection, which is already on the record
-#: under Result and Threat Detection. Putting it here says a thing about
-#: intelligence that nobody established, and "Malicious" is a strong word to
-#: have appear by itself.
-WRITE_TI_TAG = False
-
-#: SentinelOne's verdict -> ti-tag, also a selection field, used only when
-#: WRITE_TI_TAG is True. result is BENIGN on a resolved false positive;
-#: analystVerdict carries the analyst's own call where one was made, and is
-#: preferred when both exist.
+#: SentinelOne's verdict -> ti-tag, also a selection field. result is BENIGN
+#: on a resolved false positive; analystVerdict carries the analyst's own call
+#: where one was made, and is preferred when both exist.
 TI_TAGS = {
     "benign": "Benign",
     "false_positive": "Benign",
@@ -346,14 +335,9 @@ TI_TAGS = {
     "undefined": None,
 }
 
-#: ti-type is the source this record came from - constant for every alert
-#: this script writes. Set to None to leave the field alone.
-#:
-#: "SentinelOne", not "SentinelOne SIEM". The application's ti-type is a
-#: dropdown and its option is spelled the short way; the longer spelling is
-#: not one of its options, so it was held back and the field kept whatever
-#: it already had - QRadar SIEM, from the application's own default.
-TI_TYPE = "SentinelOne"
+#: ti-type is the source this record came from - constant for every alert this
+#: script writes. Set to None to leave the field alone.
+TI_TYPE = "SentinelOne SIEM"
 
 #: Values for SELECTION fields, which ignore anything that is not already one
 #: of their options - no error, no value. Keyed by the flattened alert key,
@@ -529,9 +513,6 @@ UPDATE_EXISTING = True
 CONSTANT_FIELDS = {
     ("platform-breakup", "Platform Breakup", "Platform-Breakup"):
         "SentinelOne",
-    # Emptied, not filled. The application defaults it to a verdict this
-    # sync has no grounds for.
-    ("ti-tag", "Ti Tag", "TI Tag"): None,
 }
 
 #: Fill a constant on a record that already exists and has none.
@@ -2026,12 +2007,11 @@ def timings(node, flat):
 
     # The analyst's own call beats the engine's where one has been made;
     # analystVerdict is UNDEFINED until somebody decides.
-    if WRITE_TI_TAG:
-        for source in (flat.get("analystVerdict"), flat.get("result")):
-            tag = TI_TAGS.get(str(source or "").strip().lower())
-            if tag:
-                values["tiTag"] = tag
-                break
+    for source in (flat.get("analystVerdict"), flat.get("result")):
+        tag = TI_TAGS.get(str(source or "").strip().lower())
+        if tag:
+            values["tiTag"] = tag
+            break
     values.setdefault("tiTag", None)
 
     if isinstance(slo, dict) and slo:
@@ -2824,12 +2804,6 @@ def payload_for(flat, field_names):
         if field_names and name not in field_names:
             UNRESOLVED_FIELDS["constant {!r}".format(wanted)] = wanted
             continue
-        if constant is None:
-            # Deliberately empty. A field the application defaults to
-            # something this sync has no business claiming needs clearing,
-            # not leaving alone.
-            values[name] = None
-            continue
         settled = for_selection(None, constant, name)
         if settled is not None:
             values[name] = settled
@@ -3304,8 +3278,6 @@ def backfill_constants(record, field_names):
         return {}
     filled = {}
     for wanted, constant in CONSTANT_FIELDS.items():
-        if constant is None:
-            continue                    # nothing to fill a blank with
         name = resolve_field(wanted)
         if not name or name in UNKNOWN_FIELDS:
             continue
