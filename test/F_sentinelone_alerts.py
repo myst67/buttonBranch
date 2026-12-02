@@ -545,12 +545,34 @@ SWIMLANE_TIMEOUT = 20
 #: went can only be guessed at, and guessing has cost enough already.
 STAGES = []
 
+#: The stage running right now, so a run that never finishes can still say
+#: what it was doing when the time ran out.
+NOW_DOING = ["starting"]
 
-def stage(label, since):
-    """Record how long the stage that ended here took, and start the next."""
+
+def step(label, since=None):
+    """Close the stage that was running, and name the one starting now."""
     now = time.time()
-    STAGES.append((label, now - since))
+    if since is not None and NOW_DOING[0]:
+        STAGES.append((NOW_DOING[0], now - since))
+    NOW_DOING[0] = label
     return now
+
+
+#: Seconds the whole run may take before it gives up and reports.
+#:
+#: RUN_BUDGET_SECONDS below bounds the writing loop only. Everything before
+#: it - connecting, fetching the application, building the query,
+#: introspecting the schema, fetching the alerts - was unbounded, so a run
+#: that hung there was killed by Swimlane and returned nothing at all: no
+#: summary, no stage timings, no message. Three timeouts have been reported
+#: that way and none of them said where the time went.
+#:
+#: main() runs on a thread now and this is how long it is given. When it
+#: runs out the task comes back anyway, with the stages it completed and
+#: the name of the one it was in the middle of. Set it under whatever
+#: Swimlane allows the task.
+TASK_DEADLINE = 240
 
 
 #: Stop writing after this many seconds and come back with what was done.
@@ -3515,7 +3537,7 @@ def upsert(app, flat, field_names):
 def main():
     global QUERY
 
-    mark = time.time()
+    mark = step("connecting to Swimlane")
     # default_timeout is the SDK's own per-call timeout and it is 60 out of
     # the box. verify_server_version costs a GET /settings on every connect
     # and tells a run nothing. retry sleeps five seconds up to five times on
@@ -3525,14 +3547,14 @@ def main():
                         default_timeout=SWIMLANE_TIMEOUT,
                         verify_server_version=False,
                         retry=False)
-    mark = stage("connecting to Swimlane", mark)
+    mark = step("fetching the application", mark)
     app = swimlane.apps.get(name=app_name)
-    mark = stage("fetching the application", mark)
 
+    mark = step("building the query", mark)
     QUERY = resolve_query()
-    mark = stage("building the query", mark)
+    mark = step("fetching alerts", mark)
     alerts = fetch_alerts()
-    mark = stage("fetching alerts", mark)
+    mark = step("reading the field definitions", mark)
 
     if DISCOVERY:
         describe(alerts, app)
@@ -3556,7 +3578,7 @@ def main():
     CALCULATED_FIELDS = calculated_fields(app)
     say("fields Swimlane calculates: {}"
         .format(", ".join(sorted(CALCULATED_FIELDS)) or "none found"))
-    mark = stage("reading the field definitions", mark)
+    mark = step("writing records", mark)
     say("number fields on this application: {}"
         .format(", ".join(sorted(NUMERIC_FIELDS)) or "none found"))
 
@@ -3614,7 +3636,7 @@ def main():
             failures.append("{}: {}: {}".format(
                 flat.get("id"), type(error).__name__, error))
 
-    mark = stage("writing records", mark)
+    mark = step("", mark)
     left = len(alerts) - seen
     if stopped:
         # Always printed. A run that stopped short and does not say so looks
@@ -3791,4 +3813,53 @@ def publish(result):
     return result
 
 
-outputs = publish(main())
+def run_with_deadline():
+    """main(), but it always comes back.
+
+    A task Swimlane kills returns nothing - not the summary, not the stage
+    timings, not even which stage it was in. A thread with a deadline
+    returns all three, which is the difference between a timeout that can
+    be diagnosed and one that can only be guessed at.
+    """
+    if not TASK_DEADLINE:
+        return main()
+
+    import threading
+    box = {}
+
+    def work():
+        try:
+            box["result"] = main()
+        except Exception as error:
+            import traceback
+            traceback.print_exc()
+            box["result"] = {"mode": "sync", "ok": False,
+                             "failed_at": NOW_DOING[0],
+                             "message": "{} while {}".format(
+                                 str(error)[:200], NOW_DOING[0])}
+
+    worker = threading.Thread(target=work)
+    worker.daemon = True                # must not hold the task open
+    worker.start()
+    worker.join(TASK_DEADLINE)
+
+    if worker.is_alive():
+        done = ", ".join("{} {:.1f}s".format(label, seconds)
+                         for label, seconds in STAGES) or "nothing"
+        message = ("gave up after {}s while {}. Stages completed: {}."
+                   .format(TASK_DEADLINE, NOW_DOING[0] or "finishing", done))
+        print(message)
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        return {"mode": "sync", "ok": False, "timed_out": True,
+                "stuck_at": NOW_DOING[0], "seconds": TASK_DEADLINE,
+                "stages": {label: round(seconds, 1)
+                           for label, seconds in STAGES},
+                "message": message}
+    return box.get("result") or {"mode": "sync", "ok": False,
+                                 "message": "no result"}
+
+
+outputs = publish(run_with_deadline())
