@@ -143,7 +143,13 @@ FIELD_MAP = {
     # under assignee.email, not an assigneeEmail field on the alert.
     "assigneeEmail": ("na.offense-assigned-to", "Offense Assigned To",
                       "offense-assigned-to"),
-    "assigneeName": ("assigned-to---usergroups",),
+    # Not mapped. usergroups is a Swimlane Users & Groups field and it
+    # takes a user record, not a name: handed the console's "Jane Smith"
+    # it keeps nothing, with no error. The buttons write it properly,
+    # because a press knows which Swimlane user pressed it; a sync has
+    # only a name from SentinelOne and no way to turn it into a user.
+    # The address still goes to na.offense-assigned-to below.
+    # "assigneeName": ("usergroups",),
     "assigneeId": ("Offense Assigned To",),
     "assetId": ("Asset ID",),
     "assetName": ("Asset Name",),
@@ -454,7 +460,7 @@ FELL_BACK = {}
 #:
 #: Only applied to a record that already exists; a new record simply has
 #: nothing to clear. Remove a key to have that field keep its last value.
-CLEAR_WHEN_EMPTY = {"assigneeEmail", "assigneeName", "assigneeId"}
+CLEAR_WHEN_EMPTY = {"assigneeEmail", "assigneeId"}
 
 #: Dropdown options that belong to the analyst, not to SentinelOne. A record
 #: already showing one of these keeps it: the console knows nothing about On
