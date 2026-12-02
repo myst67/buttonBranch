@@ -125,35 +125,38 @@ def step(label):
     except Exception:
         pass
 
-APP_NAME = "Test | SentinelOne Case Management Application"
+APP_NAME = "Olin Case Management"
 
 #: Each of these is tried in turn; the first spelling the application has
 #: is the one written to. A field addressed by a name it does not have
 #: takes the value silently and keeps nothing, which is why every one of
 #: these carries both the key and the display name.
 FIELDS = {
-    "claimed_at":   ("claimed_at", "Claimed Time", "claimed-time"),
+    "claimed_at":   ("claimed-at", "Claimed At", "claimed_at",
+                     "Claimed Time", "claimed-time"),
     "held_at":      ("held_at", "Hold Time", "hold-time", "Held At",
                      "held-at", "On Hold Time"),
     "hold_reason":  ("hold-reason", "Hold Reason", "hold_reason",
                      "hold-notes", "Hold Notes"),
     # Two different fields holding two different things: the Users/Groups
     # field takes the user, the text field takes their email address.
-    "assigned_user": ("Assigned To - User/Groups", "assigned-to",
-                      "assigned_to", "assigned-to-user-groups",
-                      "Assigned To"),
+    "assigned_user": ("assigned-to---usergroups", "Assigned To - User/Groups",
+                      "assigned-to", "assigned_to",
+                      "assigned-to-user-groups", "Assigned To"),
     "assigned_to":  ("na.offense-assigned-to", "Offense Assigned To"),
-    "status":       ("alert-status", "Alert Status"),
+    "status":       ("s1-alert-status", "S1 Alert Status",
+                     "alert-status", "Alert Status"),
     "severity":     ("alert-severity", "Alert Severity", "sev-tag", "Sev Tag"),
     # What the buttons key off. A task cannot enable or disable a button -
     # that is a condition in the application builder - so it writes the
     # thing the condition reads, and the builder does the rest.
-    "claim_status": ("claim-status", "Claim Status", "claim_status"),
+    "claim_status": ("s1-claim-status", "S1 Claim Status",
+                     "claim-status", "Claim Status", "claim_status"),
 }
 
 #: Where the alert id lives on the application, for finding a case when no
 #: record id arrives.
-ALERT_ID_FIELDS = ("Alert ID", "alert-id", "alert_id")
+ALERT_ID_FIELDS = ("alert-id", "Alert-ID", "Alert ID", "alert_id")
 
 HOLD_STATUS = "On Hold"
 
