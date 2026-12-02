@@ -171,11 +171,13 @@ FIELD_MAP = {
 
     # Clock fields. The two timestamps go in as datetimes; the durations are
     # numbers in DURATION_UNIT.
-    # The application's key first. Its display name is "detect time", not
-    # "Detection Time", and resolve_field takes the first candidate the
-    # application has - so a tenant that happens to own both would get the
-    # other one and this field would stay blank with nothing to show why.
-    "detectionTime": ("detect-time", "Detection Time", "detect time"),
+    # detection-time, the text field added for this. Not detect-time, which
+    # is a different field: it has Automatic Date Difference ticked, so
+    # Swimlane computes it and discards anything written to it, and it
+    # cannot be changed because other sources depend on it. It is left out
+    # of the candidates entirely rather than kept as a fallback - falling
+    # back to a field that silently keeps nothing is not a fallback.
+    "detectionTime": ("detection-time", "Detection Time", "Detection-Time"),
     "openedTime": ("Opened Time", "opened-time"),
     "resolvedTime": ("Resolved Time", "resolved-time"),
     "timeToDetect": ("Time To Detect", "time-to-detect"),
