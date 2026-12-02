@@ -141,8 +141,16 @@ FIELDS = {
                       "assigned_to", "assigned-to-user-groups",
                       "Assigned To"),
     "assigned_to":  ("na.offense-assigned-to", "Offense Assigned To"),
-    "status":       ("s1-alert-status", "S1 Alert Status",
-                     "alert-status", "Alert Status"),
+    # The s1- fields only, and deliberately no fallbacks.
+    #
+    # Olin already runs a mail-and-manual workflow with its own status
+    # fields, and read() returns the first candidate that HOLDS A VALUE,
+    # not the first that exists. So "Claim Status" - another workflow's
+    # field, carrying Mail_or_Manual_Case_Claimed - answered for ours and
+    # the press was refused on a case nobody had claimed. A fallback onto
+    # a field some other process writes is not a fallback; it is a wrong
+    # answer that looks like a right one.
+    "status":       ("s1-alert-status", "S1 Alert Status"),
     "resolve":      ("time-to-resolve", "time_to_resolve", "Time To Resolve"),
     "sla_target":   ("sla-time-resolve", "SLA Time Resolve"),
     "sla_met":      ("sla-response-rate", "SLA Response Rate",
@@ -152,8 +160,7 @@ FIELDS = {
     # What the buttons key off. A task cannot enable or disable a button -
     # that is a condition in the application builder - so it writes the
     # thing the condition reads, and the builder does the rest.
-    "claim_status": ("s1-claim-status", "S1 Claim Status",
-                     "claim-status", "Claim Status", "claim_status"),
+    "claim_status": ("s1-claim-status", "S1 Claim Status"),
 }
 
 #: Where the alert id lives on the application, for finding a case when no
