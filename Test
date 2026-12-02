@@ -617,6 +617,19 @@ NUMERIC_FIELDS = set()
 #: field -> the value refused for it, for the report at the end.
 TYPE_REFUSED = {}
 
+#: Fields Swimlane works out for itself, by name and by key. Filled once
+#: per run from the application.
+#:
+#: A field marked Calculated, or a date field with Automatic Date
+#: Difference, is owned by Swimlane: it computes the value from other
+#: fields and discards anything written to it. Writing to one is not an
+#: error - it simply does nothing, which is the worst shape a failure can
+#: take, and it is indistinguishable from a mapping that is wrong.
+CALCULATED_FIELDS = set()
+
+#: The calculated fields a run actually had a value for, for the report.
+SKIPPED_CALCULATED = set()
+
 #: field -> why the record would not take it. Collected rather than printed
 #: where it happens, because it happens once per alert and the answer is
 #: the same every time.
@@ -2843,6 +2856,11 @@ def payload_for(flat, field_names):
         value = for_selection(key, value, field)
         if value is None:
             continue
+        if field in CALCULATED_FIELDS:
+            # Swimlane computes this one. A write is accepted and discarded,
+            # so it is not attempted and the field is named at the end.
+            SKIPPED_CALCULATED.add(field)
+            continue
         if field in NUMERIC_FIELDS and not is_number(value):
             # Swimlane raises on this, and the error names no field. Dropped
             # and reported instead, so one wrong field does not cost the
@@ -3253,6 +3271,43 @@ def numeric_fields(app):
     return found
 
 
+def calculated_fields(app):
+    """The fields this application computes for itself.
+
+    Marked by one of several flags depending on the field type and the
+    build - calculated, formula, automatic date difference - so the
+    definition is searched for any of them rather than one name.
+    """
+    marks = ("calculated", "iscalculated", "formula", "isformula",
+             "automaticdatedifference", "autodatedifference",
+             "datedifference", "isdatedifference")
+    found = set()
+    for attribute in ("_fields_by_name", "field_definitions", "fields"):
+        value = getattr(app, attribute, None)
+        if isinstance(value, dict):
+            items = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            items = [(None, body) for body in value]
+        else:
+            continue
+        for name, body in items:
+            if not isinstance(body, dict):
+                continue
+            computed = False
+            for key, flag in body.items():
+                if str(key).replace("_", "").lower() in marks and flag:
+                    computed = True
+                    break
+            if not computed:
+                continue
+            for candidate in (name, body.get("name"), body.get("key")):
+                if candidate:
+                    found.add(candidate)
+        if items:
+            break
+    return found
+
+
 def is_number(value):
     """A number Swimlane will take. A bool is an int in Python and not one here."""
     return isinstance(value, numbers.Number) and not isinstance(value, bool)
@@ -3494,8 +3549,11 @@ def main():
         ", ".join(sorted(SELECTION_OPTIONS)) or "none - see the definitions below"))
     if not SELECTION_OPTIONS:
         dump_field_defs(app)
-    global NUMERIC_FIELDS
+    global NUMERIC_FIELDS, CALCULATED_FIELDS
     NUMERIC_FIELDS = numeric_fields(app)
+    CALCULATED_FIELDS = calculated_fields(app)
+    say("fields Swimlane calculates: {}"
+        .format(", ".join(sorted(CALCULATED_FIELDS)) or "none found"))
     mark = stage("reading the field definitions", mark)
     say("number fields on this application: {}"
         .format(", ".join(sorted(NUMERIC_FIELDS)) or "none found"))
@@ -3577,6 +3635,11 @@ def main():
               len(alerts), already=counts["already stored"], **{
                   key: value for key, value in counts.items()
                   if key != "already stored"}))
+    if SKIPPED_CALCULATED:
+        # Always printed. Otherwise a field left blank on purpose looks
+        # exactly like one left blank by a mistake in the mapping.
+        print("Swimlane calculates these, so nothing was written to them: {}"
+              .format(", ".join(sorted(SKIPPED_CALCULATED))))
     if WRITE_REFUSED:
         # Always printed. A field that would not take its value leaves a
         # blank on the record and nothing else to show for it.
@@ -3669,6 +3732,7 @@ def main():
               "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},
               "unresolved_fields": sorted(UNRESOLVED_FIELDS),
               "write_refused": WRITE_REFUSED,
+              "skipped_calculated": sorted(SKIPPED_CALCULATED),
               "excluded_by": excluded_by}
     result.update(counts)
     return result
