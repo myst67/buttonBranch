@@ -498,7 +498,25 @@ UPDATE_EXISTING = False
 #: With UPDATE_EXISTING False the bulk set answers completely and no
 #: per-alert search is made at all. With it True the set still saves the
 #: search for every alert that turns out to be new.
-EXISTING_CHECK = "bulk"
+EXISTING_CHECK = "auto"
+
+#: Below this many alerts in a run, one search per alert is cheaper than
+#: the bulk read, so "auto" asks per alert.
+#:
+#: The bulk read is one request per thousand records ON THE APPLICATION,
+#: not per alert in the window, so its cost has nothing to do with how
+#: much work this run has to do. Fetching a hundred thousand stored ids to
+#: place three alerts is the slower way round, and fetching them to place
+#: one - which is what a single alert_id run does - is absurd.
+BULK_MIN_ALERTS = 25
+
+#: Stop the bulk read above this many records and use per-alert searches
+#: instead.
+#:
+#: A capped read is a set with holes in it, and a hole means an alert whose
+#: record exists is not found and a second record is created for it. So a
+#: truncated set is thrown away rather than used, and the run says so.
+BULK_MAX_RECORDS = 50000
 
 #: Alert IDs already on the application, filled once per run when
 #: EXISTING_CHECK is "bulk". Added to as records are created, so an alert
@@ -3037,16 +3055,25 @@ def load_known_ids(app):
     to asking per alert, which is slower but correct.
     """
     try:
-        found = app.records.search(limit=0, page_size=1000,
-                                   columns=[KEY_FIELD])
+        found = app.records.search(limit=BULK_MAX_RECORDS + 1,
+                                   page_size=1000, columns=[KEY_FIELD])
     except Exception as error:
-        say("could not read the stored Alert IDs in one go ({}); falling "
-              "back to one search per alert, which is slower."
-              .format(str(error)[:120]))
+        say("could not read the stored ids in one go ({}); asking per "
+            "alert instead, which is slower.".format(str(error)[:120]))
         return None
 
     ids = set()
+    seen = 0
     for record in found:
+        seen += 1
+        if seen > BULK_MAX_RECORDS:
+            # Incomplete, and an incomplete set is worse than none: an
+            # alert whose record is in the part not read would be created a
+            # second time.
+            say("'{}' holds more than {} records, so the ids could not all "
+                "be read; asking per alert instead."
+                .format(app.name, BULK_MAX_RECORDS))
+            return None
         try:
             value = record[KEY_FIELD]
         except Exception:
@@ -3176,8 +3203,20 @@ def main():
     if not SELECTION_OPTIONS:
         dump_field_defs(app)
     global KNOWN_IDS
-    if EXISTING_CHECK == "bulk":
+    # One named alert needs one search, never a read of the whole
+    # application - which is what made a single alert_id run time out.
+    if ONLY_ALERT_ID:
+        wanted = "each"
+    elif EXISTING_CHECK == "auto":
+        wanted = "bulk" if len(alerts) >= BULK_MIN_ALERTS else "each"
+    else:
+        wanted = EXISTING_CHECK
+    if wanted == "bulk":
         KNOWN_IDS = load_known_ids(app)
+    else:
+        KNOWN_IDS = None
+        say("{} alert(s) to place: asking Swimlane per alert"
+            .format(len(alerts)))
 
     counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0,
               "failed": 0, "excluded": 0, "already stored": 0}
