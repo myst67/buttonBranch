@@ -27,6 +27,7 @@ max_pages         default 10, a stop on runaway paging (optional)
 """
 
 import json
+import numbers
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -517,6 +518,14 @@ BULK_MIN_ALERTS = 25
 #: record exists is not found and a second record is created for it. So a
 #: truncated set is thrown away rather than used, and the run says so.
 BULK_MAX_RECORDS = 50000
+
+#: Fields this application stores as numbers, by name and by key. Filled
+#: once per run; empty where the definitions could not be read, and then
+#: nothing is checked and the SDK's own error stands.
+NUMERIC_FIELDS = set()
+
+#: field -> the value refused for it, for the report at the end.
+TYPE_REFUSED = {}
 
 #: Alert IDs already on the application, filled once per run when
 #: EXISTING_CHECK is "bulk". Added to as records are created, so an alert
@@ -2700,8 +2709,15 @@ def payload_for(flat, field_names):
         raw = flat.get(key)
         value = to_datetime(raw) if key in DATE_KEYS else as_text(raw, key)
         value = for_selection(key, value, field)
-        if value is not None:
-            values[field] = value
+        if value is None:
+            continue
+        if field in NUMERIC_FIELDS and not is_number(value):
+            # Swimlane raises on this, and the error names no field. Dropped
+            # and reported instead, so one wrong field does not cost the
+            # whole alert.
+            TYPE_REFUSED[field] = value
+            continue
+        values[field] = value
     return values
 
 
@@ -3044,6 +3060,81 @@ def trace_selections(flat, values):
         say("      in the write  {}".format(reason))
 
 
+def numeric_fields(app):
+    """The fields this application stores as numbers.
+
+    A Swimlane number field handed a string raises
+
+        ValueError: Value must be one of <class \'numbers.Number\'>
+
+    and the message never names the field. The same check runs on a search
+    filter as well as on a write, so a text alert id against a numeric key
+    field fails before anything is written at all, and says nothing useful
+    about why.
+    """
+    found = set()
+    for attribute in ("field_definitions", "fields"):
+        value = getattr(app, attribute, None)
+        if isinstance(value, dict):
+            definitions = list(value.values())
+        elif isinstance(value, (list, tuple)):
+            definitions = list(value)
+        else:
+            continue
+        for definition in definitions:
+            if isinstance(definition, dict):
+                kind = str(definition.get("$type")
+                           or definition.get("fieldType") or "")
+                names = (definition.get("name"), definition.get("key"))
+            else:
+                kind = str(getattr(definition, "field_type", "") or "")
+                names = (getattr(definition, "name", None),
+                         getattr(definition, "key", None))
+            if "numericfield" not in kind.replace(" ", "").lower():
+                continue
+            for name in names:
+                if name:
+                    found.add(name)
+        if found:
+            break
+    return found
+
+
+def is_number(value):
+    """A number Swimlane will take. A bool is an int in Python and not one here."""
+    return isinstance(value, numbers.Number) and not isinstance(value, bool)
+
+
+def key_field_problem(alerts):
+    """Why no alert can be stored, when the key field cannot hold an id.
+
+    Worth stopping for rather than failing alert by alert: the search that
+    matches a record to its alert runs against this field, so a mismatch
+    here fails every single alert, before anything is written, with an
+    error that names neither the field nor the reason.
+    """
+    if KEY_FIELD not in NUMERIC_FIELDS:
+        return None
+    sample = None
+    for alert in alerts:
+        if isinstance(alert, dict) and alert.get("id"):
+            sample = str(alert["id"])
+            break
+    if sample is None:
+        return None
+    try:
+        float(sample)
+        return None                 # numeric ids; the field can hold them
+    except (TypeError, ValueError):
+        pass
+    return ("{!r} is a number field on {!r}, and a SentinelOne alert id is "
+            "not a number - this one is {!r}. The sync finds a record by "
+            "searching that field, and Swimlane refuses the search itself, "
+            "so every alert fails before anything is written. Point "
+            "KEY_FIELD and FIELD_MAP[\'id\'] at a text field, or change "
+            "that field\'s type.".format(KEY_FIELD, app_name, sample))
+
+
 def load_known_ids(app):
     """Every Alert ID already on the application, in one search.
 
@@ -3202,6 +3293,17 @@ def main():
         ", ".join(sorted(SELECTION_OPTIONS)) or "none - see the definitions below"))
     if not SELECTION_OPTIONS:
         dump_field_defs(app)
+    global NUMERIC_FIELDS
+    NUMERIC_FIELDS = numeric_fields(app)
+    say("number fields on this application: {}"
+        .format(", ".join(sorted(NUMERIC_FIELDS)) or "none found"))
+
+    refusal = key_field_problem(alerts)
+    if refusal:
+        print(refusal)
+        return {"mode": "sync", "ok": False, "alerts_seen": len(alerts),
+                "message": refusal}
+
     global KNOWN_IDS
     # One named alert needs one search, never a read of the whole
     # application - which is what made a single alert_id run time out.
@@ -3246,6 +3348,12 @@ def main():
               len(alerts), already=counts["already stored"], **{
                   key: value for key, value in counts.items()
                   if key != "already stored"}))
+    if TYPE_REFUSED:
+        # Always printed: a dropped value is a field quietly staying empty.
+        print("a number field would not take these, so they were not "
+              "written:")
+        for field, value in sorted(TYPE_REFUSED.items()):
+            print("  {:<32} {!r}".format(field, value))
     if not UPDATE_EXISTING and counts["already stored"]:
         say("  an alert already in Swimlane was left untouched "
               "(UPDATE_EXISTING is False)")
