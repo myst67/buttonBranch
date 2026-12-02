@@ -493,6 +493,23 @@ DETECT_RESPONSE_ON_SYNC = True
 #: match is on Alert ID, so nothing is fetched twice and nothing duplicates.
 UPDATE_EXISTING = False
 
+#: Fields set to the same value on every record this sync creates,
+#: regardless of what the alert says. field -> value, where the field is a
+#: display name, a key, or a tuple of candidates like FIELD_MAP's.
+#:
+#: What this is for: a record created by a script takes the application's
+#: default for anything nobody fills in, and a layout condition reading
+#: that field then decides what the analyst sees. A tab present in the
+#: designer and absent on the record is usually this - the record landed
+#: on a Case Type the tab is not shown for.
+#:
+#: A selection field is checked against its options exactly as any other
+#: value is, so a value its dropdown does not have is held back and
+#: reported rather than silently stored as nothing.
+#:
+#:   CONSTANT_FIELDS = {"Case Type": "SentinelOne Alert"}
+CONSTANT_FIELDS = {}
+
 #: How the "is this alert already stored" question is asked.
 #:
 #: "bulk" reads the Alert IDs already on the application once, at the start
@@ -2759,6 +2776,19 @@ def payload_for(flat, field_names):
             TYPE_REFUSED[field] = value
             continue
         values[field] = value
+
+    # The constants, after the alert's own values, so a field named in both
+    # is the constant. They go through for_selection like everything else.
+    for wanted, constant in CONSTANT_FIELDS.items():
+        name = resolve_field(wanted)
+        if not name or name in UNKNOWN_FIELDS:
+            continue
+        if field_names and name not in field_names:
+            UNRESOLVED_FIELDS["constant {!r}".format(wanted)] = wanted
+            continue
+        settled = for_selection(None, constant, name)
+        if settled is not None:
+            values[name] = settled
     return values
 
 
