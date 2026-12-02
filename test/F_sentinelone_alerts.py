@@ -528,6 +528,29 @@ CONSTANT_FIELDS = {
 #: is the whole reason an existing record is otherwise untouched.
 BACKFILL_CONSTANTS = True
 
+#: Stop writing after this many seconds and come back with what was done.
+#: 0 means no limit.
+#:
+#: Updating an existing record costs a save, which is a round trip each, so
+#: a wide window over an application that has not been swept yet is hundreds
+#: of them. Swimlane kills a task that overruns, and a killed task returns
+#: nothing: no summary, no count, no idea how far it got.
+#:
+#: Stopping on purpose is better. The records written before the stop are
+#: saved, and the run says how many alerts are left. Running it again
+#: continues from there - not by remembering anything, but because a record
+#: already brought up to date now matches what the sync would write, comes
+#: back "unchanged", and costs no save. So each run spends its whole budget
+#: on records that still need one, and repeated runs converge.
+#:
+#: Set it comfortably under whatever Swimlane allows the task.
+RUN_BUDGET_SECONDS = 240
+
+#: Stop after this many records are written, whatever the clock says.
+#: 0 means no limit. A blunter version of the budget above, for a tenant
+#: whose saves are slow enough that a count is easier to reason about.
+MAX_WRITES_PER_RUN = 0
+
 #: How the "is this alert already stored" question is asked.
 #:
 #: "bulk" reads the Alert IDs already on the application once, at the start
@@ -3459,7 +3482,18 @@ def main():
     failures = []
     excluded_by = {}
 
+    started = time.time()
+    stopped = None
+    seen = 0
     for alert in alerts:
+        if RUN_BUDGET_SECONDS and time.time() - started > RUN_BUDGET_SECONDS:
+            stopped = "{} seconds".format(RUN_BUDGET_SECONDS)
+            break
+        written = counts["created"] + counts["updated"] + counts["filled"]
+        if MAX_WRITES_PER_RUN and written >= MAX_WRITES_PER_RUN:
+            stopped = "{} writes".format(MAX_WRITES_PER_RUN)
+            break
+        seen += 1
         flat = flatten(alert)
         reason = excluded_reason(flat)
         if reason:
@@ -3474,6 +3508,15 @@ def main():
             counts["failed"] += 1
             failures.append("{}: {}: {}".format(
                 flat.get("id"), type(error).__name__, error))
+
+    left = len(alerts) - seen
+    if stopped:
+        # Always printed. A run that stopped short and does not say so looks
+        # exactly like one that finished.
+        print("stopped after {} of {} alert(s) at {}. {} left - run again to "
+              "continue: a record already brought up to date comes back "
+              "unchanged and costs no write."
+              .format(seen, len(alerts), stopped, left))
 
     # Always printed. One line is what a scheduled run should leave behind.
     print("{} alert(s): {created} created, {already} already stored, "
@@ -3560,7 +3603,9 @@ def main():
     for line in failures[:20]:
         print("FAILED {}".format(line))
 
-    result = {"mode": "sync", "alerts_seen": len(alerts), "failures": failures[:20],
+    result = {"mode": "sync", "alerts_seen": len(alerts),
+              "alerts_processed": seen, "alerts_left": left,
+              "stopped_early": stopped, "failures": failures[:20],
               "unknown_fields": sorted(UNKNOWN_FIELDS),
               "silent_fields": sorted(SILENT_FIELDS),
               "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},
