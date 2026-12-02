@@ -2382,7 +2382,11 @@ def selection_options(app):
     side, rather than showing up as an empty field weeks later.
     """
     found = {}
-    for attribute in ("field_definitions", "fields"):
+    # _fields_by_name first: the SDK's App has no field_definitions and no
+    # fields, so this read nothing and every dropdown went unchecked. A
+    # multi-select then refused a value outright and lost the whole record,
+    # which is the one failure the check exists to prevent.
+    for attribute in ("_fields_by_name", "field_definitions", "fields"):
         value = getattr(app, attribute, None)
         if isinstance(value, dict):
             definitions = [(name, d) for name, d in value.items()]
@@ -2422,7 +2426,15 @@ def selection_options(app):
                 if text:
                     options.append(str(text))
             if options:
+                # Under both spellings. FIELD_MAP resolves to whichever of
+                # the two the application answers to, and the lookup has to
+                # find the options either way.
                 found[str(name)] = options
+                field_key = (definition.get("key")
+                             if isinstance(definition, dict)
+                             else getattr(definition, "key", None))
+                if field_key:
+                    found[str(field_key)] = options
         if found:
             return found
     return found
@@ -2686,6 +2698,26 @@ def for_selection(key, value, field=None):
     # them is this value, sending it anyway stores nothing at best and costs a
     # rejected create and a retry at worst - so it is held back and reported.
     options = SELECTION_OPTIONS.get(field) if field else None
+    if options and isinstance(value, (list, tuple)):
+        # A multi-select takes a list, and one bad entry in it is refused
+        # outright - a ValidationError that loses the whole record, not a
+        # field quietly staying empty. So the list is filtered rather than
+        # judged whole: the entries the field will take go in, the rest are
+        # reported, and the alert is still stored.
+        kept, refused = [], []
+        for entry in value:
+            matched = match_option(entry, field)
+            if matched is not None and str(matched) in options:
+                kept.append(str(matched))
+            elif str(entry) in options:
+                kept.append(str(entry))
+            else:
+                refused.append(str(entry))
+        if refused:
+            BAD_OPTIONS.setdefault(field, set()).update(refused)
+        if kept:
+            return kept
+        return fallback_for(key, field, value)
     if options and value is not None and str(value) not in options:
         BAD_OPTIONS.setdefault(field, set()).add(str(value))
         return fallback_for(key, field, value)
