@@ -491,7 +491,7 @@ DETECT_RESPONSE_ON_SYNC = True
 #:
 #: Either way a record is still created for an alert that has none, and the
 #: match is on Alert ID, so nothing is fetched twice and nothing duplicates.
-UPDATE_EXISTING = False
+UPDATE_EXISTING = True
 
 #: Fields set to the same value on every record this sync creates,
 #: regardless of what the alert says. field -> value, where the field is a
@@ -514,6 +514,19 @@ CONSTANT_FIELDS = {
     ("platform-breakup", "Platform Breakup", "Platform-Breakup"):
         "SentinelOne",
 }
+
+#: Fill a constant on a record that already exists and has none.
+#:
+#: UPDATE_EXISTING False leaves an existing record completely alone, which
+#: is right for everything the console sends - it would undo the analyst's
+#: triage. A constant is different: it says where the record came from,
+#: the console has no opinion about it, and a record created before the
+#: constant existed simply has a blank where the answer belongs.
+#:
+#: Only a blank is ever filled. A field that already holds something is
+#: left exactly as it is, so this cannot overwrite anybody's work, which
+#: is the whole reason an existing record is otherwise untouched.
+BACKFILL_CONSTANTS = True
 
 #: How the "is this alert already stored" question is asked.
 #:
@@ -3259,6 +3272,35 @@ def load_known_ids(app):
     return ids
 
 
+def backfill_constants(record, field_names):
+    """Set each constant on a record that has none, touching nothing else."""
+    if not (BACKFILL_CONSTANTS and CONSTANT_FIELDS):
+        return {}
+    filled = {}
+    for wanted, constant in CONSTANT_FIELDS.items():
+        name = resolve_field(wanted)
+        if not name or name in UNKNOWN_FIELDS:
+            continue
+        if field_names and name not in field_names:
+            continue
+        try:
+            current = record[name]
+        except Exception:
+            continue
+        if current not in (None, "", []):
+            continue                    # already answered; leave it alone
+        settled = for_selection(None, constant, name)
+        if settled is None:
+            continue
+        try:
+            record[name] = settled
+            filled[name] = settled
+        except Exception as error:
+            say("  could not set {} to {!r}: {}"
+                .format(name, settled, str(error)[:110]))
+    return filled
+
+
 def upsert(app, flat, field_names):
     """Create the record, or update the one already holding this alert id.
 
@@ -3321,7 +3363,15 @@ def upsert(app, flat, field_names):
 
     record = existing[0]
     if not UPDATE_EXISTING:
-        # Already stored, and this run has nothing new to tell it.
+        # Already stored. The console has nothing new to tell it, but a
+        # constant added since the record was created still has a blank
+        # waiting for it.
+        filled = backfill_constants(record, field_names)
+        if filled:
+            record.save()
+            for name, value in filled.items():
+                say("  {}: {} <- {!r}".format(alert_id, name, value))
+            return "filled"
         return "already stored"
     if DETECT_RESPONSE_ON_SYNC:
         values.update(response_values(record, flat, field_names))
@@ -3405,7 +3455,7 @@ def main():
             .format(len(alerts)))
 
     counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0,
-              "failed": 0, "excluded": 0, "already stored": 0}
+              "failed": 0, "excluded": 0, "already stored": 0, "filled": 0}
     failures = []
     excluded_by = {}
 
@@ -3427,8 +3477,8 @@ def main():
 
     # Always printed. One line is what a scheduled run should leave behind.
     print("{} alert(s): {created} created, {already} already stored, "
-          "{updated} updated, {unchanged} unchanged, {excluded} excluded, "
-          "{skipped} skipped, {failed} failed".format(
+          "{filled} filled, {updated} updated, {unchanged} unchanged, "
+          "{excluded} excluded, {skipped} skipped, {failed} failed".format(
               len(alerts), already=counts["already stored"], **{
                   key: value for key, value in counts.items()
                   if key != "already stored"}))
