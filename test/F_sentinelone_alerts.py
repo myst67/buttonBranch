@@ -75,7 +75,11 @@ KEY_FIELD = "offense-id"
 #: Everything the API returned is stored, including the fields FIELD_MAP does
 #: not break out, so nothing is lost even where no column exists for it.
 #: Set to None to store nothing.
-DETAILS_FIELD = None
+#:
+#: Spelled as the application spells it - "sentineone", without the l. The
+#: key has to match the field exactly or the text goes nowhere, quietly.
+DETAILS_FIELD = ("sentineone-raw-data", "Sentineone Raw Data",
+                 "sentinelone-raw-data", "SentinelOne Raw Data")
 
 #: How to render it: "json" indented, "paths" as one a.b.c = value per line,
 #: or "both" with the paths first and the JSON after.
