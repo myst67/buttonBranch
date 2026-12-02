@@ -2969,7 +2969,7 @@ def dump_field_defs(app):
     if not DUMP_FIELD_DEFS:
         return
     wanted = [normalised(w) for w in DUMP_FIELD_DEFS if str(w).strip()]
-    for attribute in ("field_definitions", "fields"):
+    for attribute in ("_fields_by_name", "field_definitions", "fields"):
         value = getattr(app, attribute, None)
         if isinstance(value, dict):
             definitions = list(value.values())
@@ -3077,28 +3077,36 @@ def numeric_fields(app):
     about why.
     """
     found = set()
-    for attribute in ("field_definitions", "fields"):
+    # _fields_by_name first, and it is the one that works. The SDK's App has
+    # no field_definitions attribute at all - app_field_names below knew
+    # that and this did not, so it looked at nothing, found nothing, and
+    # the check it exists to make never ran.
+    for attribute in ("_fields_by_name", "field_definitions", "fields"):
         value = getattr(app, attribute, None)
         if isinstance(value, dict):
-            definitions = list(value.values())
+            items = list(value.items())
         elif isinstance(value, (list, tuple)):
-            definitions = list(value)
+            items = [(None, body) for body in value]
         else:
             continue
-        for definition in definitions:
-            if isinstance(definition, dict):
-                kind = str(definition.get("$type")
-                           or definition.get("fieldType") or "")
-                names = (definition.get("name"), definition.get("key"))
+        for name, body in items:
+            if isinstance(body, dict):
+                # Two spellings, because the raw definition carries both:
+                # $type is what the SDK maps a field class on, fieldType is
+                # the short name the application uses.
+                kind = "{} {}".format(body.get("$type") or "",
+                                      body.get("fieldType") or "")
+                names = (name, body.get("name"), body.get("key"))
             else:
-                kind = str(getattr(definition, "field_type", "") or "")
-                names = (getattr(definition, "name", None),
-                         getattr(definition, "key", None))
-            if "numericfield" not in kind.replace(" ", "").lower():
+                kind = "{} {}".format(getattr(body, "field_type", "") or "",
+                                      getattr(body, "fieldType", "") or "")
+                names = (name, getattr(body, "name", None),
+                         getattr(body, "key", None))
+            if "numeric" not in kind.replace(" ", "").lower():
                 continue
-            for name in names:
-                if name:
-                    found.add(name)
+            for candidate in names:
+                if candidate:
+                    found.add(candidate)
         if found:
             break
     return found
