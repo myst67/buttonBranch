@@ -3654,6 +3654,34 @@ def main():
     return result
 
 
+def jsonable(value, depth=0):
+    """The same value, in types json.dump will take.
+
+    Swimlane serialises the whole task context once the script has
+    returned, with json.dump and no default= - so a value it cannot encode
+    is not an error this script can catch. It is a traceback in place of
+    the result, on a run that has already finished and already written its
+    records. The task reads as failed and says nothing about the sync.
+
+    A set is the one that bit: several of the things worth reporting are
+    collected in sets, and one reaching the sink unconverted is enough.
+    Rather than convert each by hand and miss the next one, everything
+    going out is put through this.
+    """
+    if depth > 12:                      # self-referencing structure
+        return str(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(key): jsonable(item, depth + 1)
+                for key, item in value.items()}
+    if isinstance(value, (set, frozenset)):
+        return sorted(str(item) for item in value)
+    if isinstance(value, (list, tuple)):
+        return [jsonable(item, depth + 1) for item in value]
+    return str(value)                   # datetime, Decimal, a record, ...
+
+
 def publish(result):
     """Hand the result back, however this build exposes the sink.
 
@@ -3661,6 +3689,7 @@ def publish(result):
     the run is already finished by the time it is written - so a mismatch here
     must never turn a successful sync into a failed task.
     """
+    result = jsonable(result)
     scope = globals()
     sink = scope.get("sw_outputs")
     try:
