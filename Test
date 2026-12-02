@@ -69,7 +69,7 @@ APP_NAME = "Olin Case Management"
 
 #: The field on the application holding the SentinelOne alert id. This is the
 #: key the script de-duplicates on, so it must be unique per alert.
-KEY_FIELD = "offense-id"
+KEY_FIELD = "alert-id"
 
 #: A multi-line field on the application to hold the whole alert, formatted.
 #: Everything the API returned is stored, including the fields FIELD_MAP does
@@ -99,7 +99,12 @@ DETAILS_MAX_CHARS = 120000
 #: An unmapped alert key is ignored rather than crashing the run. Discovery
 #: prints both names for every field, which is what to fill this in from.
 FIELD_MAP = {
-    "id": "offense-id",
+    # A SentinelOne alert id is a UUID, so it needs a text field. offense-id
+    # is a number field - this application was built around QRadar, whose
+    # offence ids are integers - and Swimlane refuses the SEARCH on a number
+    # field given a UUID, not just the write, so every alert failed before
+    # anything reached the record. KEY_FIELD above names this same field.
+    "id": ("alert-id", "Alert-ID", "Alert ID"),
     "name": "description",
     "description": "Alert Description",
     "status": ("record-status",),
