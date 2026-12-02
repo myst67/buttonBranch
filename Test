@@ -613,6 +613,16 @@ NUMERIC_FIELDS = set()
 #: field -> the value refused for it, for the report at the end.
 TYPE_REFUSED = {}
 
+#: field -> why the record would not take it. Collected rather than printed
+#: where it happens, because it happens once per alert and the answer is
+#: the same every time.
+#:
+#: Always reported. This used to go through say(), which meant that once
+#: the script was made quiet a field refusing its value said nothing at
+#: all: the record simply had a blank in it and the run looked clean. That
+#: is the exact failure this script exists to make visible.
+WRITE_REFUSED = {}
+
 #: Alert IDs already on the application, filled once per run when
 #: EXISTING_CHECK is "bulk". Added to as records are created, so an alert
 #: appearing twice in one window is not created twice.
@@ -3338,8 +3348,7 @@ def backfill_constants(record, field_names):
             record[name] = settled
             filled[name] = settled
         except Exception as error:
-            say("  could not set {} to {!r}: {}"
-                .format(name, settled, str(error)[:110]))
+            WRITE_REFUSED.setdefault(str(name), str(error)[:160])
     return filled
 
 
@@ -3426,7 +3435,7 @@ def upsert(app, flat, field_names):
                 record[field] = value
                 changed = True
         except Exception as error:        # one bad field must not lose the rest
-            say("  {}: could not set {!r}: {}".format(alert_id, field, error))
+            WRITE_REFUSED.setdefault(str(field), str(error)[:160])
     if not changed:
         return "unchanged"
     record.save()
@@ -3564,6 +3573,12 @@ def main():
               len(alerts), already=counts["already stored"], **{
                   key: value for key, value in counts.items()
                   if key != "already stored"}))
+    if WRITE_REFUSED:
+        # Always printed. A field that would not take its value leaves a
+        # blank on the record and nothing else to show for it.
+        print("the record would not take these, so they are empty:")
+        for field, why in sorted(WRITE_REFUSED.items()):
+            print("  {:<32} {}".format(field, why))
     if TYPE_REFUSED:
         # Always printed: a dropped value is a field quietly staying empty.
         print("a number field would not take these, so they were not "
@@ -3649,6 +3664,7 @@ def main():
               "silent_fields": sorted(SILENT_FIELDS),
               "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},
               "unresolved_fields": sorted(UNRESOLVED_FIELDS),
+              "write_refused": WRITE_REFUSED,
               "excluded_by": excluded_by}
     result.update(counts)
     return result
