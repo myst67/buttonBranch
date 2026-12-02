@@ -528,6 +528,25 @@ CONSTANT_FIELDS = {
 #: is the whole reason an existing record is otherwise untouched.
 BACKFILL_CONSTANTS = True
 
+#: Seconds any one Swimlane call may take.
+#:
+#: The SDK's own default is 60, which is a long time to find out a call is
+#: not coming back, and it applies to every call the sync makes.
+SWIMLANE_TIMEOUT = 20
+
+#: Where each stage of a run spent its time, printed at the end whether or
+#: not VERBOSE is on. A run that is too slow and does not say where the time
+#: went can only be guessed at, and guessing has cost enough already.
+STAGES = []
+
+
+def stage(label, since):
+    """Record how long the stage that ended here took, and start the next."""
+    now = time.time()
+    STAGES.append((label, now - since))
+    return now
+
+
 #: Stop writing after this many seconds and come back with what was done.
 #: 0 means no limit.
 #:
@@ -3426,12 +3445,24 @@ def upsert(app, flat, field_names):
 def main():
     global QUERY
 
+    mark = time.time()
+    # default_timeout is the SDK's own per-call timeout and it is 60 out of
+    # the box. verify_server_version costs a GET /settings on every connect
+    # and tells a run nothing. retry sleeps five seconds up to five times on
+    # a 5xx, which a task on a two minute schedule does not have.
     swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
-                        swimlane_user, swimlane_pwd, verify_ssl=False)
+                        swimlane_user, swimlane_pwd, verify_ssl=False,
+                        default_timeout=SWIMLANE_TIMEOUT,
+                        verify_server_version=False,
+                        retry=False)
+    mark = stage("connecting to Swimlane", mark)
     app = swimlane.apps.get(name=app_name)
+    mark = stage("fetching the application", mark)
 
     QUERY = resolve_query()
+    mark = stage("building the query", mark)
     alerts = fetch_alerts()
+    mark = stage("fetching alerts", mark)
 
     if DISCOVERY:
         describe(alerts, app)
@@ -3452,6 +3483,7 @@ def main():
         dump_field_defs(app)
     global NUMERIC_FIELDS
     NUMERIC_FIELDS = numeric_fields(app)
+    mark = stage("reading the field definitions", mark)
     say("number fields on this application: {}"
         .format(", ".join(sorted(NUMERIC_FIELDS)) or "none found"))
 
@@ -3509,6 +3541,7 @@ def main():
             failures.append("{}: {}: {}".format(
                 flat.get("id"), type(error).__name__, error))
 
+    mark = stage("writing records", mark)
     left = len(alerts) - seen
     if stopped:
         # Always printed. A run that stopped short and does not say so looks
@@ -3517,6 +3550,12 @@ def main():
               "continue: a record already brought up to date comes back "
               "unchanged and costs no write."
               .format(seen, len(alerts), stopped, left))
+
+    # Always printed. A run too slow to finish cannot be fixed without
+    # knowing which stage took the time.
+    if STAGES:
+        print("where the time went: {}".format(", ".join(
+            "{} {:.1f}s".format(label, seconds) for label, seconds in STAGES)))
 
     # Always printed. One line is what a scheduled run should leave behind.
     print("{} alert(s): {created} created, {already} already stored, "
