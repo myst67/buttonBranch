@@ -140,9 +140,10 @@ FIELDS = {
                      "hold-notes", "Hold Notes"),
     # Two different fields holding two different things: the Users/Groups
     # field takes the user, the text field takes their email address.
-    "assigned_user": ("assigned-to---usergroups", "Assigned To - User/Groups",
-                      "assigned-to", "assigned_to",
-                      "assigned-to-user-groups", "Assigned To"),
+    "assigned_user": ("usergroups", "Usergroups", "User Groups",
+                      "Assigned To - User/Groups", "assigned-to",
+                      "assigned_to", "assigned-to-user-groups",
+                      "Assigned To"),
     "assigned_to":  ("na.offense-assigned-to", "Offense Assigned To"),
     "status":       ("s1-alert-status", "S1 Alert Status",
                      "alert-status", "Alert Status"),
