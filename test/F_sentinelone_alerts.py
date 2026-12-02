@@ -64,17 +64,17 @@ DISCOVERY = False
 
 #: The Swimlane application alerts are stored in. Pass app_name as an input to
 #: override it, so the same script can serve dev and prod without an edit.
-APP_NAME = "Test | SentinelOne Case Management Application"
+APP_NAME = "Olin Case Management"
 
 #: The field on the application holding the SentinelOne alert id. This is the
 #: key the script de-duplicates on, so it must be unique per alert.
-KEY_FIELD = "Alert ID"
+KEY_FIELD = "offense-id"
 
 #: A multi-line field on the application to hold the whole alert, formatted.
 #: Everything the API returned is stored, including the fields FIELD_MAP does
 #: not break out, so nothing is lost even where no column exists for it.
 #: Set to None to store nothing.
-DETAILS_FIELD = "ssa.sentinelone-siem-alert-details"
+DETAILS_FIELD = None
 
 #: How to render it: "json" indented, "paths" as one a.b.c = value per line,
 #: or "both" with the paths first and the JSON after.
@@ -94,30 +94,29 @@ DETAILS_MAX_CHARS = 120000
 #: An unmapped alert key is ignored rather than crashing the run. Discovery
 #: prints both names for every field, which is what to fill this in from.
 FIELD_MAP = {
-    "id": "Alert ID",
-    "name": "Alert_Name",
-    "description": "Alert_Description",
-    "status": ("alert-status", "Alert Status"),
-    "severity": ("alert-severity", "Alert Severity"),
+    "id": "offense-id",
+    "name": "description",
+    "description": "Alert Description",
+    "status": ("record-status",),
+    "severity": ("offense-severity-tag",),
     "classification": ("alert-classification", "Alert Classification"),
+
     "confidenceLevel": ("confidence-level", "Confidence Level"),
     # The application's External ID field is keyed uid, so uid is tried
     # first; the display name and the other spellings stay as fallbacks so
     # the same script still works against an app that was not renamed.
-    "externalId": ("uid", "external-id", "External ID", "externalId",
-                   "External Id"),
+    "externalId": ("uid", "external-id", "External ID", "externalId"),
     # The numeric code behind the state. The raw record carries status_code
     # on some alerts, state_id on all of them (New is 1), and status_id,
     # which is the result of the detection rather than the workflow - so
     # that one is last.
-    "statusCode": ("status_code", "Status Code", "status-code", "statusCode"),
-    "storylineId": "StoryLine ID",
+    "statusCode": ("status-code", "status_code", "Status Code"),
     "attackSurfaces": "Attack Surfaces",
     "dataSources": "Data Sources",
     "detectedAt": "Detected At",
     "createdAt": "Created At",
     "updatedAt": "Updated At",
-    "fileName": "File_Name",
+    "fileName": "File Name",
     "fileHash": "File Hash",
     "filePath": "File Path",
     "ticketId": "Ticket ID",
@@ -134,25 +133,21 @@ FIELD_MAP = {
     # under assignee.email, not an assigneeEmail field on the alert.
     "assigneeEmail": ("na.offense-assigned-to", "Offense Assigned To",
                       "offense-assigned-to"),
-    "assigneeName": ("Assignee Name", "assignee-name"),
-    "assigneeId": ("Assignee Id", "Assignee ID", "assignee-id"),
-    "assetId": ("Asset Id", "Asset ID", "asset-id"),
-    "assetName": ("Asset Name", "asset-name"),
-    "assetCategory": ("Asset Category", "asset-category"),
-    "assetType": ("Asset Type", "asset-type"),
-    "assetOsType": ("Asset Os Type", "Asset OS Type", "asset-os-type"),
-    "assetStatus": ("Asset Status", "asset-status"),
+    "assigneeName": ("assigned-to---usergroups",),
+    "assigneeId": ("Offense Assigned To",),
+    "assetId": ("Asset ID",),
+    "assetName": ("Asset Name",),
+    "assetCategory": ("Asset Category",),
+    "assetType": ("Asset Type",),
+    "assetOsType": ("Asset Os Type",),
+    "assetStatus": ("Asset Status",),
     "assetSubcategory": ("Asset Subcategory", "asset-subcategory"),
-    "assetOsVersion": ("Asset Os Version", "Asset OS Version",
-                       "asset-os-version"),
-    "assetLastUser": ("Asset Last User", "asset-last-user",
-                      "Last Logged In User", "last-logged-in-user"),
-    "assetConnectivity": ("Asset Connectivity", "asset-connectivity"),
-    "assetTags": ("Asset Tags", "asset-tags", "Tags", "tags"),
-    "assetIpV4": ("Asset Ip V4", "Asset IPv4", "asset-ipv4", "IP Address",
-                  "ip-address"),
-    "assetIpV6": ("Asset Ip V6", "Asset IPv6", "asset-ipv6"),
-    "assetDomain": ("Asset Domain", "asset-domain"),
+    "assetOsVersion": ("Asset Os Version",),
+    "assetLastUser": ("Asset Last User",),
+    "assetTags": ("Asset Tags",),
+    "assetIpV4": ("Asset Ip V4",),
+    "assetIpV6": ("Asset Ip V6",),
+    "assetDomain": ("Asset Domain",),
     "assetOsName": ("Asset Os Name", "Asset OS Name", "asset-os-name"),
     "assetOsRevision": ("Asset Os Revision", "asset-os-revision"),
     "assetPolicy": ("Asset Policy", "asset-policy"),
@@ -166,7 +161,7 @@ FIELD_MAP = {
 
     # Clock fields. The two timestamps go in as datetimes; the durations are
     # numbers in DURATION_UNIT.
-    "detectionTime": ("Detection Time", "detection-time"),
+    "detectionTime": ("Detection Time", "detect-time"),
     "openedTime": ("Opened Time", "opened-time"),
     "resolvedTime": ("Resolved Time", "resolved-time"),
     "timeToDetect": ("Time To Detect", "time-to-detect"),
@@ -175,14 +170,11 @@ FIELD_MAP = {
     "slaRespondMinutes": ("SLA Time Respond", "sla-time-respond"),
     "slaResolveMinutes": ("SLA Time Resolve", "sla-time-resolve"),
     "sevTag": ("Sev Tag", "sev-tag"),
-    "rbpMax": ("rbp-max", "RBP Max", "Rbp Max"),
+    "rbpMax": ("rbp-max",),
     # MITRE ATT&CK, as the console's Raw Data tab shows it. Three shapes so a
     # tenant can use whichever it has: the two lists separately, or one line.
-    "mitreTactics": ("mitre_tactic", "mitre-tactics", "mitre_tactics",
-                     "MITRE Tactics", "Mitre Tactics", "Mitre Tactic"),
-    "mitreTechniques": ("mitre_techniques", "mitre-techniques",
-                        "MITRE Techniques", "Mitre Techniques"),
-    "mitre": ("mitre_attack", "mitre-attack", "MITRE Attack", "Mitre Attack"),
+    "mitreTactics": ("Mitre Tactic",),
+    "mitreTechniques": ("Mitre Techniques",),
 
     # The console's severity again, for a dropdown rather than a text field.
     # Three fields carry the same fact in different shapes: severity as the
@@ -197,8 +189,7 @@ FIELD_MAP = {
     # Verdict and outcome, which drive the tags above and are worth storing
     # in their own right.
     "result": ("Result", "result"),
-    "analystVerdict": ("analyst_verdict", "Analyst Verdict",
-                       "analyst-verdict", "analystVerdict"),
+    "analystVerdict": ("threat-detections",),
 }
 
 if DETAILS_FIELD:
