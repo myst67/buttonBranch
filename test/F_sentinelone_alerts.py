@@ -601,7 +601,7 @@ def step(label, since=None):
 #: produce never got out and three more timeouts said nothing. Better a
 #: run that stops early and names the stage than one that is killed
 #: having named nothing. Raise it once the slow stage is known and fixed.
-TASK_DEADLINE = 45
+TASK_DEADLINE = 30
 
 
 #: Walk a long window in slices of this many minutes, one fetch each.
@@ -963,6 +963,45 @@ def whole(name, default):
               .format(name, raw, default))
         return default
 
+
+#: Every input this script reads. An input bound on the task and not in
+#: here is not read by anything, however sensible its name looks.
+KNOWN_INPUTS = {
+    "swimlane_user", "swimlane_pwd", "sentinelone_api_token",
+    "s1_console_url", "app_name", "alert_id",
+    "lookback_minutes", "lookback_hours", "start_time", "end_time",
+    "slice_minutes", "resume_from", "page_size", "max_pages",
+}
+
+
+def check_inputs():
+    """Name any input the task passes that this script does not read.
+
+    A misspelt input is the quietest failure there is: Swimlane accepts it,
+    the script asks for the name it expects, gets nothing, and falls back
+    to a default - so the run works perfectly and does the wrong thing.
+    resume_form cost a backfill that restarted from the beginning on every
+    run and never advanced a single slice.
+    """
+    try:
+        passed = set(sw_context.inputs or {})
+    except Exception:
+        return
+    unread = sorted(passed - KNOWN_INPUTS)
+    if not unread:
+        return
+    import difflib
+    print("these inputs are bound on the task but nothing reads them:")
+    for name in unread:
+        near = difflib.get_close_matches(name, sorted(KNOWN_INPUTS), 1, 0.7)
+        print("  {}{}".format(
+            name, "   did you mean {}?".format(near[0]) if near else ""))
+    print("  (a name that does not match is ignored silently, and the run "
+          "then uses the default - which is how a backfill can restart from "
+          "the beginning every time and look like it is working)")
+
+
+check_inputs()
 
 swimlane_user = _input("swimlane_user", required=True)
 swimlane_pwd = _input("swimlane_pwd", required=True)
