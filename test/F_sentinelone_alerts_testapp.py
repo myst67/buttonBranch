@@ -4494,14 +4494,18 @@ def main():
         # Written through as-is, so they landed only if the dropdown happens to
         # carry them. Add them to SELECTION_VALUES, or to the dropdown.
         say("values with no entry in SELECTION_VALUES:")
-        for key, seen in sorted(UNMAPPED_SELECTIONS.items()):
-            say("  {:<18} {}".format(key, ", ".join(sorted(seen))))
+        # Not `seen`. That name holds the count of alerts processed, and
+        # a for target leaks into the function scope - so this loop used
+        # to replace the count with the last set of values it printed,
+        # and the task reported "alerts_processed": ["CRITICAL"].
+        for key, values_seen in sorted(UNMAPPED_SELECTIONS.items()):
+            say("  {:<18} {}".format(key, ", ".join(sorted(values_seen))))
     if BAD_OPTIONS:
         # Both lists are printed because the fix is either a SELECTION_VALUES
         # entry on the left or a new option on the field on the right.
         say("no option matches these, so the field was left alone:")
-        for field, seen in sorted(BAD_OPTIONS.items()):
-            say("  {}: had {}".format(field, ", ".join(sorted(seen))))
+        for field, values_seen in sorted(BAD_OPTIONS.items()):
+            say("  {}: had {}".format(field, ", ".join(sorted(values_seen))))
             say("  {}  accepts {}".format(
                 " " * len(field), ", ".join(SELECTION_OPTIONS.get(field, []))))
     # Always printed. A failed alert is the one thing a quiet run must not
