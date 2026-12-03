@@ -1246,8 +1246,22 @@ if resume_from and not (start_time <= resume_from < end_time):
         "boundary a previous run printed."
         .format(resume_from.isoformat(), start_time.isoformat(),
                 end_time.isoformat()))
-start_ms = int(start_time.timestamp() * 1000)
-end_ms = int(end_time.timestamp() * 1000)
+def window_ms():
+    """The window the next page asks for, in milliseconds.
+
+    A function, and called at the moment of asking, because the window
+    moves. A backfill reassigns start_time and end_time for every slice -
+    that is what slicing is - and this was two module-level numbers worked
+    out once at import, from whatever the inputs happened to say.
+
+    So every slice of every run asked the console for the same window and
+    got the same alerts back. Three slices, 837 alerts seen, which was 279
+    alerts counted three times; 474 "already stored", which was 158
+    counted three times; nothing created, and a backfill that could never
+    reach past its first window however many times it was run.
+    """
+    return (int(start_time.timestamp() * 1000),
+            int(end_time.timestamp() * 1000))
 
 
 # ======================================================================
@@ -1705,10 +1719,11 @@ def build_filters():
         # for, and a severity filter would answer "nothing" for an INFO one.
         return [{"fieldId": ALERT_ID_FILTER_FIELD,
                  "stringEqual": {"value": ONLY_ALERT_ID}}]
+    start_at, end_at = window_ms()
     filters = [{
         "fieldId": "createdAt",
         "dateTimeRange": {
-            "start": start_ms, "end": end_ms,
+            "start": start_at, "end": end_at,
             "startInclusive": True, "endInclusive": True,
         },
     }]
