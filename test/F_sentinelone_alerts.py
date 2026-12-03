@@ -81,6 +81,16 @@ KEY_FIELD = "alert-id"
 DETAILS_FIELD = ("sentineone-raw-data", "Sentineone Raw Data",
                  "sentinelone-raw-data", "SentinelOne Raw Data")
 
+#: Round a stored timestamp down to the second.
+#:
+#: The console sends microseconds, Swimlane keeps them to the millisecond,
+#: and a detection time reading 05:11:04.649000 is harder to read than one
+#: reading 05:11:04 and no more use. Nothing here measures anything finer
+#: than a minute.
+#:
+#: False keeps whatever the console sent.
+DROP_MICROSECONDS = True
+
 #: How to render it: "json" indented, "paths" as one a.b.c = value per line,
 #: or "both" with the paths first and the JSON after.
 DETAILS_FORMAT = "both"
@@ -2190,28 +2200,50 @@ def excluded_reason(flat):
 
 
 def to_datetime(value):
-    """An ISO timestamp as a datetime, or None.
+    """An ISO timestamp as a datetime in UTC, or None.
 
     The original did value.split('.') with no guard, so a null timestamp -
     which this API does return for firstSeenAt and lastSeenAt - raised
     AttributeError and killed the whole run on one alert. It also assumed a
     trailing Z, so an offset like +00:00 failed to parse.
+
+    What comes back is always timezone-aware and always UTC. A naive
+    datetime would be read as UTC by the SDK anyway, which happens to be
+    right for SentinelOne, but only by luck: the moment one timestamp
+    arrives with an offset and another without, the two are compared
+    against each other and the arithmetic is wrong by the offset. Being
+    explicit costs a line.
+
+    Microseconds go, when DROP_MICROSECONDS says so. The console sends
+    them, Swimlane keeps them to the millisecond, and nobody reading a
+    case wants to see .649000 on a detection time.
     """
     if not value or not isinstance(value, str):
         return None
     text = value.strip().replace("Z", "+00:00")
+    when = None
     try:
-        return datetime.fromisoformat(text)
+        when = datetime.fromisoformat(text)
     except ValueError:
-        pass
-    head = text.split(".")[0].split("+")[0]
-    for pattern in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(head, pattern)
-        except ValueError:
-            continue
-    say("could not parse timestamp {!r}; stored as empty".format(value))
-    return None
+        head = text.split(".")[0].split("+")[0]
+        for pattern in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                when = datetime.strptime(head, pattern)
+                break
+            except ValueError:
+                continue
+    if when is None:
+        say("could not parse timestamp {!r}; stored as empty".format(value))
+        return None
+
+    if when.tzinfo is None:
+        # The console sends UTC. Said rather than assumed.
+        when = when.replace(tzinfo=timezone.utc)
+    else:
+        when = when.astimezone(timezone.utc)
+    if DROP_MICROSECONDS:
+        when = when.replace(microsecond=0)
+    return when
 
 
 def as_text(value, key=None):
