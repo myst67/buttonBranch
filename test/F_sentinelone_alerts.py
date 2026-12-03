@@ -1230,17 +1230,40 @@ if slice_minutes:
 if RECONCILE:
     MODE = "counting only (RECONCILE), nothing will be written"
 elif slice_minutes:
-    MODE = "backfill: {} to {} in slices of {} minute(s){}".format(
+    MODE = "backfill: {} UTC to {} UTC in slices of {} minute(s){}".format(
         start_time.strftime("%Y-%m-%d %H:%M"),
         end_time.strftime("%Y-%m-%d %H:%M"), slice_minutes,
-        ", resuming at {}".format(resume_from.strftime("%Y-%m-%d %H:%M"))
+        ", resuming at {} UTC".format(resume_from.strftime("%Y-%m-%d %H:%M"))
         if resume_from else "")
 elif _explicit_start:
-    MODE = "one named window: {} to {}".format(
+    MODE = "one named window: {} UTC to {} UTC".format(
         start_time.strftime("%Y-%m-%d %H:%M"),
         end_time.strftime("%Y-%m-%d %H:%M"))
 else:
     MODE = "rolling window: the last {}".format(WINDOW_TEXT)
+# A time typed into a task input has no zone on it, and this script reads
+# it as UTC. The SentinelOne console shows every timestamp in the zone of
+# whoever is looking, so a window copied off that screen is a window in
+# somebody's local time, and the two differ by the offset.
+#
+# That is worth a line rather than a comment, because the failure is
+# silent: a window ahead of the clock here is simply empty. A whole day
+# asked for, nothing wrong reported, nothing fetched, and the alerts on
+# the console the entire time.
+if _explicit_start or slice_minutes:
+    _now_utc = datetime.now(timezone.utc)
+    print("the window is read as UTC. It is {} UTC now."
+          .format(_now_utc.strftime("%Y-%m-%d %H:%M")))
+    if start_time > _now_utc:
+        print("  start_time is in the future here, so nothing can match "
+              "it. Your console's clock is ahead of UTC; take the "
+              "difference off the times you typed.")
+    elif end_time > _now_utc + timedelta(hours=1):
+        print("  end_time is {:.0f} hour(s) past now, so the slices beyond "
+              "it will be empty - which is harmless, but if you meant "
+              "\"up to now\" the console's clock is ahead of UTC."
+              .format((end_time - _now_utc).total_seconds() / 3600.0))
+
 if resume_from and not (start_time <= resume_from < end_time):
     raise ValueError(
         "resume_from {} is outside the window {} to {}. It should be a "
