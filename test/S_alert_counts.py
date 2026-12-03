@@ -117,6 +117,47 @@ query listAlerts($filters: [FilterInput!], $sortBy: String!,
 }
 """ % QUERY_FIELDS
 
+#: Count the Swimlane side too, and print it beside the console's.
+#:
+#: Needs swimlane_user and swimlane_pwd, and app_name. False prints the
+#: SentinelOne section only.
+SWIMLANE = True
+
+#: Which field on the application holds each grouping, so both sides are
+#: grouped on the same thing. The first candidate the application has wins.
+SWIMLANE_FIELDS = {
+    "severity":       ("Sev Tag", "sev-tag", "alert-severity",
+                       "Alert Severity", "offense-severity-tag"),
+    "status":         ("s1-alert-status", "alert-status", "Alert Status",
+                       "record-status"),
+    "verdict":        ("threat-detections", "analyst_verdict",
+                       "Analyst Verdict"),
+    "classification": ("alert-classification", "Alert Classification"),
+    "confidence":     ("confidence-level", "Confidence Level"),
+    "name":           ("description", "Alert_Name", "Alert Name"),
+    "alert_name":     ("description", "Alert_Name", "Alert Name"),
+    "result":         ("Result", "result"),
+    "product":        ("Detection Product", "detection-product"),
+    "vendor":         ("Detection Vendor", "detection-vendor"),
+    "engine":         ("Detection Engine", "detection-engine"),
+    "asset":          ("Asset Name", "asset-name"),
+    "asset_os":       ("Asset Os Type", "Asset OS Type", "asset-os-type"),
+    "asset_type":     ("Asset Type", "asset-type"),
+    "attack_surface": ("Attack Surfaces", "attack-surfaces"),
+    "data_source":    ("Data Sources", "data-sources"),
+    "assignee":       ("na.offense-assigned-to", "Offense Assigned To"),
+}
+
+#: The field holding the alert's creation time. The window is compared
+#: against this and nothing else, because it is where the sync puts the
+#: console's createdAt - which is the field the console side windows on.
+#: Comparing against Detection Time or Opened Time would be two different
+#: questions with one answer.
+SWIMLANE_CREATED = ("Created At", "created-at", "createdAt")
+
+#: Stop reading the application above this many records.
+SWIMLANE_MAX_RECORDS = 50000
+
 #: Status codes worth calling again.
 RETRY_ON = {429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 3
@@ -229,9 +270,28 @@ HEADERS = {
 # Fetching
 # ======================================================================
 
-#: Set False if the console refuses the operator; the client-side
-#: exclusion below does the same job either way.
-_server_filter = True
+#: The shapes a console might accept for "severity is not one of these".
+#:
+#: Which one works differs between versions, and a rejected filter takes
+#: the whole query with it - so they are tried in turn. stringNotEqual is
+#: the one this console is known to take; stringNotIn was tried first and
+#: refused, which left 116 INFO alerts in the console's own total and the
+#: two numbers looking like a fault when they were a filter.
+#:
+#: stringNotEqual carries one value, so it is only offered when there is
+#: one severity to exclude.
+def severity_filter_shapes(values):
+    shapes = []
+    if len(values) == 1:
+        shapes.append({"fieldId": "severity",
+                       "stringNotEqual": {"value": values[0]}})
+    shapes.append({"fieldId": "severity", "stringNotIn": {"values": values}})
+    return shapes
+
+
+#: Which shape to use, settled on the first call. None means the console
+#: refused them all and the exclusion happens on this side.
+_severity_shape = 0
 
 
 def build_filters():
@@ -244,13 +304,13 @@ def build_filters():
             "startInclusive": True, "endInclusive": True,
         },
     }]
-    if _server_filter and excluded:
+    if _severity_shape is not None and excluded:
         # Asking the console not to send them at all beats counting them
-        # and throwing them away: it is a page of bandwidth per thousand.
-        filters.append({
-            "fieldId": "severity",
-            "stringNotIn": {"values": [s.upper() for s in sorted(excluded)]},
-        })
+        # and throwing them away: a page of bandwidth per thousand, and the
+        # console's own totalCount then counts the same set the table does.
+        shapes = severity_filter_shapes([s.upper() for s in sorted(excluded)])
+        if _severity_shape < len(shapes):
+            filters.append(shapes[_severity_shape])
     return filters
 
 
@@ -287,7 +347,7 @@ def post_graphql(variables):
 
 def fetch_alerts():
     """Every alert in the window, following the cursor. (nodes, reported)."""
-    global _server_filter
+    global _severity_shape
     nodes, after, reported, pages = [], None, None, 0
 
     while pages < max_pages:
@@ -299,13 +359,20 @@ def fetch_alerts():
             parsed = post_graphql(variables)
         except RuntimeError as error:
             text = str(error)
-            if _server_filter and ("severity" in text or "FilterInput" in text
-                                   or "stringNotIn" in text):
-                # The operator differs between console versions. Drop it and
-                # count on this side instead - slower, same answer.
-                print("the console would not take the severity filter; "
-                      "excluding on this side instead")
-                _server_filter = False
+            refused = ("severity" in text or "FilterInput" in text
+                       or "stringNotIn" in text or "stringNotEqual" in text)
+            if _severity_shape is not None and excluded and refused:
+                shapes = severity_filter_shapes(
+                    [s.upper() for s in sorted(excluded)])
+                _severity_shape += 1
+                if _severity_shape < len(shapes):
+                    print("the console would not take that severity filter; "
+                          "trying another shape")
+                else:
+                    print("the console would not take any severity filter; "
+                          "excluding on this side instead, so its own total "
+                          "counts alerts this table does not")
+                    _severity_shape = None
                 continue
             raise
         block = (parsed.get("data") or {}).get("alerts") or {}
@@ -405,6 +472,148 @@ def table(rows, headings):
     return "\n".join(out)
 
 
+def field_names(app):
+    """Every name and key the application answers to."""
+    names = set()
+    for attribute in ("_fields_by_name", "field_definitions", "fields"):
+        value = getattr(app, attribute, None)
+        items = []
+        if isinstance(value, dict):
+            items = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            items = [(None, body) for body in value]
+        for key, body in items:
+            if isinstance(key, str):
+                names.add(key)
+            if isinstance(body, dict):
+                for which in ("name", "key"):
+                    if body.get(which):
+                        names.add(body[which])
+        if names:
+            break
+    return names
+
+
+def pick(candidates, names):
+    """The first candidate the application actually has."""
+    for candidate in candidates:
+        if candidate in names:
+            return candidate
+    return None
+
+
+def swimlane_counts():
+    """The same window and the same groupings, counted on the application.
+
+    Read-only. Records are filtered on the created field server-side where
+    the application allows it, and on this side where it does not.
+    """
+    from swimlane import Swimlane
+    from swimlane.core.search import GTE, LTE
+
+    user = _input("swimlane_user", required=True)
+    password = _input("swimlane_pwd", required=True)
+    app_name = _input("app_name", required=True)
+
+    client = Swimlane(sw_context.config["InternalSwimlaneUrl"], user,
+                      password, verify_ssl=False,
+                      default_timeout=S1_TIMEOUT,
+                      verify_server_version=False, retry=False)
+    app = client.apps.get(name=app_name)
+    names = field_names(app)
+
+    created = pick(SWIMLANE_CREATED, names)
+    if not created:
+        return None, ("the application has no {} field, so its records "
+                      "cannot be put in the same window."
+                      .format(" or ".join(repr(c) for c in SWIMLANE_CREATED)))
+
+    wanted = {}
+    for group in group_by:
+        if group in ("day", "hour"):
+            wanted[group] = created
+            continue
+        field = pick(SWIMLANE_FIELDS.get(group, ()), names)
+        if not field:
+            return None, ("the application has no field for {!r}. Tried {}."
+                          .format(group, ", ".join(
+                              repr(c) for c in SWIMLANE_FIELDS.get(group, ()))))
+        wanted[group] = field
+
+    columns = sorted({created} | set(wanted.values()))
+    try:
+        records = list(app.records.search(
+            (created, GTE, start_time), (created, LTE, end_time),
+            limit=SWIMLANE_MAX_RECORDS, page_size=1000, columns=columns))
+        filtered_here = False
+    except Exception as error:
+        # A date filter the application will not take is not fatal: read
+        # the column and compare here. Slower, and capped, but an answer.
+        print("  (the application would not filter on {} - {}; reading and "
+              "comparing here instead)".format(created, str(error)[:90]))
+        records = list(app.records.search(
+            limit=SWIMLANE_MAX_RECORDS, page_size=1000, columns=columns))
+        filtered_here = True
+
+    def when_of(record):
+        try:
+            value = record[created]
+        except Exception:
+            return None
+        if value is None:
+            return None
+        if isinstance(value, str):
+            text = value.strip().replace("Z", "+00:00")
+            try:
+                value = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+        try:
+            return (value.replace(tzinfo=timezone.utc)
+                    if value.tzinfo is None else value.astimezone(timezone.utc))
+        except AttributeError:
+            return None
+
+    tally, inside, undated = {}, 0, 0
+    for record in records:
+        when = when_of(record)
+        if filtered_here:
+            if when is None:
+                undated += 1
+                continue
+            if not (start_time <= when <= end_time):
+                continue
+        inside += 1
+        key = []
+        for group in group_by:
+            if group in ("day", "hour"):
+                key.append("(none)" if when is None else when.strftime(
+                    "%Y-%m-%d" if group == "day" else "%Y-%m-%d %H:00"))
+                continue
+            try:
+                value = record[wanted[group]]
+            except Exception:
+                value = None
+            if value in (None, "", []):
+                key.append("(none)")
+            elif isinstance(value, (list, tuple)):
+                key.append(", ".join(str(v) for v in value) or "(none)")
+            else:
+                key.append(str(value))
+        key = tuple(key)
+        tally[key] = tally.get(key, 0) + 1
+
+    note = None
+    if len(records) >= SWIMLANE_MAX_RECORDS:
+        note = ("stopped at {} records, so this count is short. Raise "
+                "SWIMLANE_MAX_RECORDS.".format(SWIMLANE_MAX_RECORDS))
+    return {"app": app_name, "created_field": created,
+            "fields": wanted, "in_window": inside,
+            "read": len(records), "undated": undated,
+            "filtered_here": filtered_here, "tally": tally,
+            "note": note}, None
+
+
 def main():
     nodes, reported, pages = fetch_alerts()
 
@@ -423,16 +632,25 @@ def main():
     rows = sorted(tally.items(), key=lambda item: (-item[1], item[0]))
     shown = rows[:top] if top else rows
 
-    print("")
-    print("window      {} to {}  (UTC, on createdAt)".format(
+    def rule(title):
+        print("")
+        print("=" * 64)
+        print("  {}".format(title))
+        print("=" * 64)
+
+    # ---- 1. SentinelOne ------------------------------------------------
+    rule("1. SENTINELONE")
+    print("window      {} to {}  (UTC)".format(
         start_time.strftime("%Y-%m-%d %H:%M"),
         end_time.strftime("%Y-%m-%d %H:%M")))
+    print("windowed on createdAt")
     print("severity    {}".format(
         "all" if not excluded
         else "excluding {}{}".format(
             ", ".join(sorted(excluded)),
-            "" if _server_filter else "  (on this side; the console "
-                                      "refused the filter)")))
+            "" if _severity_shape is not None
+            else "  (on this side - the console refused the filter, so the "
+                 "console's own total counts them and this table does not)")))
     print("grouped by  {}".format(", ".join(group_by)))
     print("")
     if reported is not None:
@@ -442,28 +660,126 @@ def main():
         print("  not counted {:<6} {}".format(count, why))
     print("counted     {}".format(len(counted)))
     print("")
-
     if rows:
-        print(table(shown, [g for g in group_by]))
+        print(table(shown, list(group_by)))
         if top and len(rows) > top:
             print("({} of {} rows shown; the total above is of those {})"
                   .format(len(shown), len(rows), len(shown)))
     else:
         print("nothing to count in this window.")
 
-    return {
+    result = {
         "window_start": start_time.isoformat(timespec="seconds"),
         "window_end": end_time.isoformat(timespec="seconds"),
         "grouped_by": group_by,
         "excluded_severities": sorted(excluded),
-        "reported_by_console": reported,
-        "fetched": len(nodes),
-        "counted": len(counted),
-        "not_counted": skipped,
-        "pages": pages,
-        "rows": [{"key": dict(zip(group_by, key)), "count": count}
-                 for key, count in rows],
+        "sentinelone": {
+            "reported_by_console": reported,
+            "fetched": len(nodes),
+            "counted": len(counted),
+            "not_counted": skipped,
+            "pages": pages,
+            "rows": [{"key": dict(zip(group_by, key)), "count": count}
+                     for key, count in rows],
+        },
     }
+
+    # ---- 2. Swimlane ---------------------------------------------------
+    if not SWIMLANE:
+        return result
+
+    rule("2. SWIMLANE")
+    try:
+        side, problem = swimlane_counts()
+    except Exception as error:
+        side, problem = None, "{}: {}".format(
+            type(error).__name__, str(error)[:200])
+
+    if problem or side is None:
+        print("not counted: {}".format(problem or "no result"))
+        result["swimlane"] = {"ok": False, "message": problem}
+        return result
+
+    print("application {}".format(side["app"]))
+    print("windowed on {}{}".format(
+        side["created_field"],
+        "  (compared here - the application would not filter on it)"
+        if side["filtered_here"] else ""))
+    print("grouped by  {}".format(", ".join(
+        "{} -> {}".format(g, side["fields"][g]) for g in group_by)))
+    print("")
+    print("records in the window  {}".format(side["in_window"]))
+    if side["undated"]:
+        print("  no {} at all  {}".format(side["created_field"],
+                                          side["undated"]))
+    if side["note"]:
+        print("  {}".format(side["note"]))
+    print("")
+    srows = sorted(side["tally"].items(), key=lambda i: (-i[1], i[0]))
+    if srows:
+        print(table(srows[:top] if top else srows, list(group_by)))
+    else:
+        print("nothing on the application in this window.")
+
+    result["swimlane"] = {
+        "ok": True, "app": side["app"],
+        "created_field": side["created_field"],
+        "fields": side["fields"], "in_window": side["in_window"],
+        "rows": [{"key": dict(zip(group_by, key)), "count": count}
+                 for key, count in srows],
+    }
+
+    # ---- 3. The two side by side ---------------------------------------
+    rule("3. THE DIFFERENCE")
+    both = sorted(set(tally) | set(side["tally"]),
+                  key=lambda k: (-(tally.get(k, 0) + side["tally"].get(k, 0)),
+                                 k))
+    compared = []
+    for key in both:
+        a, b = tally.get(key, 0), side["tally"].get(key, 0)
+        compared.append((key, a, b, b - a))
+
+    widths = [max(len(group_by[i]),
+                  max((len(str(k[i])) for k, _, _, _ in compared), default=0))
+              for i in range(len(group_by))]
+
+    def row(cells, a, b, d):
+        return ("  ".join(str(cells[i]).ljust(widths[i])
+                          for i in range(len(widths)))
+                + "  " + str(a).rjust(12) + "  " + str(b).rjust(8)
+                + "  " + str(d).rjust(10))
+
+    print(row(list(group_by), "sentinelone", "swimlane", "difference"))
+    print("  ".join("-" * w for w in widths) + "  " + "-" * 12 + "  "
+          + "-" * 8 + "  " + "-" * 10)
+    for key, a, b, d in compared:
+        print(row(list(key), a, b, "" if d == 0 else "{:+d}".format(d)))
+    print("  ".join("-" * w for w in widths) + "  " + "-" * 12 + "  "
+          + "-" * 8 + "  " + "-" * 10)
+    total_a, total_b = len(counted), side["in_window"]
+    print(row(["total"] + [""] * (len(widths) - 1), total_a, total_b,
+              "" if total_b == total_a else "{:+d}".format(total_b - total_a)))
+    print("")
+    if total_a == total_b:
+        print("the two agree.")
+    else:
+        print("{} alert(s) {} in Swimlane than SentinelOne has for this "
+              "window.".format(abs(total_b - total_a),
+                               "fewer" if total_b < total_a else "more"))
+        print("Before reading that as a fault: the console windows on "
+              "createdAt and so does this, but an alert whose record was "
+              "created by a later sync still carries the console's "
+              "createdAt, so the boundary is the usual cause. A larger gap "
+              "is alerts never synced - the sync's RECONCILE mode lists "
+              "them by id.")
+
+    result["difference"] = {
+        "sentinelone_total": total_a, "swimlane_total": total_b,
+        "delta": total_b - total_a,
+        "rows": [{"key": dict(zip(group_by, k)), "sentinelone": a,
+                  "swimlane": b, "delta": d} for k, a, b, d in compared],
+    }
+    return result
 
 
 def run_with_deadline():
