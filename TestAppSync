@@ -4140,6 +4140,15 @@ def main():
 
         while edge < whole_end:
             RESUME_AT[0] = edge
+            # A fetch cannot be interrupted, so a slice is only started if
+            # there is enough budget left to be worth the fetch. Otherwise
+            # the run spends its last seconds fetching alerts it will have
+            # no time to store, and the next run fetches them again.
+            if (RUN_BUDGET_SECONDS and done
+                    and time.time() - started > RUN_BUDGET_SECONDS * 0.6):
+                resume_at = edge
+                stopped = "{} seconds".format(RUN_BUDGET_SECONDS)
+                break
             if out_of_time() or out_of_writes():
                 resume_at = edge
                 stopped = ("{} seconds".format(RUN_BUDGET_SECONDS)
@@ -4148,15 +4157,24 @@ def main():
                 break
             start_time = edge
             end_time = min(edge + width, whole_end)
+            at = time.time()
             batch = fetch_alerts()
+            fetched_in = time.time() - at
             alerts.extend(batch)
+            at = time.time()
             took, finished = store(batch)
+            stored_in = time.time() - at
             seen += took
             done += 1
-            print("  {} to {}  {} alert(s), {} created so far"
+            # Fetching and storing timed apart. A slice that runs out of
+            # budget having stored almost nothing can mean either, and the
+            # two want opposite fixes - a bigger page_size against a
+            # bigger batch - so the line says which.
+            print("  {} to {}  {} alert(s): fetched in {:.1f}s, {} stored "
+                  "in {:.1f}s, {} created so far"
                   .format(start_time.strftime("%m-%d %H:%M"),
                           end_time.strftime("%H:%M"), len(batch),
-                          counts["created"]))
+                          fetched_in, took, stored_in, counts["created"]))
             if not finished:
                 # The budget ran out inside this slice. Its own start is
                 # where to resume: the alerts already stored come back
