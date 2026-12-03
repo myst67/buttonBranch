@@ -870,15 +870,61 @@ MAX_DELAY = 60
 # Inputs
 # ======================================================================
 
+#: What Swimlane sends for an input that is bound but holds nothing.
+#:
+#: An input bound to a record field on a run with no record does not
+#: arrive empty - it arrives as the control's own placeholder, which is a
+#: real string and passes every empty check there is. "Text Value" has
+#: already cost one afternoon on this project, parsed as a UUID.
+#:
+#: This matters most now that one set of inputs has to serve every mode:
+#: a backfill, a rolling poll and a reconcile differ only in which of them
+#: are filled in, so "filled in" has to mean what a person means by it.
+PLACEHOLDERS = {"text value", "date value", "numeric value", "number value",
+                "value", "none", "null", "n/a", "na", "-", "--"}
+
+
+def given(value):
+    """True when an input actually carries something.
+
+    Whitespace counts as nothing. A field cleared by selecting its text
+    and pressing space leaves " ", which is not "" and passed every check
+    until it reached int() and took the run with it.
+    """
+    if value in (None, [], {}):
+        return False
+    text = str(value).strip()
+    return bool(text) and text.lower() not in PLACEHOLDERS
+
+
 def _input(name, default=None, required=False):
     value = sw_context.inputs.get(name, default)
-    if value in (None, "", []):
+    if not given(value):
         if required:
             raise ValueError(
                 "Input '{}' is required but was empty. Add it to the task's "
                 "inputs and bind it.".format(name))
         return default
     return value
+
+
+def whole(name, default):
+    """A whole number from an input, or the default.
+
+    An input left blank on purpose must not fail the run - the whole point
+    of one input list for every mode is that the unused ones are blank -
+    and nor must a value nobody can read be silently treated as zero,
+    which for slice_minutes would quietly turn a backfill into one fetch.
+    """
+    raw = _input(name, None)
+    if raw is None:
+        return default
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        print("{} was {!r}, which is not a whole number; using {} instead"
+              .format(name, raw, default))
+        return default
 
 
 swimlane_user = _input("swimlane_user", required=True)
@@ -931,9 +977,9 @@ def _parse_when(value, what):
 
 _minutes = _input("lookback_minutes", None)
 if _minutes in (None, ""):
-    lookback_minutes = int(_input("lookback_hours", 2)) * 60
+    lookback_minutes = whole("lookback_hours", 2) * 60
 else:
-    lookback_minutes = int(_minutes)
+    lookback_minutes = int(str(_minutes).strip())
 if lookback_minutes < 1:
     raise ValueError(
         "The window must be at least a minute. lookback_minutes came "
@@ -947,8 +993,8 @@ if lookback_minutes < 60 or lookback_minutes % 60:
 else:
     _hours = lookback_minutes // 60
     WINDOW_TEXT = "{} hour{}".format(_hours, "" if _hours == 1 else "s")
-page_size = min(int(_input("page_size", 100)), 1000)
-max_pages = int(_input("max_pages", 10))
+page_size = min(whole("page_size", 100), 1000)
+max_pages = whole("max_pages", 10)
 
 # The input wins, so one alert can be fetched without editing the script.
 ONLY_ALERT_ID = str(_input("alert_id", ONLY_ALERT_ID) or "").strip()
@@ -1006,8 +1052,30 @@ if _explicit_start:
         _hours = lookback_minutes // 60
         WINDOW_TEXT = "{} hour{}".format(_hours, "" if _hours == 1 else "s")
 
-slice_minutes = int(_input("slice_minutes", SLICE_MINUTES))
+slice_minutes = whole("slice_minutes", SLICE_MINUTES)
 resume_from = _parse_when(_input("resume_from", RESUME_FROM), "resume_from")
+
+#: What this run is, decided by which inputs were filled in rather than by
+#: editing the script. One input list serves every mode; the unused ones
+#: are left blank.
+#:
+#: Printed always. An input filled in by mistake - a backfill's dates left
+#: on a task meant to poll - changes what the run does, and the one line
+#: that says which is the difference between noticing and not.
+if RECONCILE:
+    MODE = "counting only (RECONCILE), nothing will be written"
+elif slice_minutes:
+    MODE = "backfill: {} to {} in slices of {} minute(s){}".format(
+        start_time.strftime("%Y-%m-%d %H:%M"),
+        end_time.strftime("%Y-%m-%d %H:%M"), slice_minutes,
+        ", resuming at {}".format(resume_from.strftime("%Y-%m-%d %H:%M"))
+        if resume_from else "")
+elif _explicit_start:
+    MODE = "one named window: {} to {}".format(
+        start_time.strftime("%Y-%m-%d %H:%M"),
+        end_time.strftime("%Y-%m-%d %H:%M"))
+else:
+    MODE = "rolling window: the last {}".format(WINDOW_TEXT)
 if resume_from and not (start_time <= resume_from < end_time):
     raise ValueError(
         "resume_from {} is outside the window {} to {}. It should be a "
@@ -3759,6 +3827,7 @@ def upsert(app, flat, field_names):
 def main():
     global QUERY
 
+    print("mode: {}".format(MODE))
     mark = step("connecting to Swimlane")
     # default_timeout is the SDK's own per-call timeout and it is 60 out of
     # the box. verify_server_version costs a GET /settings on every connect
@@ -4048,6 +4117,7 @@ def main():
 
     result = {"mode": "sync", "alerts_seen": len(alerts),
               "alerts_processed": seen, "alerts_left": left,
+              "mode": MODE,
               "stopped_early": stopped, "failures": failures[:20],
               "resume_from": (resume_at.strftime("%Y-%m-%d %H:%M")
                               if resume_at else None),
