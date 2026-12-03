@@ -158,6 +158,12 @@ SWIMLANE_CREATED = ("Created At", "created-at", "createdAt")
 #: Stop reading the application above this many records.
 SWIMLANE_MAX_RECORDS = 50000
 
+#: Every severity the console uses, so an exclusion can be turned into
+#: the allow-list above. A severity added to the console later and not
+#: added here would be dropped by that shape - which is why it is the
+#: last one tried, not the first.
+ALL_SEVERITIES = ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+
 #: Status codes worth calling again.
 RETRY_ON = {429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 3
@@ -286,6 +292,14 @@ def severity_filter_shapes(values):
         shapes.append({"fieldId": "severity",
                        "stringNotEqual": {"value": values[0]}})
     shapes.append({"fieldId": "severity", "stringNotIn": {"values": values}})
+    # An allow-list, last. The console refused both exclusions above, and
+    # the positive form is the one its filters are built around - the sync
+    # has always used stringEqual. Naming what to keep says the same thing
+    # as naming what to drop, and makes the console's own totalCount count
+    # the same set this table does.
+    keep = [s for s in ALL_SEVERITIES if s not in values]
+    if keep:
+        shapes.append({"fieldId": "severity", "stringIn": {"values": keep}})
     return shapes
 
 
@@ -731,13 +745,28 @@ def main():
 
     # ---- 3. The two side by side ---------------------------------------
     rule("3. THE DIFFERENCE")
-    both = sorted(set(tally) | set(side["tally"]),
-                  key=lambda k: (-(tally.get(k, 0) + side["tally"].get(k, 0)),
-                                 k))
+    # Folded, because the two systems spell the same thing differently -
+    # the console says LOW and the application says Low. Compared as they
+    # came, every row showed a false difference in both directions and the
+    # totals agreeing was the only clue that nothing was wrong.
+    def fold(key):
+        return tuple(str(part).strip().lower() for part in key)
+
+    left, right, labels = {}, {}, {}
+    for key, count in tally.items():
+        left[fold(key)] = left.get(fold(key), 0) + count
+        labels.setdefault(fold(key), key)
+    for key, count in side["tally"].items():
+        right[fold(key)] = right.get(fold(key), 0) + count
+        # The console's spelling wins where both have one, so the left
+        # column reads as the console does.
+        labels.setdefault(fold(key), key)
+
     compared = []
-    for key in both:
-        a, b = tally.get(key, 0), side["tally"].get(key, 0)
-        compared.append((key, a, b, b - a))
+    for folded in sorted(set(left) | set(right),
+                         key=lambda k: (-(left.get(k, 0) + right.get(k, 0)), k)):
+        a, b = left.get(folded, 0), right.get(folded, 0)
+        compared.append((labels[folded], a, b, b - a))
 
     widths = [max(len(group_by[i]),
                   max((len(str(k[i])) for k, _, _, _ in compared), default=0))
