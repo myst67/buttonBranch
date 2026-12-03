@@ -623,6 +623,25 @@ SLICE_MINUTES = 0
 #: Given as an input, not edited here.
 RESUME_FROM = ""
 
+#: Which node selection to try first.
+#:
+#: "static"     STATIC_QUERY_FIELDS, and introspect only if the console
+#:              rejects it.
+#: "introspect" build from the schema on every run.
+#:
+#: Static first, because introspection is the one cost this sync pays on
+#: every run that has nothing to do with how much work the run has: four
+#: calls at AUTO_QUERY_DEPTH 4, falling back through 3, 2 and 1 if the
+#: console refuses, before a single alert is fetched. The counting task
+#: next to this one asks the same console for the same window with a
+#: fixed query and comes back in seconds, which is the measurement that
+#: settled it.
+#:
+#: Nothing is lost by trying. A static field the console does not have is
+#: named in the error, the schema is introspected, and the run carries on
+#: - one wasted round trip rather than a run that never starts.
+QUERY_FIRST = "static"
+
 #: Count, do not write.
 #:
 #: Answers one question: of the alerts SentinelOne has in this window, how
@@ -1553,6 +1572,39 @@ def build_filters():
     return filters
 
 
+#: What a console says when the query names a field it does not have.
+UNDEFINED_FIELD = ("cannot query field", "undefined field", "fieldundefined",
+                   "is undefined", "unknown field", "did you mean")
+
+#: True once the schema has been read, so a rejected static query costs one
+#: introspection and not one per page.
+_introspected = False
+
+
+def introspect_now():
+    """Rebuild the query from the schema. True if that changed anything."""
+    global QUERY, _introspected, _raw_printed
+    if _introspected:
+        return False
+    _introspected = True
+    say("the console rejected a field in the static list; introspecting the "
+        "schema and trying again.")
+    try:
+        was = _raw_printed
+        _raw_printed = True
+        selection = selection_for("UnifiedAlert", post_graphql)
+        _raw_printed = was
+    except Exception as error:
+        say("could not introspect either ({}); the static list is all there "
+            "is, so the field it named has to come out of "
+            "STATIC_QUERY_FIELDS.".format(str(error)[:140]))
+        return False
+    if not selection:
+        return False
+    QUERY = build_query(selection)
+    return True
+
+
 def fetch_page(after=None):
     """One page of alerts, with the severity filter applied server-side.
 
@@ -1581,7 +1633,14 @@ def fetch_page(after=None):
         try:
             return call()
         except RuntimeError as error:
-            if not (any(word in str(error).lower() for word in TOO_BIG)
+            text = str(error).lower()
+            if (any(word in text for word in UNDEFINED_FIELD)
+                    and introspect_now()):
+                # A name in the static list this console does not have.
+                # The schema says what it does have; one round trip, then
+                # on as normal.
+                continue
+            if not (any(word in text for word in TOO_BIG)
                     and rebuild_shallower()):
                 break
     try:
@@ -1628,6 +1687,10 @@ def resolve_query():
     """
     if not AUTO_QUERY:
         say("AUTO_QUERY off: using the static field list.")
+        return build_query(STATIC_QUERY_FIELDS)
+    if QUERY_FIRST == "static":
+        say("trying the static field list first; the schema is introspected "
+            "only if the console rejects it.")
         return build_query(STATIC_QUERY_FIELDS)
     global _raw_printed
     try:
