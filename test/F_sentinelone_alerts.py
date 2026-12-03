@@ -643,6 +643,27 @@ RESUME_FROM = ""
 QUERY_FIRST = "static"
 
 
+#: Create new records this many at a time, in one request each.
+#:
+#: 0 creates them one by one, which is what this did: one HTTP round trip
+#: per alert, measured at twenty alerts in thirty-five seconds. A backfill
+#: of a few thousand at that rate is dozens of runs.
+#:
+#: bulk_create sends a batch in one request. The SDK says two things about
+#: it that shape the code below: it does not return the records it made,
+#: so a created record cannot be read back and verified, and a validation
+#: failure anywhere in a batch aborts the whole batch - none of them are
+#: created. So a batch that fails is retried one at a time, which finds
+#: the offending alert, names it, and stores the rest.
+#:
+#: Only creates are batched. An update has to read the record first and
+#: is left alone.
+BULK_CREATE = 50
+
+#: New records waiting to be written, and the ids they carry.
+PENDING = []
+PENDING_IDS = []
+
 #: Count, do not write.
 #:
 #: Answers one question: of the alerts SentinelOne has in this window, how
@@ -3845,6 +3866,35 @@ def reconcile(app, alerts, field_names):
             "window_end": end_time.isoformat(timespec="seconds")}
 
 
+def flush_pending(app, counts, failures):
+    """Write the queued records, in one request if the batch is accepted."""
+    if not PENDING:
+        return
+    batch, ids = list(PENDING), list(PENDING_IDS)
+    del PENDING[:]
+    del PENDING_IDS[:]
+    counts["queued"] -= len(batch)
+    try:
+        app.records.bulk_create(*batch)
+        counts["created"] += len(batch)
+        return
+    except Exception as error:
+        say("the batch of {} was refused ({}); creating them one at a time "
+            "to find which".format(len(batch), str(error)[:120]))
+
+    # One of them is bad and the SDK will not say which, so they go in
+    # singly. The others are stored and the bad one is named.
+    for values, alert_id in zip(batch, ids):
+        try:
+            created = app.records.create(**values)
+            verify_written(created, values, alert_id)
+            counts["created"] += 1
+        except Exception as error:
+            counts["failed"] += 1
+            failures.append("{}: {}: {}".format(
+                alert_id, type(error).__name__, str(error)[:200]))
+
+
 def upsert(app, flat, field_names):
     """Create the record, or update the one already holding this alert id.
 
@@ -3876,6 +3926,14 @@ def upsert(app, flat, field_names):
         # twice in one window cannot produce two records.
         if KNOWN_IDS is not None:
             KNOWN_IDS.add(str(alert_id))
+        if BULK_CREATE:
+            # Queued rather than written. The caller flushes when the batch
+            # is full and again before the run ends, so nothing is left
+            # waiting - and a run cut off before a flush simply has not
+            # created them, which the next run puts right.
+            PENDING.append(values)
+            PENDING_IDS.append(str(alert_id))
+            return "queued"
         try:
             created = app.records.create(**values)
             verify_written(created, values, alert_id)
@@ -4019,7 +4077,8 @@ def main():
             .format(len(alerts)))
 
     counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0,
-              "failed": 0, "excluded": 0, "already stored": 0, "filled": 0}
+              "failed": 0, "excluded": 0, "already stored": 0, "filled": 0,
+              "queued": 0}
     failures = []
     excluded_by = {}
 
@@ -4050,6 +4109,8 @@ def main():
                 continue
             try:
                 counts[upsert(app, flat, field_names)] += 1
+                if BULK_CREATE and len(PENDING) >= BULK_CREATE:
+                    flush_pending(app, counts, failures)
             except Exception as error:
                 # One malformed alert must not cost the whole window.
                 counts["failed"] += 1
@@ -4118,6 +4179,9 @@ def main():
                        if out_of_time()
                        else "{} writes".format(MAX_WRITES_PER_RUN))
 
+    # Whatever is still queued goes now, however the loop ended.
+    flush_pending(app, counts, failures)
+
     mark = step("", mark)
     left = len(alerts) - seen
     if resume_at:
@@ -4146,6 +4210,7 @@ def main():
     # Always printed. One line is what a scheduled run should leave behind.
     print("{} alert(s): {created} created, {already} already stored, "
           "{filled} filled, {updated} updated, {unchanged} unchanged, "
+          "{queued} queued, "
           "{excluded} excluded, {skipped} skipped, {failed} failed".format(
               len(alerts), already=counts["already stored"], **{
                   key: value for key, value in counts.items()
