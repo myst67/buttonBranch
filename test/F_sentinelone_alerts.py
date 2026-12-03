@@ -554,7 +554,14 @@ BACKFILL_CONSTANTS = True
 #:
 #: The SDK's own default is 60, which is a long time to find out a call is
 #: not coming back, and it applies to every call the sync makes.
-SWIMLANE_TIMEOUT = 20
+SWIMLANE_TIMEOUT = 15
+
+#: Seconds any one SentinelOne call may take.
+#:
+#: Was hard-coded at 60. One introspection call could therefore sit for
+#: longer than the whole task is allowed, which is how a run reaches its
+#: limit having done nothing and reported nothing.
+S1_TIMEOUT = 15
 
 #: Where each stage of a run spent its time, printed at the end whether or
 #: not VERBOSE is on. A run that is too slow and does not say where the time
@@ -588,7 +595,13 @@ def step(label, since=None):
 #: runs out the task comes back anyway, with the stages it completed and
 #: the name of the one it was in the middle of. Set it under whatever
 #: Swimlane allows the task.
-TASK_DEADLINE = 240
+#:
+#: 45, not 240. A deadline only helps if it fires before the platform's
+#: own: Swimlane killed the task first, so the report this exists to
+#: produce never got out and three more timeouts said nothing. Better a
+#: run that stops early and names the stage than one that is killed
+#: having named nothing. Raise it once the slow stage is known and fixed.
+TASK_DEADLINE = 45
 
 
 #: Count, do not write.
@@ -1282,7 +1295,8 @@ def post_graphql(query, variables):
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             response = requests.post(API_URL, headers=HEADERS,
-                                     data=json.dumps(body), timeout=60)
+                                     data=json.dumps(body),
+                                     timeout=S1_TIMEOUT)
         except requests.RequestException as error:
             last_error = "transport: {}".format(error)
             status = 0
