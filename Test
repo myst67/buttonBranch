@@ -604,6 +604,25 @@ def step(label, since=None):
 TASK_DEADLINE = 45
 
 
+#: Walk a long window in slices of this many minutes, one fetch each.
+#:
+#: 0 fetches the whole window in one go, which is what a two minute poll
+#: wants. A backfill does not: two days is one enormous fetch, one
+#: enormous page walk, and a task killed partway with nothing to show.
+#: 100 slices it into pieces small enough that each finishes.
+#:
+#: Slices are walked oldest first, so a run that stops partway has done a
+#: contiguous stretch and the rest is one date forward - not a scattering.
+SLICE_MINUTES = 0
+
+#: Start the walk here instead of at the beginning of the window.
+#:
+#: A run that runs out of time prints the boundary it reached. Pass that
+#: back as resume_from and the next run carries on from it. No state is
+#: kept anywhere: the boundary is the state, and it is in the output.
+#: Given as an input, not edited here.
+RESUME_FROM = ""
+
 #: Count, do not write.
 #:
 #: Answers one question: of the alerts SentinelOne has in this window, how
@@ -875,6 +894,41 @@ app_name = _input("app_name", APP_NAME)
 #: an hour, fetched in full on every run. lookback_minutes takes precedence
 #: where it is given, so a frequent poll can ask for the fifteen minutes it
 #: actually needs.
+#: An explicit window, in place of lookback_minutes.
+#:
+#: start_time and end_time together name a window outright - which is what
+#: a backfill of specific days needs, and what makes a run repeatable:
+#: lookback_minutes measures from now, so the same input covers a different
+#: window every time it runs.
+_explicit_start = _input("start_time")
+_explicit_end = _input("end_time")
+
+
+def _parse_when(value, what):
+    """A date and time typed by a person, as a UTC datetime."""
+    if value in (None, "", []):
+        return None
+    text = str(value).strip().replace("Z", "+00:00")
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        when = None
+        for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+                        "%d/%m/%Y %H:%M", "%d/%m/%Y"):
+            try:
+                when = datetime.strptime(text, pattern)
+                break
+            except ValueError:
+                continue
+    if when is None:
+        raise ValueError(
+            "{} was {!r}, which is not a date and time this understands. "
+            "Try 2026-12-02 00:00, or 2026-12-02T00:00:00Z."
+            .format(what, value))
+    return (when.replace(tzinfo=timezone.utc) if when.tzinfo is None
+            else when.astimezone(timezone.utc))
+
+
 _minutes = _input("lookback_minutes", None)
 if _minutes in (None, ""):
     lookback_minutes = int(_input("lookback_hours", 2)) * 60
@@ -929,6 +983,37 @@ HEADERS = {
 # the comment and the behaviour disagreed. One value now decides it.
 end_time = datetime.now(timezone.utc)
 start_time = end_time - timedelta(minutes=lookback_minutes)
+
+_explicit_start = _parse_when(_explicit_start, "start_time")
+_explicit_end = _parse_when(_explicit_end, "end_time")
+if _explicit_start and not _explicit_end:
+    _explicit_end = datetime.now(timezone.utc)
+if _explicit_end and not _explicit_start:
+    raise ValueError("end_time was given without start_time. Give both, or "
+                     "neither and use lookback_minutes.")
+if _explicit_start:
+    if _explicit_start >= _explicit_end:
+        raise ValueError("start_time {} is not before end_time {}."
+                         .format(_explicit_start.isoformat(),
+                                 _explicit_end.isoformat()))
+    start_time, end_time = _explicit_start, _explicit_end
+    lookback_minutes = max(
+        1, int((end_time - start_time).total_seconds() // 60))
+    if lookback_minutes < 60 or lookback_minutes % 60:
+        WINDOW_TEXT = "{} minute{}".format(
+            lookback_minutes, "" if lookback_minutes == 1 else "s")
+    else:
+        _hours = lookback_minutes // 60
+        WINDOW_TEXT = "{} hour{}".format(_hours, "" if _hours == 1 else "s")
+
+slice_minutes = int(_input("slice_minutes", SLICE_MINUTES))
+resume_from = _parse_when(_input("resume_from", RESUME_FROM), "resume_from")
+if resume_from and not (start_time <= resume_from < end_time):
+    raise ValueError(
+        "resume_from {} is outside the window {} to {}. It should be a "
+        "boundary a previous run printed."
+        .format(resume_from.isoformat(), start_time.isoformat(),
+                end_time.isoformat()))
 start_ms = int(start_time.timestamp() * 1000)
 end_ms = int(end_time.timestamp() * 1000)
 
@@ -3690,7 +3775,7 @@ def main():
     mark = step("building the query", mark)
     QUERY = resolve_query()
     mark = step("fetching alerts", mark)
-    alerts = fetch_alerts()
+    alerts = [] if slice_minutes else fetch_alerts()
     mark = step("reading the field definitions", mark)
 
     if DISCOVERY:
@@ -3752,33 +3837,106 @@ def main():
     started = time.time()
     stopped = None
     seen = 0
-    for alert in alerts:
-        if RUN_BUDGET_SECONDS and time.time() - started > RUN_BUDGET_SECONDS:
-            stopped = "{} seconds".format(RUN_BUDGET_SECONDS)
-            break
+
+    def out_of_time():
+        return bool(RUN_BUDGET_SECONDS
+                    and time.time() - started > RUN_BUDGET_SECONDS)
+
+    def out_of_writes():
         written = counts["created"] + counts["updated"] + counts["filled"]
-        if MAX_WRITES_PER_RUN and written >= MAX_WRITES_PER_RUN:
-            stopped = "{} writes".format(MAX_WRITES_PER_RUN)
-            break
-        seen += 1
-        flat = flatten(alert)
-        reason = excluded_reason(flat)
-        if reason:
-            counts["excluded"] += 1
-            excluded_by[reason] = excluded_by.get(reason, 0) + 1
-            continue
-        try:
-            counts[upsert(app, flat, field_names)] += 1
-        except Exception as error:
-            # One malformed alert must not cost the whole window. The run
-            # continues and names what it could not store.
-            counts["failed"] += 1
-            failures.append("{}: {}: {}".format(
-                flat.get("id"), type(error).__name__, error))
+        return bool(MAX_WRITES_PER_RUN and written >= MAX_WRITES_PER_RUN)
+
+    def store(batch):
+        """Every alert in one batch, as far as the budget allows."""
+        nonlocal_seen = 0
+        for alert in batch:
+            if out_of_time() or out_of_writes():
+                return nonlocal_seen, False
+            nonlocal_seen += 1
+            flat = flatten(alert)
+            reason = excluded_reason(flat)
+            if reason:
+                counts["excluded"] += 1
+                excluded_by[reason] = excluded_by.get(reason, 0) + 1
+                continue
+            try:
+                counts[upsert(app, flat, field_names)] += 1
+            except Exception as error:
+                # One malformed alert must not cost the whole window.
+                counts["failed"] += 1
+                failures.append("{}: {}: {}".format(
+                    flat.get("id"), type(error).__name__, error))
+        return nonlocal_seen, True
+
+    resume_at = None
+    if slice_minutes:
+        # A backfill. Two days asked for in one fetch is one enormous page
+        # walk and a task killed partway with nothing stored; in slices it
+        # is a series of small ones, each of which finishes.
+        #
+        # Oldest first, so a run that stops partway has done a contiguous
+        # stretch and what remains is one boundary forward rather than a
+        # scattering - which is what makes resume_from a single value.
+        global start_time, end_time
+        whole_start = resume_from or start_time
+        whole_end = end_time
+        width = timedelta(minutes=slice_minutes)
+        edge = whole_start
+        done = 0
+        total = max(1, int((whole_end - whole_start) / width) + 1)
+        print("backfilling {} to {} in {} slice(s) of {} minutes"
+              .format(whole_start.strftime("%Y-%m-%d %H:%M"),
+                      whole_end.strftime("%Y-%m-%d %H:%M"),
+                      total, slice_minutes))
+
+        while edge < whole_end:
+            if out_of_time() or out_of_writes():
+                resume_at = edge
+                stopped = ("{} seconds".format(RUN_BUDGET_SECONDS)
+                           if out_of_time()
+                           else "{} writes".format(MAX_WRITES_PER_RUN))
+                break
+            start_time = edge
+            end_time = min(edge + width, whole_end)
+            batch = fetch_alerts()
+            alerts.extend(batch)
+            took, finished = store(batch)
+            seen += took
+            done += 1
+            print("  {} to {}  {} alert(s), {} created so far"
+                  .format(start_time.strftime("%m-%d %H:%M"),
+                          end_time.strftime("%H:%M"), len(batch),
+                          counts["created"]))
+            if not finished:
+                # The budget ran out inside this slice. Its own start is
+                # where to resume: the alerts already stored come back
+                # "already stored" and cost nothing.
+                resume_at = start_time
+                stopped = ("{} seconds".format(RUN_BUDGET_SECONDS)
+                           if out_of_time()
+                           else "{} writes".format(MAX_WRITES_PER_RUN))
+                break
+            edge = end_time
+        start_time, end_time = whole_start, whole_end
+    else:
+        seen, finished = store(alerts)
+        if not finished:
+            stopped = ("{} seconds".format(RUN_BUDGET_SECONDS)
+                       if out_of_time()
+                       else "{} writes".format(MAX_WRITES_PER_RUN))
 
     mark = step("", mark)
     left = len(alerts) - seen
-    if stopped:
+    if resume_at:
+        # Always printed. It is the one thing the next run needs.
+        print("")
+        print("ran out of {} partway. To carry on, run again with"
+              .format(stopped))
+        print("    resume_from = {}".format(
+            resume_at.strftime("%Y-%m-%d %H:%M")))
+        print("and the same start_time and end_time. Alerts already stored "
+              "come back as 'already stored' and cost no write.")
+    if stopped and not resume_at:
         # Always printed. A run that stopped short and does not say so looks
         # exactly like one that finished.
         print("stopped after {} of {} alert(s) at {}. {} left - run again to "
@@ -3891,6 +4049,9 @@ def main():
     result = {"mode": "sync", "alerts_seen": len(alerts),
               "alerts_processed": seen, "alerts_left": left,
               "stopped_early": stopped, "failures": failures[:20],
+              "resume_from": (resume_at.strftime("%Y-%m-%d %H:%M")
+                              if resume_at else None),
+              "slice_minutes": slice_minutes,
               "unknown_fields": sorted(UNKNOWN_FIELDS),
               "silent_fields": sorted(SILENT_FIELDS),
               "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},

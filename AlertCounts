@@ -155,6 +155,14 @@ SWIMLANE_FIELDS = {
 #: questions with one answer.
 SWIMLANE_CREATED = ("Created At", "created-at", "createdAt")
 
+#: The field holding the SentinelOne alert id, so the two sides can be
+#: compared alert by alert and not just counted. Without it the report can
+#: say three alerts disagree; with it, which three.
+SWIMLANE_ALERT_ID = ("alert-id", "Alert-ID", "Alert ID", "alert_id")
+
+#: How many ids to name under each heading. 0 names them all.
+NAME_AT_MOST = 25
+
 #: Stop reading the application above this many records.
 SWIMLANE_MAX_RECORDS = 50000
 
@@ -554,7 +562,9 @@ def swimlane_counts():
                               repr(c) for c in SWIMLANE_FIELDS.get(group, ()))))
         wanted[group] = field
 
-    columns = sorted({created} | set(wanted.values()))
+    alert_id = pick(SWIMLANE_ALERT_ID, names)
+    columns = sorted({created} | set(wanted.values())
+                     | ({alert_id} if alert_id else set()))
     try:
         records = list(app.records.search(
             (created, GTE, start_time), (created, LTE, end_time),
@@ -589,6 +599,7 @@ def swimlane_counts():
             return None
 
     tally, inside, undated = {}, 0, 0
+    by_id = {}
     for record in records:
         when = when_of(record)
         if filtered_here:
@@ -616,6 +627,13 @@ def swimlane_counts():
                 key.append(str(value))
         key = tuple(key)
         tally[key] = tally.get(key, 0) + 1
+        if alert_id:
+            try:
+                value = record[alert_id]
+            except Exception:
+                value = None
+            if value not in (None, ""):
+                by_id[str(value)] = key
 
     note = None
     if len(records) >= SWIMLANE_MAX_RECORDS:
@@ -625,6 +643,7 @@ def swimlane_counts():
             "fields": wanted, "in_window": inside,
             "read": len(records), "undated": undated,
             "filtered_here": filtered_here, "tally": tally,
+            "by_id": by_id, "alert_id_field": alert_id,
             "note": note}, None
 
 
@@ -639,10 +658,12 @@ def main():
             continue
         counted.append(node)
 
-    tally = {}
+    tally, console_by_id = {}, {}
     for node in counted:
         key = tuple(value_for(node, g) for g in group_by)
         tally[key] = tally.get(key, 0) + 1
+        if node.get("id"):
+            console_by_id[str(node["id"])] = key
     rows = sorted(tally.items(), key=lambda item: (-item[1], item[0]))
     shown = rows[:top] if top else rows
 
@@ -807,6 +828,80 @@ def main():
         "delta": total_b - total_a,
         "rows": [{"key": dict(zip(group_by, k)), "sentinelone": a,
                   "swimlane": b, "delta": d} for k, a, b, d in compared],
+    }
+
+    # ---- 4. Which alerts, not how many ---------------------------------
+    #
+    # A count says three alerts disagree. This says which three, which is
+    # the difference between a number to worry about and a thing to fix.
+    stored_by_id = side.get("by_id") or {}
+    if not side.get("alert_id_field"):
+        print("")
+        print("(the application has no {} field, so the two sides can only "
+              "be counted, not matched alert by alert)"
+              .format(" or ".join(repr(c) for c in SWIMLANE_ALERT_ID)))
+        return result
+
+    missing = [i for i in console_by_id if i not in stored_by_id]
+    extra = [i for i in stored_by_id if i not in console_by_id]
+    disagree = []
+    for alert_id, key in sorted(console_by_id.items()):
+        other = stored_by_id.get(alert_id)
+        if other is None:
+            continue
+        if fold(key) != fold(other):
+            disagree.append((alert_id, key, other))
+
+    rule("4. WHICH ALERTS")
+
+    def name_them(ids):
+        shown = sorted(ids)[:NAME_AT_MOST] if NAME_AT_MOST else sorted(ids)
+        for one in shown:
+            print("  {}".format(one))
+        if NAME_AT_MOST and len(ids) > NAME_AT_MOST:
+            print("  ... and {} more".format(len(ids) - NAME_AT_MOST))
+
+    if not (missing or extra or disagree):
+        print("every alert in this window is on the application, with the "
+              "same {}.".format(", ".join(group_by)))
+        result["by_alert"] = {"missing": [], "extra": [], "disagree": []}
+        return result
+
+    if missing:
+        print("in SentinelOne, not in Swimlane  ({})".format(len(missing)))
+        print("  the sync has not stored these. Run it over this window "
+              "and they will be created.")
+        name_them(missing)
+        print("")
+    if disagree:
+        print("on both, but holding different values  ({})"
+              .format(len(disagree)))
+        print("  the record was stored when the console said something "
+              "else. A sync over this window with UPDATE_EXISTING True "
+              "brings them into line.")
+        for alert_id, mine, theirs in (
+                disagree[:NAME_AT_MOST] if NAME_AT_MOST else disagree):
+            print("  {}   console {}   swimlane {}".format(
+                alert_id, ", ".join(mine), ", ".join(theirs)))
+        if NAME_AT_MOST and len(disagree) > NAME_AT_MOST:
+            print("  ... and {} more".format(len(disagree) - NAME_AT_MOST))
+        print("")
+    if extra:
+        print("in Swimlane, not in this window of SentinelOne  ({})"
+              .format(len(extra)))
+        print("  not necessarily wrong: an alert the console no longer "
+              "returns, or one whose createdAt falls outside the window "
+              "while its record was made inside it.")
+        name_them(extra)
+
+    result["by_alert"] = {
+        "missing": sorted(missing)[:200],
+        "extra": sorted(extra)[:200],
+        "disagree": [{"alert_id": a, "sentinelone": dict(zip(group_by, m)),
+                      "swimlane": dict(zip(group_by, o))}
+                     for a, m, o in disagree[:200]],
+        "counts": {"missing": len(missing), "extra": len(extra),
+                   "disagree": len(disagree)},
     }
     return result
 
