@@ -1769,6 +1769,13 @@ def build_filters():
 UNDEFINED_FIELD = ("cannot query field", "undefined field", "fieldundefined",
                    "is undefined", "unknown field", "did you mean")
 
+#: What a console says when it will not take the severity filter. Checked
+#: before the node-selection words below, because the two overlap: a
+#: refused filter and a missing field can both come back as "unknown
+#: field" or "did you mean", and only one of them is worth a schema walk.
+REFUSED_FILTER = ("filterinput", "fieldid", "severity", "wrongtype",
+                  "validationerror")
+
 #: True once the schema has been read, so a rejected static query costs one
 #: introspection and not one per page.
 _introspected = False
@@ -1827,6 +1834,22 @@ def fetch_page(after=None):
             return call()
         except RuntimeError as error:
             text = str(error).lower()
+            # The filter goes first, and this ordering is the whole point.
+            # A refused filter and a missing field say much the same thing
+            # - "unknown field", "did you mean" - but introspection
+            # rebuilds the node selection, which cannot fix a filter the
+            # console will not accept. It just costs a full schema walk,
+            # and a schema walk is what made every early run time out.
+            #
+            # Which is why a single alert_id worked while an ordinary run
+            # did not: with an id filter the severity filter is never
+            # attached, so this was never reached.
+            if _server_filter and any(word in text for word in REFUSED_FILTER):
+                print("the console rejected the severity filter ({}); "
+                      "fetching without it and excluding on this side "
+                      "instead".format(str(error)[:160]))
+                _server_filter = None
+                continue
             if (any(word in text for word in UNDEFINED_FIELD)
                     and introspect_now()):
                 # A name in the static list this console does not have.
