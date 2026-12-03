@@ -742,9 +742,24 @@ MAX_WRITES_PER_RUN = 0
 #:
 #: So the two are not independent. The budget is brought under the
 #: deadline with room to finish the slice it is in and report.
-if TASK_DEADLINE and (not RUN_BUDGET_SECONDS
-                      or RUN_BUDGET_SECONDS >= TASK_DEADLINE - 5):
-    RUN_BUDGET_SECONDS = max(5, TASK_DEADLINE - 10)
+#:
+#: Done in a function because TASK_DEADLINE can still change: the
+#: task_seconds input is read further down, long after this line, and the
+#: budget has to be worked out again from the configured value rather
+#: than from whatever this first pass clamped it to.
+_RUN_BUDGET_CONFIGURED = RUN_BUDGET_SECONDS
+
+
+def _clamp_budget():
+    """Bring the writing budget under the hard deadline."""
+    global RUN_BUDGET_SECONDS
+    RUN_BUDGET_SECONDS = _RUN_BUDGET_CONFIGURED
+    if TASK_DEADLINE and (not RUN_BUDGET_SECONDS
+                          or RUN_BUDGET_SECONDS >= TASK_DEADLINE - 5):
+        RUN_BUDGET_SECONDS = max(5, TASK_DEADLINE - 10)
+
+
+_clamp_budget()
 
 #: Where the backfill had got to, for the deadline to report if it fires
 #: anyway. The slice loop runs on the worker thread and the deadline on
@@ -1019,6 +1034,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name", "alert_id",
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "slice_minutes", "resume_from", "page_size", "max_pages",
+    "task_seconds",
 }
 
 
@@ -1175,6 +1191,18 @@ if _explicit_start:
     else:
         _hours = lookback_minutes // 60
         WINDOW_TEXT = "{} hour{}".format(_hours, "" if _hours == 1 else "s")
+
+#: How long this run may take, in seconds, from the task rather than the
+#: script. A backfill's pace is set by how many slices fit in one run, and
+#: how long a slice takes depends on the console - so the number that
+#: decides it should not need a file edit to change.
+#:
+#: Raise it until Swimlane itself objects. A run killed by Swimlane's own
+#: limit reports nothing, not even the boundary to resume from, so step up
+#: rather than jump: a deadline this script owns ends the run cleanly and
+#: says where it got to.
+TASK_DEADLINE = whole("task_seconds", TASK_DEADLINE)
+_clamp_budget()
 
 slice_minutes = whole("slice_minutes", SLICE_MINUTES)
 resume_from = _parse_when(_input("resume_from", RESUME_FROM), "resume_from")
