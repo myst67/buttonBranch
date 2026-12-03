@@ -637,7 +637,15 @@ def step(label, since=None):
 #: produce never got out and three more timeouts said nothing. Better a
 #: run that stops early and names the stage than one that is killed
 #: having named nothing. Raise it once the slow stage is known and fixed.
-TASK_DEADLINE = 30
+#:
+#: 12, not 30, and lower than the sibling script uses, because this task
+#: is killed before 30: a single alert_id - one filtered query and one
+#: record search, the cheapest run there is - came back as Swimlane's own
+#: Timeout Error with no report at all, which can only happen if the
+#: platform's limit on this task is under 30 seconds. Whatever is slow
+#: here is still unnamed, and it cannot be named until this fires first.
+#: Raise it once the stage timings say where the time goes.
+TASK_DEADLINE = 12
 
 
 #: Walk a long window in slices of this many minutes, one fetch each.
