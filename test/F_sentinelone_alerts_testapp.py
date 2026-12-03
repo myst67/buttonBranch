@@ -4223,6 +4223,9 @@ def main():
         width = timedelta(minutes=slice_minutes)
         edge = whole_start
         done = 0
+        #: The longest a slice has taken so far, fetch and store together.
+        #: What the guard below spends rather than a fixed fraction.
+        slowest_slice = 0.0
         total = max(1, int((whole_end - whole_start) / width) + 1)
         print("backfilling {} to {} in {} slice(s) of {} minutes"
               .format(whole_start.strftime("%Y-%m-%d %H:%M"),
@@ -4231,12 +4234,19 @@ def main():
 
         while edge < whole_end:
             RESUME_AT[0] = edge
-            # A fetch cannot be interrupted, so a slice is only started if
-            # there is enough budget left to be worth the fetch. Otherwise
-            # the run spends its last seconds fetching alerts it will have
-            # no time to store, and the next run fetches them again.
+            # A fetch cannot be interrupted, so a slice is only started
+            # if there is time left to finish it. How long that takes is
+            # not a guess: the slices already done say so, and the
+            # slowest of them is the honest estimate for the next.
+            #
+            # This was a flat fraction of the budget, which was wrong in
+            # both directions. A slice fetching the whole window took 13
+            # seconds and the flat rule let one start with 8 left; now
+            # the windows are right a slice costs well under a second,
+            # and the same rule threw away the last 40% of every run.
             if (RUN_BUDGET_SECONDS and done
-                    and time.time() - started > RUN_BUDGET_SECONDS * 0.6):
+                    and (RUN_BUDGET_SECONDS - (time.time() - started)
+                         < slowest_slice * 1.25)):
                 resume_at = edge
                 stopped = "{} seconds".format(RUN_BUDGET_SECONDS)
                 break
@@ -4255,6 +4265,7 @@ def main():
             at = time.time()
             took, finished = store(batch)
             stored_in = time.time() - at
+            slowest_slice = max(slowest_slice, fetched_in + stored_in)
             seen += took
             done += 1
             # Fetching and storing timed apart. A slice that runs out of
