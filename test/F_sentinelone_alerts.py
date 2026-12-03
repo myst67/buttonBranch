@@ -91,6 +91,15 @@ DETAILS_FIELD = ("sentineone-raw-data", "Sentineone Raw Data",
 #: False keeps whatever the console sent.
 DROP_MICROSECONDS = True
 
+#: How a timestamp is written into a field that is not a date field.
+#:
+#: Swimlane renders a date field itself, so one of those is handed the
+#: datetime and this is not used. A text field gets str(datetime)
+#: otherwise, which carries the UTC offset - "2026-12-03 22:26:00+00:00" -
+#: and that is both ugly in a case and unparseable by the button scripts,
+#: which is why the arrival time they look for kept coming back empty.
+TEXT_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+
 #: How to render it: "json" indented, "paths" as one a.b.c = value per line,
 #: or "both" with the paths first and the JSON after.
 DETAILS_FORMAT = "both"
@@ -806,6 +815,7 @@ BULK_MAX_RECORDS = 50000
 #: once per run; empty where the definitions could not be read, and then
 #: nothing is checked and the SDK's own error stands.
 NUMERIC_FIELDS = set()
+DATE_FIELDS = set()
 
 #: field -> the value refused for it, for the report at the end.
 TYPE_REFUSED = {}
@@ -3350,6 +3360,13 @@ def payload_for(flat, field_names):
             continue
         raw = flat.get(key)
         value = to_datetime(raw) if key in DATE_KEYS else as_text(raw, key)
+        if (key in DATE_KEYS and isinstance(value, datetime)
+                and field not in DATE_FIELDS):
+            # A text field. str(datetime) would put the UTC offset in it,
+            # which reads badly and does not parse back; a plain
+            # YYYY-MM-DD HH:MM:SS does both. A real date field is left the
+            # datetime, which is what it wants.
+            value = value.strftime(TEXT_TIME_FORMAT)
         value = for_selection(key, value, field)
         if value is None:
             continue
@@ -3768,6 +3785,48 @@ def numeric_fields(app):
     return found
 
 
+def date_fields(app):
+    """The fields this application stores as dates.
+
+    Which decides what shape a timestamp is written in. A Swimlane date
+    field wants a datetime object and renders it itself; a text field
+    gets str(datetime), which is "2026-12-03 22:26:00+00:00" - an offset
+    nobody wants to read, and a shape the button scripts could not parse,
+    so the arrival time they look for came back empty.
+
+    Read rather than configured, so the same script is right before and
+    after somebody changes one of these fields from text to Date & Time.
+    The field keys do not move either way.
+    """
+    found = set()
+    for attribute in ("_fields_by_name", "field_definitions", "fields"):
+        value = getattr(app, attribute, None)
+        if isinstance(value, dict):
+            items = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            items = [(None, body) for body in value]
+        else:
+            continue
+        for name, body in items:
+            if isinstance(body, dict):
+                kind = "{} {}".format(body.get("$type") or "",
+                                      body.get("fieldType") or "")
+                names = (name, body.get("name"), body.get("key"))
+            else:
+                kind = "{} {}".format(getattr(body, "field_type", "") or "",
+                                      getattr(body, "fieldType", "") or "")
+                names = (name, getattr(body, "name", None),
+                         getattr(body, "key", None))
+            if "date" not in kind.replace(" ", "").lower():
+                continue
+            for candidate in names:
+                if candidate:
+                    found.add(candidate)
+        if found:
+            break
+    return found
+
+
 def calculated_fields(app):
     """The fields this application computes for itself.
 
@@ -4151,9 +4210,13 @@ def main():
         ", ".join(sorted(SELECTION_OPTIONS)) or "none - see the definitions below"))
     if not SELECTION_OPTIONS:
         dump_field_defs(app)
-    global NUMERIC_FIELDS, CALCULATED_FIELDS
+    global NUMERIC_FIELDS, CALCULATED_FIELDS, DATE_FIELDS
     NUMERIC_FIELDS = numeric_fields(app)
     CALCULATED_FIELDS = calculated_fields(app)
+    DATE_FIELDS = date_fields(app)
+    say("date fields on this application: {}"
+        .format(", ".join(sorted(DATE_FIELDS)) or "none found - timestamps "
+                "will be written as text"))
     say("fields Swimlane calculates: {}"
         .format(", ".join(sorted(CALCULATED_FIELDS)) or "none found"))
     mark = step("writing records", mark)
