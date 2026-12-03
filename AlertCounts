@@ -225,6 +225,47 @@ def parse_when(text, what):
     return when.astimezone(timezone.utc)
 
 
+#: Every input this script reads. Anything else bound on the task is
+#: named by check_inputs() below rather than ignored.
+KNOWN_INPUTS = {
+    "swimlane_user", "swimlane_pwd", "sentinelone_api_token",
+    "s1_console_url", "app_name",
+    "start_time", "end_time", "lookback_minutes", "lookback_hours",
+    "group_by", "exclude_severities", "top", "page_size", "max_pages",
+}
+
+
+def check_inputs():
+    """Name any input the task passes that this script does not read.
+
+    A misspelt input is the quietest failure there is: Swimlane accepts
+    it, the script asks for the name it expects, gets nothing, and falls
+    back to a default - so the run works perfectly and answers a
+    different question. A count script that silently counts the wrong
+    window is worse than one that fails, because its number gets
+    believed.
+    """
+    try:
+        passed = set(sw_context.inputs or {})
+    except Exception:
+        return
+    unread = sorted(passed - KNOWN_INPUTS)
+    if not unread:
+        return
+    import difflib
+    print("these inputs are bound on the task but nothing reads them:")
+    for name in unread:
+        near = difflib.get_close_matches(name, sorted(KNOWN_INPUTS), 1, 0.7)
+        print("  {}{}".format(
+            name, "   did you mean {}?".format(near[0]) if near else ""))
+    print("  (a name that does not match is ignored silently, and the run "
+          "then uses the default - so the count would be of some other "
+          "window than the one you asked for)")
+    print("")
+
+
+check_inputs()
+
 api_token = _input("sentinelone_api_token", required=True)
 console_url = str(_input("s1_console_url", required=True)).rstrip("/")
 
@@ -235,17 +276,43 @@ if start_time and not end_time:
     end_time = datetime.now(timezone.utc)
 if end_time and not start_time:
     raise ValueError("end_time was given without start_time. Give both, or "
-                     "neither and use lookback_minutes.")
+                     "neither and use lookback_hours or lookback_minutes.")
 if not start_time:
-    minutes = int(_input("lookback_minutes", 1440))
+    # lookback_hours is the unit the backfill is driven in, so the same
+    # number can be typed into both tasks and mean the same window.
+    # lookback_minutes wins where both are given, being the finer of the
+    # two.
+    hours = _input("lookback_hours")
+    minutes = _input("lookback_minutes")
+    if minutes in (None, "", []) and hours not in (None, "", []):
+        minutes = int(hours) * 60
+    else:
+        minutes = int(minutes if minutes not in (None, "", []) else 1440)
     if minutes < 1:
-        raise ValueError("lookback_minutes must be at least 1; got {!r}"
+        raise ValueError("the lookback must be at least 1 minute; got {!r}"
                          .format(minutes))
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(minutes=minutes)
 if start_time >= end_time:
     raise ValueError("start_time {} is not before end_time {}."
                      .format(start_time.isoformat(), end_time.isoformat()))
+
+# A time typed into a task input carries no zone, and this script reads it
+# as UTC - the same as the sync, so the two agree. The SentinelOne console
+# shows its timestamps in the zone of whoever is looking, so a window
+# copied off that screen is in local time and the two differ by the
+# offset. Said out loud, because a window ahead of the clock here is
+# simply empty and an empty count looks like an answer.
+_now_utc = datetime.now(timezone.utc)
+print("window: {} UTC to {} UTC   (it is {} UTC now)"
+      .format(start_time.strftime("%Y-%m-%d %H:%M"),
+              end_time.strftime("%Y-%m-%d %H:%M"),
+              _now_utc.strftime("%Y-%m-%d %H:%M")))
+if start_time > _now_utc:
+    print("  start_time is in the future here, so nothing can match it. "
+          "Your console's clock is ahead of UTC; take the difference off "
+          "the times you typed.")
+print("")
 
 group_by = [piece.strip().lower()
             for piece in str(_input("group_by", "severity")).split(",")
