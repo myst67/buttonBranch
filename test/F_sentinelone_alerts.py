@@ -515,6 +515,33 @@ DETECT_RESPONSE_ON_SYNC = True
 #: match is on Alert ID, so nothing is fetched twice and nothing duplicates.
 UPDATE_EXISTING = True
 
+#: Does a backfill refresh the records it finds already stored?
+#:
+#: False, and for a reason the timings made plain. A backfill re-walks
+#: windows a previous run already covered - that is what makes it
+#: resumable - so most of what it fetches is already in Swimlane. With
+#: UPDATE_EXISTING True each of those costs a search and a save, about a
+#: second and a half, and a run's whole budget goes on rewriting records
+#: that are already right while the alerts that have no record at all
+#: wait behind them.
+#:
+#: False, a stored alert costs nothing at all: the bulk set below answers
+#: from memory, with no round trip. The backfill then reaches new ground
+#: at the speed of the console rather than the speed of Swimlane.
+#:
+#: This does not touch the live poll. A run with no slice_minutes keeps
+#: whatever UPDATE_EXISTING says.
+BACKFILL_REFRESHES_EXISTING = False
+
+#: Alerts asked of the console per page while backfilling.
+#:
+#: A backfill's windows are chosen to hold a few hundred alerts, and at
+#: 100 a page that is three or four round trips before a single record is
+#: written - twelve seconds of a twenty second budget, measured. One page
+#: is one round trip. The live poll keeps the page_size input, whose
+#: windows are small enough that the difference does not arise.
+BACKFILL_PAGE_SIZE = 1000
+
 #: Fields set to the same value on every record this sync creates,
 #: regardless of what the alert says. field -> value, where the field is a
 #: display name, a key, or a tuple of candidates like FIELD_MAP's.
@@ -1151,6 +1178,19 @@ if _explicit_start:
 
 slice_minutes = whole("slice_minutes", SLICE_MINUTES)
 resume_from = _parse_when(_input("resume_from", RESUME_FROM), "resume_from")
+
+if slice_minutes:
+    # A backfill fills gaps. It does not refresh, and it does not page in
+    # hundreds. Both of these are set here rather than asked of whoever
+    # runs it, because both follow from slice_minutes being given at all.
+    if UPDATE_EXISTING and not BACKFILL_REFRESHES_EXISTING:
+        UPDATE_EXISTING = False
+        print("backfilling, so alerts already in Swimlane are left alone "
+              "rather than refreshed - they cost no write and no search")
+    if page_size < BACKFILL_PAGE_SIZE:
+        print("backfilling, so asking the console for {} alerts a page "
+              "rather than {}".format(BACKFILL_PAGE_SIZE, page_size))
+        page_size = BACKFILL_PAGE_SIZE
 
 #: What this run is, decided by which inputs were filled in rather than by
 #: editing the script. One input list serves every mode; the unused ones
@@ -4066,7 +4106,12 @@ def main():
     if ONLY_ALERT_ID:
         wanted = "each"
     elif EXISTING_CHECK == "auto":
-        wanted = "bulk" if len(alerts) >= BULK_MIN_ALERTS else "each"
+        # In a backfill `alerts` is still empty here - each slice fetches
+        # its own - so a count of it says "only a few, ask Swimlane per
+        # alert" when the run is about to place thousands. A backfill is
+        # never a few.
+        wanted = ("bulk" if (slice_minutes or len(alerts) >= BULK_MIN_ALERTS)
+                  else "each")
     else:
         wanted = EXISTING_CHECK
     if wanted == "bulk":
