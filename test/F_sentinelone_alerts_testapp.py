@@ -641,6 +641,7 @@ RESUME_FROM = ""
 #: - one wasted round trip rather than a run that never starts.
 QUERY_FIRST = "static"
 
+
 #: Count, do not write.
 #:
 #: Answers one question: of the alerts SentinelOne has in this window, how
@@ -684,6 +685,23 @@ RUN_BUDGET_SECONDS = 240
 #: 0 means no limit. A blunter version of the budget above, for a tenant
 #: whose saves are slow enough that a count is easier to reason about.
 MAX_WRITES_PER_RUN = 0
+#: The writing budget has to end before the task does, or it never gets to
+#: stop cleanly: the hard deadline fires first, the run is cut off mid
+#: slice, and the one thing the next run needs - the boundary to resume
+#: from - is never printed. Which is exactly what happened: 158 records
+#: created, 45 seconds gone, and no way to carry on but start again.
+#:
+#: So the two are not independent. The budget is brought under the
+#: deadline with room to finish the slice it is in and report.
+if TASK_DEADLINE and (not RUN_BUDGET_SECONDS
+                      or RUN_BUDGET_SECONDS >= TASK_DEADLINE - 5):
+    RUN_BUDGET_SECONDS = max(5, TASK_DEADLINE - 10)
+
+#: Where the backfill had got to, for the deadline to report if it fires
+#: anyway. The slice loop runs on the worker thread and the deadline on
+#: the main one, so the boundary has to be somewhere both can see.
+RESUME_AT = [None]
+
 
 #: How the "is this alert already stored" question is asked.
 #:
@@ -4021,6 +4039,7 @@ def main():
                       total, slice_minutes))
 
         while edge < whole_end:
+            RESUME_AT[0] = edge
             if out_of_time() or out_of_writes():
                 resume_at = edge
                 stopped = ("{} seconds".format(RUN_BUDGET_SECONDS)
@@ -4048,7 +4067,10 @@ def main():
                            else "{} writes".format(MAX_WRITES_PER_RUN))
                 break
             edge = end_time
+            RESUME_AT[0] = edge
         start_time, end_time = whole_start, whole_end
+        if edge >= whole_end:
+            RESUME_AT[0] = None          # finished; nothing to resume
     else:
         seen, finished = store(alerts)
         if not finished:
@@ -4282,12 +4304,22 @@ def run_with_deadline():
         message = ("gave up after {}s while {}. Stages completed: {}."
                    .format(TASK_DEADLINE, NOW_DOING[0] or "finishing", done))
         print(message)
+        if RESUME_AT[0]:
+            # The backfill was partway through a slice. Everything before
+            # this boundary is stored, so the next run starts here.
+            print("the backfill reached {}. Run again with"
+                  .format(RESUME_AT[0].strftime("%Y-%m-%d %H:%M")))
+            print("    resume_from = {}".format(
+                RESUME_AT[0].strftime("%Y-%m-%d %H:%M")))
+            print("and the same start_time and end_time.")
         try:
             sys.stdout.flush()
         except Exception:
             pass
         return {"mode": "sync", "ok": False, "timed_out": True,
                 "stuck_at": NOW_DOING[0], "seconds": TASK_DEADLINE,
+                "resume_from": (RESUME_AT[0].strftime("%Y-%m-%d %H:%M")
+                                if RESUME_AT[0] else None),
                 "stages": {label: round(seconds, 1)
                            for label, seconds in STAGES},
                 "message": message}
