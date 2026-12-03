@@ -3816,8 +3816,8 @@ def load_known_ids(app):
         found = app.records.search(limit=BULK_MAX_RECORDS + 1,
                                    page_size=1000, columns=[KEY_FIELD])
     except Exception as error:
-        say("could not read the stored ids in one go ({}); asking per "
-            "alert instead, which is slower.".format(str(error)[:120]))
+        print("could not read the stored ids in one go ({}); asking per "
+              "alert instead, which is slower.".format(str(error)[:120]))
         return None
 
     ids = set()
@@ -3828,9 +3828,9 @@ def load_known_ids(app):
             # Incomplete, and an incomplete set is worse than none: an
             # alert whose record is in the part not read would be created a
             # second time.
-            say("'{}' holds more than {} records, so the ids could not all "
-                "be read; asking per alert instead."
-                .format(app.name, BULK_MAX_RECORDS))
+            print("'{}' holds more than {} records, so the ids could not "
+                  "all be read; asking per alert instead."
+                  .format(app.name, BULK_MAX_RECORDS))
             return None
         try:
             value = record[KEY_FIELD]
@@ -3838,7 +3838,10 @@ def load_known_ids(app):
             continue
         if value not in (None, ""):
             ids.add(str(value))
-    say("{} alert id(s) already on '{}'".format(len(ids), app.name))
+    # Printed, not said. If this number is wrong every later count is
+    # wrong with it, and a run that creates nothing looks the same as a
+    # run with nothing to create.
+    print("{} alert id(s) already on '{}'".format(len(ids), app.name))
     return ids
 
 
@@ -3947,8 +3950,8 @@ def flush_pending(app, counts, failures):
         counts["created"] += len(batch)
         return
     except Exception as error:
-        say("the batch of {} was refused ({}); creating them one at a time "
-            "to find which".format(len(batch), str(error)[:120]))
+        print("the batch of {} was refused ({}); creating them one at a "
+              "time to find which".format(len(batch), str(error)[:120]))
 
     # One of them is bad and the SDK will not say which, so they go in
     # singly. The others are stored and the bad one is named.
