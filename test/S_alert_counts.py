@@ -1,0 +1,539 @@
+"""SentinelOne alerts, grouped and counted. Nothing is written anywhere.
+
+A Swimlane Python task. It asks SentinelOne for the alerts in a window,
+groups them by the fields you name, and prints a table of counts - so the
+same window and the same filter can be put in front of a Swimlane report
+and the two numbers compared.
+
+----------------------------------------------------------------------
+Inputs
+
+  sentinelone_api_token  required   credentials
+  s1_console_url         required   e.g. https://your-tenant.sentinelone.net
+
+  start_time             optional   "2026-12-02 00:00" or ISO 8601
+  end_time               optional   "2026-12-04 23:59" or ISO 8601
+                                    Give both, or neither and use the
+                                    window below.
+  lookback_minutes       optional   default 1440, used when start_time
+                                    and end_time are not given
+
+  group_by               optional   default "severity". One field or
+                                    several, comma separated, e.g.
+                                    "severity,product" or "day,severity".
+                                    GROUPABLE below lists them all.
+
+  exclude_severities     optional   default "info,informational".
+                                    Pass "" to count everything.
+  top                    optional   default 0, every row. Set e.g. 25 to
+                                    print only the largest.
+  page_size              optional   default 1000, max 1000
+  max_pages              optional   default 30
+
+----------------------------------------------------------------------
+Reading the result beside the console
+
+The console's own list filters on Reported Time; this windows on
+createdAt, because that is the field its filter accepts. For most alerts
+they are the same moment. For an alert the console raises later than the
+activity it describes - impossible travel is the one that bit us - they
+are not, and the alert falls inside one window and outside the other.
+
+So compare counts, not identities, and expect a handful of difference on
+the boundary. A large difference is a filter that does not match, and the
+header printed above the table says exactly which filters were applied.
+"""
+
+import json
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+import requests
+
+# ======================================================================
+# Settings
+# ======================================================================
+
+#: Seconds any one call to SentinelOne may take.
+S1_TIMEOUT = 15
+
+#: Seconds the whole task may take before it reports what it has.
+#:
+#: Swimlane kills a task that overruns and a killed task returns nothing -
+#: no table, no counts, no reason. Stopping first means a partial answer
+#: and a line saying it is partial, which beats silence.
+TASK_DEADLINE = 45
+
+#: Alert fields that can be grouped on, and where each is read from.
+#:
+#: The left side is what you pass as group_by. The right side is a path
+#: into the alert, dotted for a nested one; a list means the first of
+#: those paths that holds something.
+GROUPABLE = {
+    "severity":        "severity",
+    "status":          "status",
+    "verdict":         "analystVerdict",
+    "classification":  "classification",
+    "confidence":      "confidenceLevel",
+    "name":            "name",
+    "alert_name":      "name",
+    "result":          "result",
+    "product":         ["detectionSource.product", "detectionProduct"],
+    "vendor":          ["detectionSource.vendor", "detectionVendor"],
+    "engine":          ["detectionSource.engine"],
+    "asset":           ["assets.0.name", "assets.0.asset.name"],
+    "asset_os":        ["assets.0.osType", "assets.0.asset.osType"],
+    "asset_type":      ["assets.0.type", "assets.0.asset.type"],
+    "attack_surface":  "attackSurfaces",
+    "data_source":     "dataSources",
+    "assignee":        ["assignee.fullName", "assignee.email"],
+    #: Not a field on the alert - the date part of createdAt, for a
+    #: count per day, which is the shape most of these questions take.
+    "day":             "_day",
+    "hour":            "_hour",
+}
+
+#: What the query asks for. Only what the groupings above can read, which
+#: is the point: a lean query is a fast one, and this task is counting
+#: rather than storing.
+QUERY_FIELDS = """
+  id name severity status analystVerdict classification confidenceLevel
+  result createdAt detectedAt attackSurfaces dataSources
+  detectionSource { engine product vendor }
+  assets { name osType type }
+  assignee { fullName email }
+"""
+
+QUERY = """
+query listAlerts($filters: [FilterInput!], $sortBy: String!,
+                 $sortOrder: SortOrderType!, $first: Int, $after: String) {
+  alerts(filters: $filters, sort: {by: $sortBy, order: $sortOrder},
+         first: $first, after: $after) {
+    totalCount
+    pageInfo { hasNextPage endCursor }
+    edges { cursor node { %s } }
+  }
+}
+""" % QUERY_FIELDS
+
+#: Status codes worth calling again.
+RETRY_ON = {429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 3
+
+
+# ======================================================================
+# Inputs
+# ======================================================================
+
+def _input(name, default=None, required=False):
+    value = sw_context.inputs.get(name, default)
+    if value in (None, "", []):
+        if required:
+            raise ValueError(
+                "Input '{}' is required but was empty. Add it to the task's "
+                "inputs and bind it.".format(name))
+        return default
+    return value
+
+
+def parse_when(text, what):
+    """A date and time typed by a person, as a UTC datetime.
+
+    Deliberately forgiving about the shapes a person types, and deliberately
+    unforgiving about the result: an unparseable time is an error rather
+    than a silent fall back to the default window, because a report counting
+    the wrong days looks exactly like one counting the right ones.
+    """
+    if text in (None, "", []):
+        return None
+    text = str(text).strip().replace("Z", "+00:00")
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        when = None
+        for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+                        "%d/%m/%Y %H:%M", "%d/%m/%Y", "%m/%d/%Y %H:%M",
+                        "%m/%d/%Y"):
+            try:
+                when = datetime.strptime(text, pattern)
+                break
+            except ValueError:
+                continue
+    if when is None:
+        raise ValueError(
+            "{} was {!r}, which is not a date and time this understands. "
+            "Try 2026-12-02 00:00, or 2026-12-02T00:00:00Z."
+            .format(what, text))
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc)
+
+
+api_token = _input("sentinelone_api_token", required=True)
+console_url = str(_input("s1_console_url", required=True)).rstrip("/")
+
+start_time = parse_when(_input("start_time"), "start_time")
+end_time = parse_when(_input("end_time"), "end_time")
+
+if start_time and not end_time:
+    end_time = datetime.now(timezone.utc)
+if end_time and not start_time:
+    raise ValueError("end_time was given without start_time. Give both, or "
+                     "neither and use lookback_minutes.")
+if not start_time:
+    minutes = int(_input("lookback_minutes", 1440))
+    if minutes < 1:
+        raise ValueError("lookback_minutes must be at least 1; got {!r}"
+                         .format(minutes))
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(minutes=minutes)
+if start_time >= end_time:
+    raise ValueError("start_time {} is not before end_time {}."
+                     .format(start_time.isoformat(), end_time.isoformat()))
+
+group_by = [piece.strip().lower()
+            for piece in str(_input("group_by", "severity")).split(",")
+            if piece.strip()]
+unknown = [g for g in group_by if g not in GROUPABLE]
+if unknown:
+    raise ValueError(
+        "group_by named {} , which cannot be grouped on. Choose from: {}."
+        .format(", ".join(repr(u) for u in unknown),
+                ", ".join(sorted(GROUPABLE))))
+if not group_by:
+    group_by = ["severity"]
+
+excluded = {piece.strip().lower()
+            for piece in str(_input("exclude_severities",
+                                    "info,informational")).split(",")
+            if piece.strip()}
+top = int(_input("top", 0))
+page_size = min(int(_input("page_size", 1000)), 1000)
+max_pages = int(_input("max_pages", 30))
+
+API_URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console_url)
+if API_URL.count("/web/api/") > 1:
+    raise ValueError(
+        "The API path appears twice in {!r}. s1_console_url takes the "
+        "console's base address only.".format(API_URL))
+
+HEADERS = {
+    "Content-Type": "application/json",
+    "Accept": "application/json",
+    "Authorization": "ApiToken {}".format(api_token),
+}
+
+
+# ======================================================================
+# Fetching
+# ======================================================================
+
+#: Set False if the console refuses the operator; the client-side
+#: exclusion below does the same job either way.
+_server_filter = True
+
+
+def build_filters():
+    """The window, and the severity exclusion if the console will take it."""
+    filters = [{
+        "fieldId": "createdAt",
+        "dateTimeRange": {
+            "start": int(start_time.timestamp() * 1000),
+            "end": int(end_time.timestamp() * 1000),
+            "startInclusive": True, "endInclusive": True,
+        },
+    }]
+    if _server_filter and excluded:
+        # Asking the console not to send them at all beats counting them
+        # and throwing them away: it is a page of bandwidth per thousand.
+        filters.append({
+            "fieldId": "severity",
+            "stringNotIn": {"values": [s.upper() for s in sorted(excluded)]},
+        })
+    return filters
+
+
+def post_graphql(variables):
+    """One call, retried on the codes that are worth retrying."""
+    body = {"query": QUERY, "variables": variables}
+    last = None
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            response = requests.post(API_URL, headers=HEADERS,
+                                     data=json.dumps(body),
+                                     timeout=S1_TIMEOUT)
+        except requests.RequestException as error:
+            last = str(error)
+            if attempt == MAX_ATTEMPTS:
+                raise
+            time.sleep(attempt)
+            continue
+        if response.status_code in RETRY_ON and attempt < MAX_ATTEMPTS:
+            last = "HTTP {}".format(response.status_code)
+            time.sleep(attempt)
+            continue
+        if response.status_code >= 400:
+            raise RuntimeError("HTTP {} from the console: {}".format(
+                response.status_code, response.text[:400]))
+        parsed = response.json()
+        if parsed.get("errors"):
+            raise RuntimeError("the console refused the query: {}".format(
+                json.dumps(parsed["errors"])[:400]))
+        return parsed
+    raise RuntimeError("gave up after {} attempts ({})".format(
+        MAX_ATTEMPTS, last))
+
+
+def fetch_alerts():
+    """Every alert in the window, following the cursor. (nodes, reported)."""
+    global _server_filter
+    nodes, after, reported, pages = [], None, None, 0
+
+    while pages < max_pages:
+        variables = {"filters": build_filters(), "sortBy": "createdAt",
+                     "sortOrder": "DESC", "first": page_size}
+        if after:
+            variables["after"] = after
+        try:
+            parsed = post_graphql(variables)
+        except RuntimeError as error:
+            text = str(error)
+            if _server_filter and ("severity" in text or "FilterInput" in text
+                                   or "stringNotIn" in text):
+                # The operator differs between console versions. Drop it and
+                # count on this side instead - slower, same answer.
+                print("the console would not take the severity filter; "
+                      "excluding on this side instead")
+                _server_filter = False
+                continue
+            raise
+        block = (parsed.get("data") or {}).get("alerts") or {}
+        if reported is None:
+            reported = block.get("totalCount")
+        nodes.extend(edge.get("node") or {}
+                     for edge in (block.get("edges") or []))
+        pages += 1
+        info = block.get("pageInfo") or {}
+        if not info.get("hasNextPage"):
+            break
+        after = info.get("endCursor")
+        if not after:
+            break
+    else:
+        print("stopped at max_pages ({}). Raise it, or narrow the window - "
+              "the count below is short.".format(max_pages))
+    return nodes, reported, pages
+
+
+# ======================================================================
+# Grouping
+# ======================================================================
+
+def dig(node, path):
+    """A dotted path into the alert, with numbers indexing a list."""
+    value = node
+    for piece in path.split("."):
+        if value is None:
+            return None
+        if piece.isdigit():
+            if not isinstance(value, (list, tuple)) or len(value) <= int(piece):
+                return None
+            value = value[int(piece)]
+        elif isinstance(value, dict):
+            value = value.get(piece)
+        else:
+            return None
+    return value
+
+
+def value_for(node, wanted):
+    """What this alert's value is for one grouping, as text."""
+    if wanted == "day" or wanted == "hour":
+        raw = node.get("createdAt")
+        if not raw:
+            return "(none)"
+        text = str(raw).strip().replace("Z", "+00:00")
+        try:
+            when = datetime.fromisoformat(text).astimezone(timezone.utc)
+        except ValueError:
+            return "(unparseable)"
+        return when.strftime("%Y-%m-%d" if wanted == "day"
+                             else "%Y-%m-%d %H:00")
+
+    paths = GROUPABLE[wanted]
+    paths = paths if isinstance(paths, list) else [paths]
+    for path in paths:
+        value = dig(node, path)
+        if value in (None, "", []):
+            continue
+        if isinstance(value, (list, tuple)):
+            # An alert can carry several. Joined rather than split into
+            # rows, so the rows still add up to the total.
+            return ", ".join(str(v) for v in value if v is not None) or "(none)"
+        return str(value)
+    return "(none)"
+
+
+def excluded_reason(node):
+    severity = str(node.get("severity") or "").strip().lower()
+    if severity in excluded:
+        return "severity {}".format(node.get("severity"))
+    return None
+
+
+def table(rows, headings):
+    """The counts as a plain table, widest column first."""
+    widths = [max(len(headings[i]),
+                  max((len(str(r[0][i])) for r in rows), default=0))
+              for i in range(len(headings))]
+    count_width = max(len("count"),
+                      max((len(str(r[1])) for r in rows), default=1))
+
+    def line(cells, count):
+        return "  ".join(
+            str(cells[i]).ljust(widths[i]) for i in range(len(widths))
+        ) + "  " + str(count).rjust(count_width)
+
+    out = [line(headings, "count"),
+           "  ".join("-" * w for w in widths) + "  " + "-" * count_width]
+    for key, count in rows:
+        out.append(line(key, count))
+    out.append("  ".join("-" * w for w in widths) + "  " + "-" * count_width)
+    out.append(line(["total"] + [""] * (len(widths) - 1),
+                    sum(c for _, c in rows)))
+    return "\n".join(out)
+
+
+def main():
+    nodes, reported, pages = fetch_alerts()
+
+    counted, skipped = [], {}
+    for node in nodes:
+        why = excluded_reason(node)
+        if why:
+            skipped[why] = skipped.get(why, 0) + 1
+            continue
+        counted.append(node)
+
+    tally = {}
+    for node in counted:
+        key = tuple(value_for(node, g) for g in group_by)
+        tally[key] = tally.get(key, 0) + 1
+    rows = sorted(tally.items(), key=lambda item: (-item[1], item[0]))
+    shown = rows[:top] if top else rows
+
+    print("")
+    print("window      {} to {}  (UTC, on createdAt)".format(
+        start_time.strftime("%Y-%m-%d %H:%M"),
+        end_time.strftime("%Y-%m-%d %H:%M")))
+    print("severity    {}".format(
+        "all" if not excluded
+        else "excluding {}{}".format(
+            ", ".join(sorted(excluded)),
+            "" if _server_filter else "  (on this side; the console "
+                                      "refused the filter)")))
+    print("grouped by  {}".format(", ".join(group_by)))
+    print("")
+    if reported is not None:
+        print("the console reports {} alert(s) matching; {} fetched over {} "
+              "page(s)".format(reported, len(nodes), pages))
+    for why, count in sorted(skipped.items(), key=lambda i: -i[1]):
+        print("  not counted {:<6} {}".format(count, why))
+    print("counted     {}".format(len(counted)))
+    print("")
+
+    if rows:
+        print(table(shown, [g for g in group_by]))
+        if top and len(rows) > top:
+            print("({} of {} rows shown; the total above is of those {})"
+                  .format(len(shown), len(rows), len(shown)))
+    else:
+        print("nothing to count in this window.")
+
+    return {
+        "window_start": start_time.isoformat(timespec="seconds"),
+        "window_end": end_time.isoformat(timespec="seconds"),
+        "grouped_by": group_by,
+        "excluded_severities": sorted(excluded),
+        "reported_by_console": reported,
+        "fetched": len(nodes),
+        "counted": len(counted),
+        "not_counted": skipped,
+        "pages": pages,
+        "rows": [{"key": dict(zip(group_by, key)), "count": count}
+                 for key, count in rows],
+    }
+
+
+def run_with_deadline():
+    """main(), but it always comes back.
+
+    A task Swimlane kills returns nothing - not even the window it was
+    counting. A thread with a deadline returns a partial answer and says
+    it is partial, which can at least be acted on.
+    """
+    if not TASK_DEADLINE:
+        return main()
+
+    import threading
+    box = {}
+
+    def work():
+        try:
+            box["result"] = main()
+        except Exception as error:
+            import traceback
+            traceback.print_exc()
+            box["result"] = {"ok": False, "message": str(error)[:300]}
+
+    worker = threading.Thread(target=work)
+    worker.daemon = True
+    worker.start()
+    worker.join(TASK_DEADLINE)
+
+    if worker.is_alive():
+        message = ("gave up after {}s. Narrow the window, lower page_size, "
+                   "or raise TASK_DEADLINE if Swimlane allows the task "
+                   "longer.".format(TASK_DEADLINE))
+        print(message)
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        return {"ok": False, "timed_out": True, "seconds": TASK_DEADLINE,
+                "message": message}
+    return box.get("result") or {"ok": False, "message": "no result"}
+
+
+def jsonable(value, depth=0):
+    """The same value, in types json.dump will take.
+
+    Swimlane serialises the task context after the script returns, with no
+    default=, so a value it cannot encode is a traceback in place of the
+    result - on a run that has already finished and already printed its
+    table.
+    """
+    if depth > 12:
+        return str(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): jsonable(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (set, frozenset)):
+        return sorted(str(v) for v in value)
+    if isinstance(value, (list, tuple)):
+        return [jsonable(v, depth + 1) for v in value]
+    return str(value)
+
+
+result = jsonable(run_with_deadline())
+try:
+    sw_outputs
+except NameError:
+    print("\nRESULT: {}".format(json.dumps(result, default=str)))
+else:
+    if isinstance(sw_outputs, dict):
+        sw_outputs.update(result)
+    elif isinstance(sw_outputs, list):
+        sw_outputs.append(result)
