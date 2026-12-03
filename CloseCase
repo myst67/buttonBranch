@@ -245,7 +245,13 @@ def to_datetime(value):
     if not value:
         return None
     text = str(value).strip().replace("Z", "+00:00")
+    # A space before the offset as well as a T. That is the shape a
+    # datetime takes when Swimlane stores it in a text field -
+    # "2026-12-03 22:26:00+00:00" - and it was the one shape missing, so
+    # every detection-time read off a text field parsed as nothing and
+    # the elapsed times below were never measured.
     for pattern in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
+                    "%Y-%m-%d %H:%M:%S.%f%z", "%Y-%m-%d %H:%M:%S%z",
                     "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S",
                     "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
         try:
