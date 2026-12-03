@@ -591,6 +591,27 @@ def step(label, since=None):
 TASK_DEADLINE = 240
 
 
+#: Count, do not write.
+#:
+#: Answers one question: of the alerts SentinelOne has in this window, how
+#: many are in Swimlane, and where did the rest go. Nothing is created,
+#: nothing is updated.
+#:
+#: Three things make the two numbers differ, and the report names all
+#: three rather than leaving them to be guessed at:
+#:
+#:   - severity. The console counts INFO alerts; this sync drops them,
+#:     server-side and again here. That alone can be most of a day.
+#:   - the clock field. The console's list is filtered on Reported Time.
+#:     This sync windows on createdAt. An alert can be inside one window
+#:     and outside the other.
+#:   - alerts stored before the window, or missed and never backfilled.
+#:
+#: To compare like with like against a console list that includes INFO,
+#: set EXCLUDE_SEVERITIES to an empty set and SEVERITY_FILTER to None for
+#: the run.
+RECONCILE = False
+
 #: Stop writing after this many seconds and come back with what was done.
 #: 0 means no limit.
 #:
@@ -3473,6 +3494,70 @@ def backfill_constants(record, field_names):
     return filled
 
 
+def reconcile(app, alerts, field_names):
+    """What the console has in this window against what Swimlane has.
+
+    Written to be read next to the console's own count, so it says what it
+    counted and what it left out rather than one number on its own.
+    """
+    print("")
+    print("window        {} to {} ({})".format(
+        start_time.isoformat(timespec="seconds"),
+        end_time.isoformat(timespec="seconds"), WINDOW_TEXT))
+    print("windowed on   createdAt  (the console's list filters on Reported "
+          "Time - not always the same alert)")
+    if ONLY_SEVERITIES:
+        print("severities    only {}".format(sorted(ONLY_SEVERITIES)))
+    elif EXCLUDE_SEVERITIES:
+        print("severities    all but {}{}".format(
+            sorted(EXCLUDE_SEVERITIES),
+            "  (dropped server-side too)" if SEVERITY_FILTER else ""))
+    else:
+        print("severities    all")
+
+    excluded_by = {}
+    eligible = []
+    for alert in alerts:
+        flat = flatten(alert)
+        why = excluded_reason(flat)
+        if why:
+            excluded_by[why] = excluded_by.get(why, 0) + 1
+            continue
+        if flat.get("id"):
+            eligible.append(str(flat["id"]))
+
+    stored = load_known_ids(app)
+    print("")
+    print("fetched from the console   {}".format(len(alerts)))
+    for why, count in sorted(excluded_by.items(), key=lambda i: -i[1]):
+        print("  excluded {:<6} {}".format(count, why))
+    print("should be in Swimlane      {}".format(len(eligible)))
+
+    if stored is None:
+        print("could not read the stored ids in one go, so the rest of this "
+              "cannot be counted. Set EXISTING_CHECK to \"bulk\" and raise "
+              "BULK_MAX_RECORDS, or run against a narrower window.")
+        return {"mode": "reconcile", "fetched": len(alerts),
+                "eligible": len(eligible), "excluded_by": excluded_by}
+
+    present = [i for i in eligible if i in stored]
+    missing = [i for i in eligible if i not in stored]
+    print("actually in Swimlane       {}".format(len(present)))
+    print("missing from Swimlane      {}".format(len(missing)))
+    if missing:
+        print("  first few: {}".format(", ".join(missing[:10])))
+        print("  to store them, run again with RECONCILE = False")
+    print("on the application in all  {}  (every alert ever synced, not "
+          "just this window)".format(len(stored)))
+    return {"mode": "reconcile", "fetched": len(alerts),
+            "eligible": len(eligible), "in_swimlane": len(present),
+            "missing": len(missing), "missing_ids": missing[:50],
+            "excluded_by": excluded_by,
+            "stored_in_total": len(stored),
+            "window_start": start_time.isoformat(timespec="seconds"),
+            "window_end": end_time.isoformat(timespec="seconds")}
+
+
 def upsert(app, flat, field_names):
     """Create the record, or update the one already holding this alert id.
 
@@ -3619,6 +3704,9 @@ def main():
     mark = step("writing records", mark)
     say("number fields on this application: {}"
         .format(", ".join(sorted(NUMERIC_FIELDS)) or "none found"))
+
+    if RECONCILE:
+        return reconcile(app, alerts, field_names)
 
     refusal = key_field_problem(alerts)
     if refusal:
