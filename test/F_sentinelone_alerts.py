@@ -52,6 +52,19 @@ from swimlane.core.search import EQ
 #:
 #: Set it True to get the commentary back. It is how every problem in this
 #: script has been found so far, so it is switched off rather than deleted.
+#: Which build of this script the task is actually running.
+#:
+#: Printed before anything else, and first thing in the output. Several
+#: rounds of this work were spent on changes that could not have been
+#: reached, because nothing in a result said which version produced it -
+#: a task holds a COPY of this file, and a copy is only as new as the
+#: last time somebody pasted it in.
+#:
+#: If a run's output does not start with this line, the task is running
+#: an older copy and nothing changed here is in it.
+SCRIPT_VERSION = "2026-12-04 timeout-clamp"
+print("SentinelOne sync, build {}".format(SCRIPT_VERSION))
+
 VERBOSE = False
 
 
@@ -673,7 +686,13 @@ def step(label, since=None):
 #: platform's limit on this task is under 30 seconds. Whatever is slow
 #: here is still unnamed, and it cannot be named until this fires first.
 #: Raise it once the stage timings say where the time goes.
-TASK_DEADLINE = 12
+#: 6, lower again, and the aim is not to finish - it is to come back at
+#: all. Swimlane has killed this task at 240, 45, 30 and 12 seconds
+#: without the report ever reaching anybody, so whatever its limit is,
+#: it is under all of those. A run that stops at 6 seconds and names the
+#: stage it was in is worth more right now than one that might have
+#: finished.
+TASK_DEADLINE = 6
 
 
 #: Walk a long window in slices of this many minutes, one fetch each.
