@@ -4457,9 +4457,33 @@ def main():
     stopped = None
     seen = 0
 
-    def out_of_time():
-        return bool(RUN_BUDGET_SECONDS
-                    and time.time() - started > RUN_BUDGET_SECONDS)
+    #: The longest a single alert has taken, so the loop can tell whether
+    #: there is room for another one.
+    slowest_alert = [0.0]
+    placed = [0]
+
+    def out_of_time(for_another=False):
+        """Is the budget gone - or too nearly gone to start another?
+
+        for_another is the whole point. Checking only "is the budget
+        spent" lets the loop start an alert at the last moment, and that
+        alert can run for a Swimlane search plus a save after it. The
+        run then overshoots the deadline by the length of a call, the
+        platform kills it, and the report never gets out.
+
+        Which is exactly what was happening: every stage finished inside
+        the limit on its own - connect, app, query, fetch, fields all
+        returned - and only the whole run died. The write loop was the
+        one place that could start work it had no time to finish.
+        """
+        if not RUN_BUDGET_SECONDS:
+            return False
+        left = RUN_BUDGET_SECONDS - (time.time() - started)
+        if not for_another:
+            return left <= 0
+        # What the next one will cost: what the slowest so far cost, or
+        # a call's worth before anything has been timed.
+        return left < (slowest_alert[0] or SWIMLANE_TIMEOUT)
 
     def out_of_writes():
         written = counts["created"] + counts["updated"] + counts["filled"]
@@ -4469,7 +4493,12 @@ def main():
         """Every alert in one batch, as far as the budget allows."""
         nonlocal_seen = 0
         for alert in batch:
+            # The first alert of a run always goes ahead, however little
+            # budget there is: a run that places nothing makes no
+            # progress and the next one starts from the same place.
             if out_of_time() or out_of_writes():
+                return nonlocal_seen, False
+            if placed[0] and out_of_time(for_another=True):
                 return nonlocal_seen, False
             nonlocal_seen += 1
             flat = flatten(alert)
@@ -4478,6 +4507,7 @@ def main():
                 counts["excluded"] += 1
                 excluded_by[reason] = excluded_by.get(reason, 0) + 1
                 continue
+            at = time.time()
             try:
                 counts[upsert(app, flat, field_names)] += 1
                 if BULK_CREATE and len(PENDING) >= BULK_CREATE:
@@ -4487,6 +4517,8 @@ def main():
                 counts["failed"] += 1
                 failures.append("{}: {}: {}".format(
                     flat.get("id"), type(error).__name__, error))
+            slowest_alert[0] = max(slowest_alert[0], time.time() - at)
+            placed[0] += 1
         return nonlocal_seen, True
 
     resume_at = None
