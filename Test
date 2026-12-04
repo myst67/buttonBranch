@@ -378,17 +378,24 @@ TI_TYPE = "SentinelOne SIEM"
 #: either matches an option or shows up in the "stored nothing" report rather
 #: than disappearing. Add a dropdown by adding its key: nothing else changes.
 SELECTION_VALUES = {
-    # This tenant's dropdown is exactly: New, In Progress, On Hold, Closed.
-    # SentinelOne has no On Hold - that is an analyst state, set in Swimlane
-    # and never sent by the console - so nothing maps onto it and a record
-    # sitting On Hold is left alone by ON_HOLD_IS_STICKY below.
-    # RESOLVED and MITIGATED both mean the console is finished with the alert,
-    # which is what Closed means here.
+    # record-status on Olin offers exactly: New, Investigate, On Hold,
+    # Re-Investigate, Auto Closed, Bulk Closed, Auto On Hold, Closed.
+    #
+    # There is no In Progress, which is what this used to map onto. A
+    # selection field keeps nothing for an option it does not have, so
+    # every alert the console reported as IN_PROGRESS was landing with an
+    # empty status and the write looked like it had worked.
+    #
+    # Most of that list is Olin's own - Investigate and Re-Investigate are
+    # what the buttons set, Auto and Bulk are other workflows - and the
+    # console knows about none of it. Only what SentinelOne actually
+    # reports is mapped. RESOLVED and MITIGATED both mean the console is
+    # finished, which is Closed here.
     "status": {
         "new": "New",
         "unresolved": "New",
-        "in_progress": "In Progress",
-        "inprogress": "In Progress",
+        "in_progress": "Investigate",
+        "inprogress": "Investigate",
         "resolved": "Closed",
         "closed": "Closed",
         "mitigated": "Closed",
@@ -486,7 +493,12 @@ CLEAR_WHEN_EMPTY = {"assigneeEmail", "assigneeId"}
 #: Hold and would otherwise push the record back to New on the next sync,
 #: undoing the triage every ten minutes. Keyed by alert key -> options.
 ANALYST_OWNED = {
-    "status": {"on hold"},
+    # Every state on record-status that Olin sets and SentinelOne cannot
+    # report. New and Closed are the only two the console also has an
+    # opinion about; everything else here would be pushed back to New on
+    # the next sync if it were not listed.
+    "status": {"on hold", "auto on hold", "investigate", "re-investigate",
+               "auto closed", "bulk closed"},
 }
 
 #: Stamp a response time when a sync first sees an alert that has been acted

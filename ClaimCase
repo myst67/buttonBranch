@@ -4,7 +4,7 @@ One press: stamp it, own it, measure it, and tell SentinelOne.
 
   Claimed Time          now
   Offense Assigned To   whoever pressed it
-  Alert Status          In Progress
+  Record Status         Investigate
   Threat Detection      Benign Positive, unless one is already chosen
   Time To Respond       now - when the alert arrived
   SLA Time Respond      the target for this severity
@@ -184,7 +184,7 @@ ARRIVED_FROM = ("Detection Time", "detection-time", "Detected At",
                 "detected-at", "Opened Time", "opened-time",
                 "Created At", "created-at", "First Seen At", "first-seen-at")
 
-CLAIM_STATUS = "In Progress"
+CLAIM_STATUS = "Investigate"
 
 #: Written to the Claim Status field, for the buttons to key off:
 #:

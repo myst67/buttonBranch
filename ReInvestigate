@@ -4,7 +4,7 @@ One press: reopen it, hand it back to whoever pressed, and undo the
 resolution figures that are no longer true.
 
   Reopened Time       now
-  Alert Status        In Progress
+  Record Status       Re-Investigate
   Claim Status        Claimed
   Offense Assigned To whoever pressed it
   Reopen Count        one more than it was
@@ -205,7 +205,7 @@ ARRIVED_FROM = ("Detection Time", "detection-time", "Detected At",
                 "detected-at", "Opened Time", "opened-time",
                 "Created At", "created-at", "First Seen At", "first-seen-at")
 
-REOPEN_STATUS = "In Progress"
+REOPEN_STATUS = "Re-Investigate"
 
 #: Written to the Claim Status field, for the buttons to key off:
 #:
