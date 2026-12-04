@@ -505,13 +505,13 @@ def main():
         print(message)
         return {"ok": False, "message": message}
 
+
+    # Handed to the error stamp before anything else is attempted: every
+    # step from here on can fail, and all of them should say so on the
+    # case rather than only in the task's outputs.
+    PRESSED[0] = record
     names = app_field_names(app)
-    # Kept where the error stamp below can reach them. It runs after the
-    # press has finished, by which point main() has returned and its
-    # locals are gone - and it has to run after, because a press can end
-    # in a refusal, an exception or a deadline and all three should say
-    # so on the record.
-    PRESSED[0], PRESSED[1] = record, names
+    PRESSED[1] = names
 
     def field(key):
         for candidate in FIELDS[key]:
@@ -562,7 +562,30 @@ def main():
     # save, for as long as anything is watching. Nothing here needs to run
     # twice on the same case, so the second pass stops at this line and the
     # loop cannot start.
-    shut = read("closed_at")
+    # Only the fields this button writes, which is not what read() would
+    # give. closed_at's candidate list ends in Resolved Time and
+    # resolved-time, and those belong to the sync - FIELD_MAP
+    # ["resolvedTime"] fills them from SentinelOne's own resolvedAt. So on
+    # any alert the console had already resolved, this guard found a value
+    # that no press here had written and refused to close a case nobody
+    # had closed.
+    #
+    # Re-Investigate could not rescue it either. It clears the candidate
+    # field() picks - the first one that EXISTS - while this read the
+    # first one that HOLDS A VALUE, and on this application those are two
+    # different fields.
+    OWN_CLOSED_AT = ("closed_at", "Closed Time", "closed-time")
+    shut = None
+    for candidate in OWN_CLOSED_AT:
+        if candidate not in names:
+            continue
+        try:
+            value = record[candidate]
+        except Exception:
+            continue
+        if value not in (None, "", []):
+            shut = value
+            break
     if shut and not str(_input("reclose", "")).lower().startswith(("y", "t")):
         message = ("already closed at {} - nothing written. Pass "
                    "reclose=yes to close it again.".format(shut))
@@ -799,14 +822,18 @@ def stamp_action_error(result):
     """
     record, names = PRESSED
     if record is None:
-        return                          # never got as far as a record
+        print("no error field written: the press never got as far as a "
+              "record")
+        return
     field = None
     for candidate in FIELDS["action_error"]:
         if candidate in names:
             field = candidate
             break
     if field is None:
-        return                          # the application has no such field
+        print("no error field written: this application has none of {}"
+              .format(", ".join(repr(c) for c in FIELDS["action_error"])))
+        return
     if result.get("ok"):
         text = ""                       # cleared: this press worked
     else:

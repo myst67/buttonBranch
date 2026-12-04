@@ -476,13 +476,13 @@ def main():
         print(message)
         return {"ok": False, "message": message}
 
+
+    # Handed to the error stamp before anything else is attempted: every
+    # step from here on can fail, and all of them should say so on the
+    # case rather than only in the task's outputs.
+    PRESSED[0] = record
     names = app_field_names(app)
-    # Kept where the error stamp below can reach them. It runs after the
-    # press has finished, by which point main() has returned and its
-    # locals are gone - and it has to run after, because a press can end
-    # in a refusal, an exception or a deadline and all three should say
-    # so on the record.
-    PRESSED[0], PRESSED[1] = record, names
+    PRESSED[1] = names
 
     def field(key):
         for candidate in FIELDS[key]:
@@ -699,14 +699,18 @@ def stamp_action_error(result):
     """
     record, names = PRESSED
     if record is None:
-        return                          # never got as far as a record
+        print("no error field written: the press never got as far as a "
+              "record")
+        return
     field = None
     for candidate in FIELDS["action_error"]:
         if candidate in names:
             field = candidate
             break
     if field is None:
-        return                          # the application has no such field
+        print("no error field written: this application has none of {}"
+              .format(", ".join(repr(c) for c in FIELDS["action_error"])))
+        return
     if result.get("ok"):
         text = ""                       # cleared: this press worked
     else:
