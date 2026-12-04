@@ -811,6 +811,9 @@ MAX_WRITES_PER_RUN = 0
 #: task_seconds input is read further down, long after this line, and the
 #: budget has to be worked out again from the configured value rather
 #: than from whatever this first pass clamped it to.
+#: All the fetching together, in seconds. Set by _clamp_budget below.
+FETCH_BUDGET_SECONDS = 5
+
 _RUN_BUDGET_CONFIGURED = RUN_BUDGET_SECONDS
 _SWIMLANE_TIMEOUT_CONFIGURED = SWIMLANE_TIMEOUT
 _S1_TIMEOUT_CONFIGURED = S1_TIMEOUT
@@ -841,6 +844,12 @@ def _clamp_budget():
     #
     # So one call gets at most a third of the deadline. Two can fail and
     # the run still has time to come back and say which.
+    # How long all the fetching together may take. Capping one call is
+    # not enough when a run can make a hundred of them: the paging loop
+    # and the raw-record loop are both "as many calls as there are",
+    # and neither had any bound but a count.
+    global FETCH_BUDGET_SECONDS
+    FETCH_BUDGET_SECONDS = max(2, TASK_DEADLINE // 2)
     cap = max(3, int(TASK_DEADLINE // 3))
     if SWIMLANE_TIMEOUT > cap or S1_TIMEOUT > cap:
         print("one HTTP call may take {}s, under the {}s deadline - a call "
@@ -1126,7 +1135,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name", "alert_id",
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "slice_minutes", "resume_from", "page_size", "max_pages",
-    "task_seconds", "stop_after",
+    "task_seconds", "stop_after", "raw_data",
 }
 
 
@@ -2119,7 +2128,12 @@ def attach_raw_data(nodes):
         say("raw records: fetching for the first {} of {} alerts "
               "(RAW_DATA_MAX_ALERTS).".format(budget, len(nodes)))
     got, printed = 0, 0
+    began = time.time()
     for node in nodes[:budget]:
+        if got and time.time() - began > FETCH_BUDGET_SECONDS:
+            print("stopped after {} raw record(s): they have used their {}s "
+                  "of the deadline".format(got, FETCH_BUDGET_SECONDS))
+            break
         alert_id = node.get("id")
         raw = fetch_raw_data(alert_id, post_graphql)
         if raw in (None, "", {}, []):
@@ -2164,8 +2178,18 @@ def fetch_alerts():
     first 100 alerts was silently dropped.
     """
     nodes, cursor, pages, total = [], None, 0, None
+    began = time.time()
 
     while pages < max_pages:
+        # A page count is not a time bound. Ten pages at the per-call cap
+        # is longer than the whole task is allowed, so the clock decides
+        # too - and says so, because a short window is a result that
+        # looks like a quiet console.
+        if pages and time.time() - began > FETCH_BUDGET_SECONDS:
+            print("stopped after {} page(s): fetching has used its {}s of "
+                  "the deadline. Alerts past this point were not fetched."
+                  .format(pages, FETCH_BUDGET_SECONDS))
+            break
         payload = fetch_page(cursor)
         alerts = (payload.get("data") or {}).get("alerts") or {}
         if total is None:
@@ -3713,6 +3737,32 @@ TRACE_SELECTIONS = True
 #: single alert being investigated and usually not for a scheduled sync. Hence
 #: off by default, and limited when on.
 FETCH_RAW_DATA = True
+
+#: ...but only where the cost is worth paying, and a scheduled sync is not
+#: where. The comment above has said so all along and the flag did not
+#: enforce it.
+#:
+#: What it costs on an ordinary run: one introspection of the console's
+#: schema - raw_data_plan reads the root Query type to find out how to ask
+#: - and then one HTTP call for every alert in the window, up to a hundred.
+#: A window with thirty alerts is thirty-one extra calls that nothing in
+#: the sync's own mapping needs. A schema walk is what made every run at
+#: the start of this work time out, and this path was never covered by
+#: QUERY_FIRST.
+#:
+#: And it exactly matches which runs survive: a single alert_id fetches
+#: one raw record, a scheduled run fetches up to a hundred.
+#:
+#: So: a named alert gets its raw record, because that is somebody looking
+#: at one alert and waiting. Everything else does not, unless raw_data=yes
+#: asks for it.
+_raw_wanted = str(_input("raw_data", "") or "").strip().lower()
+RAW_DATA_FORCED = _raw_wanted.startswith(("y", "t", "1"))
+if FETCH_RAW_DATA and not (ONLY_ALERT_ID or RAW_DATA_FORCED):
+    FETCH_RAW_DATA = False
+    print("not fetching raw records: that is an introspection plus a call "
+          "per alert, and no alert_id was named. Pass raw_data=yes to "
+          "fetch them anyway.")
 
 #: Never fetch the raw record for more than this many alerts in one run, so a
 #: wide window cannot quietly make hundreds of calls. Raise it if a sync must
