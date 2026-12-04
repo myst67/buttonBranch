@@ -128,8 +128,8 @@ SWIMLANE = True
 SWIMLANE_FIELDS = {
     "severity":       ("Sev Tag", "sev-tag", "alert-severity",
                        "Alert Severity", "offense-severity-tag"),
-    "status":         ("s1-alert-status", "alert-status", "Alert Status",
-                       "record-status"),
+    "status":         ("record-status", "Record Status", "s1-alert-status",
+                       "alert-status", "Alert Status"),
     "verdict":        ("threat-detections", "analyst_verdict",
                        "Analyst Verdict"),
     "classification": ("alert-classification", "Alert Classification"),

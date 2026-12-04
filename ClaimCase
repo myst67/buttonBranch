@@ -139,7 +139,13 @@ FIELDS = {
     # the press was refused on a case nobody had claimed. A fallback onto
     # a field some other process writes is not a fallback; it is a wrong
     # answer that looks like a right one.
-    "status":       ("s1-alert-status", "S1 Alert Status"),
+    # record-status, which is the field the sync writes the console's own
+    # status into - FIELD_MAP["status"] on the sync is ("record-status",).
+    # The two were pointed at different fields, so a case could read New
+    # from one and Closed from the other. Still no fallback onto anything
+    # else, for the reason above: these two spellings are the key and the
+    # display name of one field, not two fields.
+    "status":       ("record-status", "Record Status"),
     "respond":      ("time-to-respond", "time_to_respond", "Time To Respond"),
     "sla_target":   ("sla-time-respond", "SLA Time Respond"),
     "sla_met":      ("sla-response-rate", "SLA Response Rate",
