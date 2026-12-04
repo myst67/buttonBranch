@@ -210,11 +210,6 @@ FIELD_MAP = {
     "timeToResolve": ("Time To Resolve", "time-to-resolve"),
     "slaRespondMinutes": ("SLA Time Respond", "sla-time-respond"),
     "slaResolveMinutes": ("SLA Time Resolve", "sla-time-resolve"),
-    # The clickable link back to the console. Needs a field on the
-    # application - a URL field renders it as a link, a text field shows
-    # the address - and ALERT_LINK_TEMPLATE decides what goes in it.
-    "alertLink": ("s1-alert-link", "S1 Alert Link", "alert-link",
-                  "Alert Link", "console-link", "Console Link"),
     "sevTag": ("Sev Tag", "sev-tag"),
     "rbpMax": ("rbp-max",),
     # MITRE ATT&CK, as the console's Raw Data tab shows it. Three shapes so a
@@ -1225,16 +1220,6 @@ if ONLY_ALERT_ID:
           .format(ONLY_ALERT_ID))
 
 API_URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console_url)
-
-#: A link straight to the alert in the console, for the analyst to click.
-#:
-#: {console} is s1_console_url with no trailing slash, {id} the alert id.
-#: Set to "" to write no link at all.
-#:
-#: Console versions differ on this path, and a link that 404s is worse
-#: than none - so check one. Open any alert in SentinelOne, copy the
-#: address bar, and make this match it with the id swapped for {id}.
-ALERT_LINK_TEMPLATE = "{console}/alerts/{id}"
 
 # Printed every run. A 404 here is almost always the URL rather than the
 # token, and the only way to tell is to see the one that was actually called -
@@ -2592,24 +2577,6 @@ def aware(value):
     return value.astimezone(timezone.utc)
 
 
-def alert_link(alert_id):
-    """The console address for this alert, or None.
-
-    None rather than a broken link when there is no id or no template:
-    an empty field says "no link", a link to nowhere wastes the click
-    and the analyst's trust in the next one.
-    """
-    if not alert_id or not ALERT_LINK_TEMPLATE:
-        return None
-    try:
-        return ALERT_LINK_TEMPLATE.format(console=console_url, id=alert_id)
-    except (KeyError, IndexError) as error:
-        say("ALERT_LINK_TEMPLATE {!r} could not be filled in ({}); no link "
-            "written. It takes {{console}} and {{id}} and nothing else."
-            .format(ALERT_LINK_TEMPLATE, error))
-        return None
-
-
 def duration(start, end):
     """end - start in DURATION_UNIT, or None if either end is missing.
 
@@ -2666,7 +2633,6 @@ def timings(node, flat):
                           if TIME_TO_RESPOND_FROM else None),
         # created -> resolved: the whole case, end to end
         "timeToResolve": duration(flat.get("createdAt"), resolved_at),
-        "alertLink": alert_link(flat.get("id")),
         "slaRespondMinutes": sla.get("respond"),
         "slaResolveMinutes": sla.get("resolve"),
         "sevTag": SEVERITY_TAGS.get(severity),
