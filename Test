@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "2026-12-04-g stop-reason"
+SCRIPT_VERSION = "2026-12-04-h call-fits-the-budget"
 print("SentinelOne sync, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -854,7 +854,17 @@ def _clamp_budget():
     # and neither had any bound but a count.
     global FETCH_BUDGET_SECONDS
     FETCH_BUDGET_SECONDS = max(2, TASK_DEADLINE // 2)
-    cap = max(3, int(TASK_DEADLINE // 3))
+    # A third of the DEADLINE was not enough, because what the write loop
+    # spends is the BUDGET, and placing one alert is two calls - a search
+    # for the record and a save of it. At a 30s deadline that was a 10s
+    # cap, so one alert could cost 20s, which is the whole 20s budget.
+    # The loop's "is there room for another" guard cannot help there: the
+    # overrun is inside a single alert, not between two.
+    #
+    # A third of the budget instead. Two calls then fit in two thirds of
+    # it, leaving the guard something to decide with.
+    cap = max(2, min(int(TASK_DEADLINE // 3),
+                     int((RUN_BUDGET_SECONDS or TASK_DEADLINE) // 3)))
     if SWIMLANE_TIMEOUT > cap or S1_TIMEOUT > cap:
         print("one HTTP call may take {}s, under the {}s deadline - a call "
               "allowed longer than the deadline cannot be reported on"
