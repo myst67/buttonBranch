@@ -798,15 +798,42 @@ MAX_WRITES_PER_RUN = 0
 #: budget has to be worked out again from the configured value rather
 #: than from whatever this first pass clamped it to.
 _RUN_BUDGET_CONFIGURED = RUN_BUDGET_SECONDS
+_SWIMLANE_TIMEOUT_CONFIGURED = SWIMLANE_TIMEOUT
+_S1_TIMEOUT_CONFIGURED = S1_TIMEOUT
 
 
 def _clamp_budget():
-    """Bring the writing budget under the hard deadline."""
-    global RUN_BUDGET_SECONDS
+    """Bring the writing budget, and every HTTP call, under the deadline."""
+    global RUN_BUDGET_SECONDS, SWIMLANE_TIMEOUT, S1_TIMEOUT
     RUN_BUDGET_SECONDS = _RUN_BUDGET_CONFIGURED
-    if TASK_DEADLINE and (not RUN_BUDGET_SECONDS
-                          or RUN_BUDGET_SECONDS >= TASK_DEADLINE - 5):
+    SWIMLANE_TIMEOUT = _SWIMLANE_TIMEOUT_CONFIGURED
+    S1_TIMEOUT = _S1_TIMEOUT_CONFIGURED
+    if not TASK_DEADLINE:
+        return
+    if (not RUN_BUDGET_SECONDS
+            or RUN_BUDGET_SECONDS >= TASK_DEADLINE - 5):
         RUN_BUDGET_SECONDS = max(5, TASK_DEADLINE - 10)
+
+    # And now the part that was missing, which is why no timeout in this
+    # whole exercise ever produced a report.
+    #
+    # The deadline runs main() on a thread and gives up waiting after
+    # TASK_DEADLINE seconds. Giving up waiting is not the same as
+    # stopping it: the thread is still inside requests, holding the task
+    # open, and the platform kills the lot before the report it printed
+    # reaches anybody. A deadline of 12 against a call allowed 15 could
+    # never win - and with max_pages at 10, a run could sit in hung calls
+    # for well over two minutes.
+    #
+    # So one call gets at most a third of the deadline. Two can fail and
+    # the run still has time to come back and say which.
+    cap = max(3, int(TASK_DEADLINE // 3))
+    if SWIMLANE_TIMEOUT > cap or S1_TIMEOUT > cap:
+        print("one HTTP call may take {}s, under the {}s deadline - a call "
+              "allowed longer than the deadline cannot be reported on"
+              .format(cap, TASK_DEADLINE))
+    SWIMLANE_TIMEOUT = min(SWIMLANE_TIMEOUT, cap)
+    S1_TIMEOUT = min(S1_TIMEOUT, cap)
 
 
 _clamp_budget()
