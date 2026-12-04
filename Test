@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "2026-12-04-j count-what-gets-placed"
+SCRIPT_VERSION = "2026-12-04-k never-read-the-whole-app"
 print("SentinelOne sync, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -874,6 +874,12 @@ def _clamp_budget():
 
 
 _clamp_budget()
+
+#: How many alerts the write loop has placed, for the deadline to report.
+#: Zero means it never got into the loop at all - which is a different
+#: fault from a loop that is running slowly, and the two were
+#: indistinguishable in every timeout so far.
+PLACED_SO_FAR = [0]
 
 #: Where the backfill had got to, for the deadline to report if it fires
 #: anyway. The slice loop runs on the worker thread and the deadline on
@@ -4509,12 +4515,21 @@ def main():
                     placeable += 1
             except Exception:
                 placeable += 1
-        if placeable != len(alerts):
-            say("{} of {} alert(s) will be placed; the rest are excluded"
-                .format(placeable, len(alerts)))
-        wanted = ("bulk" if (not slice_minutes
-                             and placeable >= BULK_MIN_ALERTS)
-                  else "each")
+        print("{} of {} alert(s) to place; the rest are excluded"
+              .format(placeable, len(alerts)))
+        # "auto" never chooses bulk any more.
+        #
+        # The bulk read asks for every record on the application in one
+        # call, and nothing inside it can stop that call once it has
+        # started - the time guard sits in the loop over the result, and
+        # the loop begins only when the call returns. On a large
+        # application it does not return inside a run.
+        #
+        # An optimisation that can take the whole run and cannot be
+        # interrupted does not belong on an automatic path. existing_check
+        # = bulk asks for it deliberately, for an application small enough
+        # that reading it whole is quick.
+        wanted = "each"
     else:
         wanted = EXISTING_CHECK
     if wanted == "bulk":
@@ -4607,6 +4622,7 @@ def main():
                     flat.get("id"), type(error).__name__, error))
             slowest_alert[0] = max(slowest_alert[0], time.time() - at)
             placed[0] += 1
+            PLACED_SO_FAR[0] = placed[0]
         return nonlocal_seen, True
 
     resume_at = None
@@ -4959,6 +4975,7 @@ def run_with_deadline():
             pass
         return {"mode": "sync", "ok": False, "timed_out": True,
                 "stuck_at": NOW_DOING[0], "seconds": TASK_DEADLINE,
+                "alerts_placed_before_the_deadline": PLACED_SO_FAR[0],
                 "resume_from": (RESUME_AT[0].strftime("%Y-%m-%d %H:%M")
                                 if RESUME_AT[0] else None),
                 "stages": {label: round(seconds, 1)
