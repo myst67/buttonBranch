@@ -86,7 +86,19 @@ STARTED = time.time()
 #:
 #: The outputs are published first either way, so the result is on the
 #: record's task history whichever path it takes.
-RAISE_ON_REFUSAL = True
+#: False, now that s1-action-error carries the reason.
+#:
+#: Raising was the only way to put a refusal in front of the analyst
+#: before this field existed. It has a cost that was never obvious: the
+#: task ends as failed, and a failed task is not reliably trusted to
+#: keep the record change the script made just before it threw - which
+#: is the write that says why. The toast would be red and the field
+#: would be empty, and that is exactly what kept happening.
+#:
+#: So the field is the channel. A refused press finishes as a task that
+#: succeeded, wrote nothing to the case except the reason, and says so
+#: on the case where the analyst is already looking.
+RAISE_ON_REFUSAL = False
 
 #: Give up after this many seconds and report, rather than hanging.
 #:
