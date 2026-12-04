@@ -243,6 +243,7 @@ KNOWN_INPUTS = {
     "start_time", "end_time", "lookback_minutes", "lookback_hours",
     "group_by", "exclude_severities", "top", "page_size", "max_pages",
     "task_seconds", "created_field", "record_margin_hours",
+    "exclude_groups",
 }
 
 
@@ -336,6 +337,19 @@ if unknown:
                 ", ".join(sorted(GROUPABLE))))
 if not group_by:
     group_by = ["severity"]
+
+#: The same two rules the poll applies, because a count of what the
+#: console has is only comparable with Swimlane if it counts the alerts
+#: that were meant to get there.
+#:
+#: Without these, every SafeBreach alert and every CRITICAL one would
+#: show up as a record Swimlane is missing - a difference that is really
+#: the filter working.
+EXCLUDE_GROUPS = {g.strip().lower() for g in
+                  str(_input("exclude_groups", "safebreach") or "").split(",")
+                  if g.strip()}
+SEVERITY_AS = {"critical": "high"}
+NO_GROUP_NAME = [0]
 
 excluded = {piece.strip().lower()
             for piece in str(_input("exclude_severities",
@@ -583,10 +597,37 @@ def value_for(node, wanted):
     return "(none)"
 
 
+def group_name_of(node):
+    """The alert's scope group, wherever this console keeps it."""
+    for block in (node.get("detectionTime"), node.get("realTime")):
+        if not isinstance(block, dict):
+            continue
+        scope = block.get("scope")
+        if isinstance(scope, dict):
+            name = scope.get("groupName")
+            if not name and isinstance(scope.get("group"), dict):
+                name = scope["group"].get("name")
+            if name:
+                return str(name)
+    meta = node.get("s1_detection_metadata")
+    if isinstance(meta, dict) and meta.get("group_name"):
+        return str(meta["group_name"])
+    return ""
+
+
 def excluded_reason(node):
     severity = str(node.get("severity") or "").strip().lower()
     if severity in excluded:
         return "severity {}".format(node.get("severity"))
+    # The same exclusion the poll applies, or this side counts alerts
+    # that were never meant to reach Swimlane and reports the difference
+    # as missing records.
+    group = group_name_of(node).strip().lower()
+    if group:
+        if any(bad in group for bad in EXCLUDE_GROUPS):
+            return "group {}".format(group_name_of(node))
+    elif EXCLUDE_GROUPS:
+        NO_GROUP_NAME[0] += 1
     return None
 
 
@@ -938,6 +979,11 @@ def main():
 
     # ---- 3. The two side by side ---------------------------------------
     rule("3. THE DIFFERENCE")
+    if SEVERITY_AS:
+        print("  ({} on the console counts as {} here, because that is what "
+              "the sync writes)".format(
+                  ", ".join(sorted(SEVERITY_AS)),
+                  ", ".join(sorted(set(SEVERITY_AS.values())))))
     if INCOMPLETE:
         # Said before the numbers, not after, because a difference from a
         # truncated read is not a small error - it is a gap that does not
@@ -954,7 +1000,15 @@ def main():
     # came, every row showed a false difference in both directions and the
     # totals agreeing was the only clue that nothing was wrong.
     def fold(key):
-        return tuple(str(part).strip().lower() for part in key)
+        # Lowercased, and renamed the way the sync renames on the way in.
+        # Sections 1 and 2 stay literal - the console says CRITICAL and
+        # the application says High, and both are true - but comparing
+        # them unrenamed would show every critical alert as missing.
+        out = []
+        for part in key:
+            text = str(part).strip().lower()
+            out.append(SEVERITY_AS.get(text, text))
+        return tuple(out)
 
     left, right, labels = {}, {}, {}
     for key, count in tally.items():
