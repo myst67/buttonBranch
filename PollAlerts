@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-04-a"
+SCRIPT_VERSION = "poll 2026-12-04-b one-column-search"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -3333,6 +3333,43 @@ def key_field_problem(alerts):
 
 
 
+#: False once a narrowed search has been refused, so it is tried once
+#: and not once per alert.
+_COLUMNS_OK = [True]
+
+
+def exists(app, alert_id):
+    """Is this alert already on the application?
+
+    One row, one column. Without the narrowing a match hands back the
+    whole record - every field on the application, raw-data blob
+    included - which is why the first run of a poll was always fine and
+    every run after it timed out: the first matched nothing and so
+    downloaded nothing, and the second downloaded an entire Olin record
+    for each alert to learn one bit.
+
+    columns may want the field's key or its display name depending on
+    the build, and a refused column must not cost the alert. So it is
+    tried, and if the search objects the narrowing is dropped for the
+    rest of the run - slower, and still correct.
+    """
+    query = (KEY_FIELD, EQ, alert_id)
+    if _COLUMNS_OK[0]:
+        for column in (KEY_FIELD, KEY_NAMES.get(KEY_FIELD)):
+            if not column:
+                continue
+            try:
+                return bool(list(app.records.search(query, limit=1,
+                                                    columns=[column])))
+            except Exception as error:
+                say("narrowing the search to {!r} was refused ({})"
+                    .format(column, str(error)[:120]))
+        _COLUMNS_OK[0] = False
+        print("this Swimlane will not narrow a search to one column; "
+              "existence checks will read whole records and be slower")
+    return bool(list(app.records.search(query, limit=1)))
+
+
 def place(app, flat, field_names):
     """Create a record for this alert, or leave the one it has alone.
 
@@ -3346,7 +3383,18 @@ def place(app, flat, field_names):
     values = payload_for(flat, field_names)
     if not values:
         return "skipped"
-    if list(app.records.search((KEY_FIELD, EQ, alert_id))):
+    # limit and columns, and they are the difference between a poll that
+    # works and one that does not.
+    #
+    # Without them the search hands back whole records - every field on
+    # the application, raw-data blob included - and it does that only
+    # when it MATCHES. Which is why a first run was always fine and every
+    # run after it timed out: the first found nothing and returned
+    # nothing, and the second downloaded an entire Olin record for every
+    # alert in the window to learn one bit, "it is already here".
+    #
+    # One column of one record answers the same question.
+    if exists(app, alert_id):
         return "already stored"
     try:
         created = app.records.create(**values)
