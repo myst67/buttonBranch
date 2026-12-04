@@ -65,6 +65,19 @@ from swimlane.core.search import EQ
 #:
 #: Set it True to get the commentary back. It is how every problem in this
 #: script has been found so far, so it is switched off rather than deleted.
+#: Which build of this script the task is actually running.
+#:
+#: Printed before anything else, and first thing in the output. Several
+#: rounds of this work were spent on changes that could not have been
+#: reached, because nothing in a result said which version produced it -
+#: a task holds a COPY of this file, and a copy is only as new as the
+#: last time somebody pasted it in.
+#:
+#: If a run's output does not start with this line, the task is running
+#: an older copy and nothing changed here is in it.
+SCRIPT_VERSION = "2026-12-04 timeout-clamp"
+print("SentinelOne sync, build {}".format(SCRIPT_VERSION))
+
 VERBOSE = False
 
 
