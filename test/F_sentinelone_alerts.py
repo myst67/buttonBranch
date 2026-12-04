@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "2026-12-04-i reserve-the-worst-case"
+SCRIPT_VERSION = "2026-12-04-j count-what-gets-placed"
 print("SentinelOne sync, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -4493,8 +4493,27 @@ def main():
         # an alert is slower per alert and starts placing them at once,
         # and existing_check=bulk is there for an application small
         # enough to read whole.
+        # Counted AFTER exclusion, which is the count that matters.
+        #
+        # len(alerts) is every alert the console returned, and this
+        # console refuses the severity filter - so the INFO alerts it
+        # was asked to leave out come back anyway and are dropped on
+        # this side. A fifteen minute window of two real alerts and
+        # forty INFO ones counted as forty-two, chose bulk, and spent
+        # the whole run reading every record on the application to save
+        # two searches.
+        placeable = 0
+        for alert in alerts:
+            try:
+                if not excluded_reason(flatten(alert)):
+                    placeable += 1
+            except Exception:
+                placeable += 1
+        if placeable != len(alerts):
+            say("{} of {} alert(s) will be placed; the rest are excluded"
+                .format(placeable, len(alerts)))
         wanted = ("bulk" if (not slice_minutes
-                             and len(alerts) >= BULK_MIN_ALERTS)
+                             and placeable >= BULK_MIN_ALERTS)
                   else "each")
     else:
         wanted = EXISTING_CHECK
