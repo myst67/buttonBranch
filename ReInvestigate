@@ -178,6 +178,11 @@ FIELDS = {
     # that is a condition in the application builder - so it writes the
     # thing the condition reads, and the builder does the rest.
     "claim_status": ("s1-claim-status", "S1 Claim Status"),
+    # Why a press did not do what it looks like it should have. Written
+    # on every outcome - a refusal, an error, a deadline - and cleared
+    # the moment a press succeeds, so what is in it is always about the
+    # last press and never about one from last week.
+    "action_error": ("s1-action-error", "S1 Action Error"),
 }
 
 #: Where the alert id lives on the application, for finding a case when no
@@ -496,6 +501,12 @@ def main():
         return {"ok": False, "message": message}
 
     names = app_field_names(app)
+    # Kept where the error stamp below can reach them. It runs after the
+    # press has finished, by which point main() has returned and its
+    # locals are gone - and it has to run after, because a press can end
+    # in a refusal, an exception or a deadline and all three should say
+    # so on the record.
+    PRESSED[0], PRESSED[1] = record, names
 
     def field(key):
         for candidate in FIELDS[key]:
@@ -707,6 +718,52 @@ def main():
                 " - {}".format(reason) if reason else "")}
 
 
+#: The record this press is about, and its field names, once main() has
+#: resolved them. A list because stamp_action_error() runs outside main().
+PRESSED = [None, set()]
+
+
+def stamp_action_error(result):
+    """Put the reason on the record, or clear it if the press worked.
+
+    The analyst sees a red toast saying the task failed and nothing else;
+    the reason is in the task's outputs, which is not where anybody
+    working a case is looking. This puts it on the case.
+
+    Everything here is guarded. A press that worked must not be reported
+    as failed because the stamp could not be written, and a press that
+    failed has already said why in the outputs - so the worst this can do
+    is nothing.
+    """
+    record, names = PRESSED
+    if record is None:
+        return                          # never got as far as a record
+    field = None
+    for candidate in FIELDS["action_error"]:
+        if candidate in names:
+            field = candidate
+            break
+    if field is None:
+        return                          # the application has no such field
+    if result.get("ok"):
+        text = ""                       # cleared: this press worked
+    else:
+        text = "{}: {}".format(THIS_BUTTON,
+                               result.get("message") or "refused")
+        where = result.get("failed_at") or result.get("stuck_at")
+        if where:
+            text = "{} (at the step {!r})".format(text, where)
+        text = text[:900]
+    try:
+        if record[field] == text:
+            return                      # already says this; no write needed
+        record[field] = text
+        record.save()
+        print("  {} <- {!r}".format(field, text))
+    except Exception as error:
+        print("  could not write {}: {}".format(field, str(error)[:140]))
+
+
 def run_with_deadline():
     """main(), but it always comes back."""
     import threading
@@ -742,6 +799,7 @@ def run_with_deadline():
 
 
 result = run_with_deadline()
+stamp_action_error(result)
 try:
     sw_outputs
 except NameError:
