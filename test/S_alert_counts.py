@@ -162,7 +162,8 @@ SWIMLANE_FIELDS = {
 #: console's createdAt - which is the field the console side windows on.
 #: Comparing against Detection Time or Opened Time would be two different
 #: questions with one answer.
-SWIMLANE_CREATED = ("Created At", "created-at", "createdAt")
+SWIMLANE_CREATED = ("Created At", "created-at", "createdAt",
+                    "opened-time", "Opened Time")
 
 #: The field holding the SentinelOne alert id, so the two sides can be
 #: compared alert by alert and not just counted. Without it the report can
@@ -241,7 +242,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name",
     "start_time", "end_time", "lookback_minutes", "lookback_hours",
     "group_by", "exclude_severities", "top", "page_size", "max_pages",
-    "task_seconds",
+    "task_seconds", "created_field",
 }
 
 
@@ -346,6 +347,20 @@ top = int(_input("top", 0))
 #: deadline above that limit reports nothing at all - which is how the
 #: sync spent a day saying only "Timeout Error".
 TASK_DEADLINE = int(_input("task_seconds", TASK_DEADLINE) or TASK_DEADLINE)
+
+#: Which field on the application holds the alert's own creation time.
+#:
+#: Named from the task when it matters, because the default cannot be
+#: told apart from here. An application can carry a field called
+#: "Created At" that the sync fills with the console's createdAt, and
+#: Swimlane has a built-in field of its own with that name holding when
+#: the RECORD was written. Those are different instants - minutes apart
+#: for a poll, days apart for a backfill - and a comparison against the
+#: wrong one reports a gap that is really a clock difference.
+#:
+#: opened-time is the unambiguous one: FIELD_MAP["openedTime"] in the
+#: sync fills it from the console's createdAt and nothing else writes it.
+CREATED_FIELD = str(_input("created_field", "") or "").strip()
 
 #: One call gets a third of it, so two can fail and the run still has
 #: time to come back and say which.
@@ -653,6 +668,19 @@ def swimlane_counts():
                           .format(group, ", ".join(
                               repr(c) for c in SWIMLANE_FIELDS.get(group, ()))))
         wanted[group] = field
+
+    if CREATED_FIELD:
+        if CREATED_FIELD not in names:
+            raise ValueError(
+                "created_field {!r} is not a field on {!r}. The window is "
+                "compared against it, so a name that does not exist would "
+                "silently compare against nothing."
+                .format(CREATED_FIELD, app_name))
+        created = CREATED_FIELD
+    print("  windowing Swimlane on {!r}. If that is the record's own "
+          "creation time rather than the alert's, the comparison is "
+          "against the wrong clock - pass created_field=opened-time."
+          .format(created))
 
     alert_id = pick(SWIMLANE_ALERT_ID, names)
     columns = sorted({created} | set(wanted.values())
