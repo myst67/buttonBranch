@@ -1126,7 +1126,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name", "alert_id",
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "slice_minutes", "resume_from", "page_size", "max_pages",
-    "task_seconds",
+    "task_seconds", "stop_after",
 }
 
 
@@ -1294,6 +1294,35 @@ if _explicit_start:
 #: rather than jump: a deadline this script owns ends the run cleanly and
 #: says where it got to.
 TASK_DEADLINE = whole("task_seconds", TASK_DEADLINE)
+
+#: Stop the run after a named stage and come back at once.
+#:
+#: For when the platform kills the task and keeps the output, which is
+#: every timeout in this work so far: no stage timings, no stuck_at, no
+#: stdout, just the words Timeout Error. Nothing can be read out of a
+#: run that reports nothing - but whether it finished at all is still
+#: one bit of information, and that is enough to find the slow stage by
+#: halving.
+#:
+#: Run it with each of these in turn. The first one that times out is
+#: the stage that is slow, because every stage before it finished:
+#:
+#:     connect   open the Swimlane session and stop
+#:     app       also fetch the application
+#:     query     also settle the GraphQL query
+#:     fetch     also fetch the alerts from the console
+#:     fields    also read the application's field definitions
+#:
+#: Empty runs the whole thing, as always.
+STOP_AFTER = str(_input("stop_after", "") or "").strip().lower()
+_STOP_POINTS = ("connect", "app", "query", "fetch", "fields")
+if STOP_AFTER and STOP_AFTER not in _STOP_POINTS:
+    print("stop_after {!r} is not one of {} - running the whole thing"
+          .format(STOP_AFTER, ", ".join(_STOP_POINTS)))
+    STOP_AFTER = ""
+if STOP_AFTER:
+    print("stop_after {!r}: the run stops once that stage is done"
+          .format(STOP_AFTER))
 _clamp_budget()
 
 slice_minutes = whole("slice_minutes", SLICE_MINUTES)
@@ -4289,13 +4318,21 @@ def main():
                         default_timeout=SWIMLANE_TIMEOUT,
                         verify_server_version=False,
                         retry=False)
+    if STOP_AFTER == "connect":
+        return _stopped_after("connect", mark)
     mark = step("fetching the application", mark)
     app = swimlane.apps.get(name=app_name)
 
+    if STOP_AFTER == "app":
+        return _stopped_after("app", mark)
     mark = step("building the query", mark)
     QUERY = resolve_query()
+    if STOP_AFTER == "query":
+        return _stopped_after("query", mark)
     mark = step("fetching alerts", mark)
     alerts = [] if slice_minutes else fetch_alerts()
+    if STOP_AFTER == "fetch":
+        return _stopped_after("fetch", mark, len(alerts))
     mark = step("reading the field definitions", mark)
 
     if DISCOVERY:
@@ -4324,6 +4361,8 @@ def main():
                 "will be written as text"))
     say("fields Swimlane calculates: {}"
         .format(", ".join(sorted(CALCULATED_FIELDS)) or "none found"))
+    if STOP_AFTER == "fields":
+        return _stopped_after("fields", mark, len(alerts))
     mark = step("writing records", mark)
     say("number fields on this application: {}"
         .format(", ".join(sorted(NUMERIC_FIELDS)) or "none found"))
@@ -4686,6 +4725,18 @@ def publish(result):
         say("could not publish outputs ({}); the run itself succeeded"
               .format(error))
     return result
+
+
+def _stopped_after(stage, mark, seen=None):
+    """Come back now, having done everything up to and including stage."""
+    step("", mark)
+    print("stopped after {!r}, as asked. Everything up to here finished."
+          .format(stage))
+    return {"mode": "sync", "ok": True, "stopped_after": stage,
+            "alerts_seen": seen,
+            "stages": {label: round(seconds, 1)
+                       for label, seconds in STAGES},
+            "message": "stopped after {}".format(stage)}
 
 
 def run_with_deadline():
