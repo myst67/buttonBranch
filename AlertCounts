@@ -63,7 +63,16 @@ S1_TIMEOUT = 15
 #: Swimlane kills a task that overruns and a killed task returns nothing -
 #: no table, no counts, no reason. Stopping first means a partial answer
 #: and a line saying it is partial, which beats silence.
-TASK_DEADLINE = 45
+TASK_DEADLINE = 30
+
+#: A read that could not finish must not be counted as if it had.
+#:
+#: This is a counting script, and a count read halfway is not a smaller
+#: count - it is a wrong one. Every number here comes out of the two
+#: reads below, so if either is cut short the difference it produces is
+#: fiction. INCOMPLETE records that, and the report says so instead of
+#: showing a gap that is really a truncation.
+INCOMPLETE = []
 
 #: Alert fields that can be grouped on, and where each is read from.
 #:
@@ -232,6 +241,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name",
     "start_time", "end_time", "lookback_minutes", "lookback_hours",
     "group_by", "exclude_severities", "top", "page_size", "max_pages",
+    "task_seconds",
 }
 
 
@@ -331,6 +341,21 @@ excluded = {piece.strip().lower()
                                     "info,informational")).split(",")
             if piece.strip()}
 top = int(_input("top", 0))
+#: Seconds this run may take, from the task. The platform kills a task
+#: at a limit of its own and keeps the output when it does, so a
+#: deadline above that limit reports nothing at all - which is how the
+#: sync spent a day saying only "Timeout Error".
+TASK_DEADLINE = int(_input("task_seconds", TASK_DEADLINE) or TASK_DEADLINE)
+
+#: One call gets a third of it, so two can fail and the run still has
+#: time to come back and say which.
+S1_TIMEOUT = max(2, min(S1_TIMEOUT, TASK_DEADLINE // 3))
+
+#: And all the reading together gets half, because a page count is not a
+#: time bound: fifty pages at the call cap is longer than the task is
+#: allowed, and nothing inside a page walk stops it.
+READ_BUDGET_SECONDS = max(2, TASK_DEADLINE // 2)
+
 page_size = min(int(_input("page_size", 1000)), 1000)
 max_pages = int(_input("max_pages", 30))
 
@@ -632,8 +657,22 @@ def swimlane_counts():
     alert_id = pick(SWIMLANE_ALERT_ID, names)
     columns = sorted({created} | set(wanted.values())
                      | ({alert_id} if alert_id else set()))
+    def read_bounded(search):
+        """Pages, until the budget runs out - and it says if it did."""
+        got, began = [], time.time()
+        for record in search:
+            if time.time() - began > READ_BUDGET_SECONDS:
+                INCOMPLETE.append(
+                    "the Swimlane read stopped after {}s with {} record(s); "
+                    "there are more. Narrow the window."
+                    .format(READ_BUDGET_SECONDS, len(got)))
+                print("  " + INCOMPLETE[-1])
+                break
+            got.append(record)
+        return got
+
     try:
-        records = list(app.records.search(
+        records = read_bounded(app.records.search(
             (created, GTE, start_time), (created, LTE, end_time),
             limit=SWIMLANE_MAX_RECORDS, page_size=1000, columns=columns))
         filtered_here = False
@@ -642,7 +681,7 @@ def swimlane_counts():
         # the column and compare here. Slower, and capped, but an answer.
         print("  (the application would not filter on {} - {}; reading and "
               "comparing here instead)".format(created, str(error)[:90]))
-        records = list(app.records.search(
+        records = read_bounded(app.records.search(
             limit=SWIMLANE_MAX_RECORDS, page_size=1000, columns=columns))
         filtered_here = True
 
@@ -771,6 +810,10 @@ def main():
         print("nothing to count in this window.")
 
     result = {
+        # Present and non-empty means the numbers below are not a
+        # reconciliation. Checked first by anything reading this.
+        "incomplete": list(INCOMPLETE),
+        "trustworthy": not INCOMPLETE,
         "window_start": start_time.isoformat(timespec="seconds"),
         "window_end": end_time.isoformat(timespec="seconds"),
         "grouped_by": group_by,
@@ -833,6 +876,17 @@ def main():
 
     # ---- 3. The two side by side ---------------------------------------
     rule("3. THE DIFFERENCE")
+    if INCOMPLETE:
+        # Said before the numbers, not after, because a difference from a
+        # truncated read is not a small error - it is a gap that does not
+        # exist, and this is the section somebody acts on.
+        print("")
+        for line in INCOMPLETE:
+            print("  !! {}".format(line))
+        print("  !! so the rows below are NOT a reconciliation. Every")
+        print("     missing-from-Swimlane figure is inflated by whatever")
+        print("     was not read. Narrow the window and run it again.")
+        print("")
     # Folded, because the two systems spell the same thing differently -
     # the console says LOW and the application says Low. Compared as they
     # came, every row showed a false difference in both directions and the
