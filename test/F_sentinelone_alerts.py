@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "2026-12-04-h call-fits-the-budget"
+SCRIPT_VERSION = "2026-12-04-i reserve-the-worst-case"
 print("SentinelOne sync, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -4539,9 +4539,20 @@ def main():
         left = RUN_BUDGET_SECONDS - (time.time() - started)
         if not for_another:
             return left <= 0
-        # What the next one will cost: what the slowest so far cost, or
-        # a call's worth before anything has been timed.
-        return left < (slowest_alert[0] or SWIMLANE_TIMEOUT)
+        # What the next one COULD cost, not what the last ones did.
+        #
+        # Reserving the slowest so far is optimistic in the one case that
+        # matters: a run whose alerts have all been fast keeps a small
+        # reserve, starts another with half a second left, and that one
+        # hangs for a full search and save. Past speed does not bound the
+        # next call - only the call cap does.
+        #
+        # So the worst an alert can take: two calls, a search for the
+        # record and a save of it. The loop then always ends inside the
+        # budget, and the run inside the deadline, however the console
+        # behaves on any one alert.
+        worst = max(slowest_alert[0], 2 * SWIMLANE_TIMEOUT)
+        return left < worst
 
     def out_of_writes():
         written = counts["created"] + counts["updated"] + counts["filled"]
