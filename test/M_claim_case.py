@@ -246,12 +246,17 @@ DECIMALS = 2
 
 UNIT = "minutes"
 
-#: Write the SLA target field, or leave it alone.
+#: Overwrite an SLA target that is already set.
 #:
-#: The target is a static figure per severity and this application already
-#: carries it, so the press does not overwrite it. The measurement and
-#: whether it was met are still worked out from the table below and
-#: written, because those are what the press establishes.
+#: False, and that is not the same as never writing it. A blank target is
+#: filled whatever this says - the widget needs one to draw a bar against,
+#: and a case the sync did not create has none. This only decides what
+#: happens to a target that is already there, and leaving it is right: a
+#: figure somebody set deliberately is not a press's to revise.
+#:
+#: The measurement and whether it was met are worked out from the table
+#: below and written every time, because those are what the press
+#: establishes.
 WRITE_SLA_TARGET = False
 
 #: severity -> minutes allowed to respond. Keep in step with the sync
@@ -736,10 +741,24 @@ def main():
     if minutes is not None:
         writing["respond"] = minutes
     if target is not None:
-        if WRITE_SLA_TARGET:
+        # Filled when it is empty, left alone when it is not.
+        #
+        # The old rule was never to write it, on the grounds that the
+        # application already carries the figure. It carries sla-time-
+        # respond and it does not carry sla-time-resolve, so one SLA
+        # widget had a target to draw against and the other said "of null
+        # Hour" and drew nothing. A case the sync did not create - a
+        # Manual Alert - has neither.
+        #
+        # Never overwriting is still right: a target somebody set
+        # deliberately is not this press's to revise. WRITE_SLA_TARGET
+        # True forces it anyway.
+        current = read("sla_target")
+        if WRITE_SLA_TARGET or current in (None, "", []):
             writing["sla_target"] = target
         else:
-            print("SLA target left as it is (WRITE_SLA_TARGET is False)")
+            print("SLA target is already {!r}; left as it is"
+                  .format(current))
         if met is not None:
             writing["sla_met"] = "Yes" if met else "No"
             writing["sla_over"] = over
