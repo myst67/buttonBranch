@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-04-b one-column-search"
+SCRIPT_VERSION = "poll 2026-12-04-c groups-and-severity"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -312,6 +312,21 @@ EXCLUDE_SEVERITIES = {"info", "informational"}
 #: Statuses to drop, same treatment. Empty by default.
 EXCLUDE_STATUSES = set()
 
+#: Scope groups whose alerts are not wanted in Swimlane at all.
+#:
+#: Matched as a substring of the alert's group name, lowercased, so
+#: "safebreach" catches z_SafeBreach without anyone having to spell the
+#: prefix. SafeBreach is simulated attack traffic: real alerts about
+#: things that were never real, and a case queue is the wrong place
+#: for them.
+#:
+#: The exclude_groups input replaces this list; blank keeps it.
+EXCLUDE_GROUPS = {"safebreach"}
+
+#: Alerts seen with no group name at all, counted so an exclusion that
+#: matches nothing can be told from one with nothing to match on.
+NO_GROUP_NAME = [0]
+
 #: Print the first response body exactly as SentinelOne sent it, before any
 #: parsing or flattening. This is the only view that shows what the API really
 #: returned rather than what this script made of it.
@@ -341,6 +356,18 @@ SLA_MINUTES = {
 #: no error, no value. So these must match the dropdown's entries exactly,
 #: including their casing. The ones below mirror what the field displays;
 #: change them if your options are named differently.
+#: Severities renamed on the way in, before anything reads them.
+#:
+#: Applied once in flatten, so the tag, the dropdown, the weight, the SLA
+#: and the exclusions all agree. Renaming it later in one place and not
+#: the others is how a record ends up saying High in one field and
+#: Critical in another.
+#:
+#: Two things follow from critical -> HIGH and both are intended: the SLA
+#: is the High one, and the count script folds the same way so the
+#: comparison stays like for like.
+SEVERITY_AS = {"critical": "HIGH"}
+
 SEVERITY_TAGS = {
     "critical": "Critical", "high": "High", "medium": "Medium",
     "low": "Low", "info": "Info",
@@ -1079,6 +1106,15 @@ STATIC_QUERY_FIELDS = """
   assignee { userId fullName email }
 """
 
+#: The account/group/site scope, asked for separately because it is a
+#: guess at this console's schema and a wrong field name makes the whole
+#: query fail. Tried once; if the console refuses it the query is rebuilt
+#: without it and the group filter below simply has nothing to match on,
+#: which it says rather than silently passing everything.
+STATIC_QUERY_SCOPE = """
+  detectionTime { scope { accountId accountName groupId groupName siteId siteName } }
+"""
+
 #: Status codes worth calling again. 429 is the rate limit; the 5xx entries are
 #: transient. A 4xx other than 429 will fail again identically.
 RETRY_ON = {429, 500, 502, 503, 504}
@@ -1155,6 +1191,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name", "alert_id",
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "page_size", "max_pages", "task_seconds",
+    "exclude_groups",
 }
 
 
@@ -1258,6 +1295,13 @@ else:
 #: poll's answer to both is simply "no".
 slice_minutes = 0
 resume_from = None
+
+#: The task may name the groups to drop, replacing the list above.
+_groups = str(_input("exclude_groups", "") or "").strip()
+if _groups:
+    EXCLUDE_GROUPS = {g.strip().lower() for g in _groups.split(",") if g.strip()}
+print("dropping alerts whose group name contains: {}"
+      .format(", ".join(sorted(EXCLUDE_GROUPS)) or "nothing"))
 
 page_size = min(whole("page_size", 100), 1000)
 max_pages = whole("max_pages", 10)
@@ -2047,6 +2091,11 @@ def flatten(node):
         "availableActionIds", "aiInvestigationStatus", "primaryIndicatorType",
         "uid")}
 
+    # Renamed here and nowhere else, so every field downstream agrees.
+    _sev = str(flat.get("severity") or "").strip().lower()
+    if _sev in SEVERITY_AS:
+        flat["severity"] = SEVERITY_AS[_sev]
+
     # The uid, which is what the External ID field is for. The unified alert
     # carries externalId and it is often null; the raw OCSF record carries a
     # uid on the record itself and again under finding_info. All three are
@@ -2360,6 +2409,11 @@ def excluded_reason(flat):
     status = str(flat.get("status") or "").strip().lower()
     if status in {s.lower() for s in EXCLUDE_STATUSES}:
         return "status {}".format(flat.get("status"))
+    group = str(flat.get("groupName") or "").strip().lower()
+    if not group:
+        NO_GROUP_NAME[0] += 1
+    elif any(bad in group for bad in EXCLUDE_GROUPS):
+        return "group {}".format(flat.get("groupName"))
     return None
 
 
@@ -3424,10 +3478,23 @@ def main():
 
     mark = step("building the query", mark)
     global QUERY
-    QUERY = build_query(STATIC_QUERY_FIELDS)
+    QUERY = build_query(STATIC_QUERY_FIELDS + STATIC_QUERY_SCOPE)
 
     mark = step("fetching alerts", mark)
-    alerts = fetch_alerts()
+    try:
+        alerts = fetch_alerts()
+    except RuntimeError as error:
+        # The scope block is a guess at this console's schema. If it is
+        # refused the alerts still matter more than the group filter, so
+        # the query is rebuilt without it and the filter is told to stop
+        # claiming it works.
+        if not any(word in str(error).lower() for word in UNDEFINED_FIELD):
+            raise
+        print("this console does not have the scope fields ({}); fetching "
+              "without them. Group names will be empty, so no alert can be "
+              "excluded by group.".format(str(error)[:120]))
+        QUERY = build_query(STATIC_QUERY_FIELDS)
+        alerts = fetch_alerts()
 
     mark = step("reading the field definitions", mark)
     global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS, LOOSE_NAMES
@@ -3483,6 +3550,10 @@ def main():
     step("", mark)
     for line in failures[:20]:
         print("FAILED {}".format(line))
+    if EXCLUDE_GROUPS and NO_GROUP_NAME[0]:
+        print("{} of {} alert(s) carried no group name, so the group "
+              "exclusion could not apply to them"
+              .format(NO_GROUP_NAME[0], len(alerts)))
     print("{} alert(s): {} created, {} already stored, {} excluded, "
           "{} skipped, {} failed".format(
               len(alerts), counts["created"], counts["already stored"],
