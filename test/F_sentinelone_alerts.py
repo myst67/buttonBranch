@@ -4103,7 +4103,27 @@ def load_known_ids(app):
 
     ids = set()
     seen = 0
+    began = time.time()
     for record in found:
+        # An optimisation that cannot afford itself is not one.
+        #
+        # This reads every record on the application - a page of a
+        # thousand per call - to save a search per alert. On a small
+        # application that is a good trade. On Olin Case Management it
+        # spent a whole thirty second run and never reached the first
+        # slice, which is why the backfill reported "writing records"
+        # with no boundary to resume from: it had not started one.
+        #
+        # So it gets the same share as the rest of the fetching, and
+        # hands back None when it runs out. None means ask per alert:
+        # slower per alert, but it starts placing them immediately
+        # instead of spending the run getting ready to.
+        if time.time() - began > FETCH_BUDGET_SECONDS:
+            print("reading the stored ids has taken more than {}s and is "
+                  "not finished ({} so far); asking per alert instead. "
+                  "This application is too large to read in one go."
+                  .format(FETCH_BUDGET_SECONDS, seen))
+            return None
         seen += 1
         if seen > BULK_MAX_RECORDS:
             # Incomplete, and an incomplete set is worse than none: an
