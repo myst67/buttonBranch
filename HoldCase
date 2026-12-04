@@ -152,10 +152,18 @@ FIELDS = {
                      "hold-notes", "Hold Notes"),
     # Two different fields holding two different things: the Users/Groups
     # field takes the user, the text field takes their email address.
-    "assigned_user": ("usergroups", "Usergroups", "User Groups",
-                      "Assigned To - User/Groups", "assigned-to",
-                      "assigned_to", "assigned-to-user-groups",
-                      "Assigned To"),
+    # The key first, then the spellings its display name might take.
+    #
+    # What is NOT here any more: "assigned-to", "assigned_to" and
+    # "Assigned To". field() returns the first candidate that EXISTS, and
+    # on this application those three name the TEXT field that holds the
+    # address - a different field holding a different thing. Handed a
+    # Swimlane user, a text field keeps nothing and says nothing, which
+    # is the same failure Claim Status caused by answering for
+    # s1-claim-status.
+    "assigned_user": ("assigned-to--usergroups",
+                      "Assigned To - User/Groups", "User/Groups",
+                      "Usergroups", "User Groups"),
     "assigned_to":  ("na.offense-assigned-to", "Offense Assigned To"),
     # The s1- fields only, and deliberately no fallbacks.
     #
