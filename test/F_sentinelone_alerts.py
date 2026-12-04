@@ -4319,10 +4319,16 @@ def upsert(app, flat, field_names):
         stored_already = str(alert_id) in KNOWN_IDS
         if stored_already and not UPDATE_EXISTING:
             return "already stored"
-        existing = (list(app.records.search((KEY_FIELD, EQ, alert_id)))
+        existing = (list(app.records.search((KEY_FIELD, EQ, alert_id),
+                                            limit=1))
                     if stored_already else [])
     else:
-        existing = list(app.records.search((KEY_FIELD, EQ, alert_id)))
+        # limit=1: the question is whether a record exists, and without
+        # it the search keeps reading pages after the answer is known.
+        # Columns are not narrowed here because the update path below
+        # reads the record it finds.
+        existing = list(app.records.search((KEY_FIELD, EQ, alert_id),
+                                           limit=1))
 
     if not existing:
         # Remembered now rather than after the create, so the same alert
