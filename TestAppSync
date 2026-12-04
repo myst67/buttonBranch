@@ -75,7 +75,11 @@ from swimlane.core.search import EQ
 #:
 #: If a run's output does not start with this line, the task is running
 #: an older copy and nothing changed here is in it.
-SCRIPT_VERSION = "2026-12-04 timeout-clamp"
+#:
+#: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
+#: and said "timeout-clamp" for all of them, so the one thing it
+#: exists to answer - is this the new code? - it could not answer.
+SCRIPT_VERSION = "2026-12-04-e bulk-id-fallback"
 print("SentinelOne sync, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
