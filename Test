@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "2026-12-04-f backfill-asks-per-alert"
+SCRIPT_VERSION = "2026-12-04-g stop-reason"
 print("SentinelOne sync, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -4613,9 +4613,9 @@ def main():
                 break
             if out_of_time() or out_of_writes():
                 resume_at = edge
-                stopped = ("{} seconds".format(RUN_BUDGET_SECONDS)
-                           if out_of_time()
-                           else "{} writes".format(MAX_WRITES_PER_RUN))
+                stopped = ("{} writes".format(MAX_WRITES_PER_RUN)
+                           if out_of_writes()
+                           else "{} seconds".format(RUN_BUDGET_SECONDS))
                 break
             start_time = edge
             end_time = min(edge + width, whole_end)
@@ -4643,9 +4643,9 @@ def main():
                 # where to resume: the alerts already stored come back
                 # "already stored" and cost nothing.
                 resume_at = start_time
-                stopped = ("{} seconds".format(RUN_BUDGET_SECONDS)
-                           if out_of_time()
-                           else "{} writes".format(MAX_WRITES_PER_RUN))
+                stopped = ("{} writes".format(MAX_WRITES_PER_RUN)
+                           if out_of_writes()
+                           else "{} seconds".format(RUN_BUDGET_SECONDS))
                 break
             edge = end_time
             RESUME_AT[0] = edge
@@ -4655,9 +4655,9 @@ def main():
     else:
         seen, finished = store(alerts)
         if not finished:
-            stopped = ("{} seconds".format(RUN_BUDGET_SECONDS)
-                       if out_of_time()
-                       else "{} writes".format(MAX_WRITES_PER_RUN))
+            stopped = ("{} writes".format(MAX_WRITES_PER_RUN)
+                       if out_of_writes()
+                       else "{} seconds".format(RUN_BUDGET_SECONDS))
 
     # Whatever is still queued goes now, however the loop ended.
     flush_pending(app, counts, failures)
