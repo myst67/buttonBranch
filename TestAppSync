@@ -524,7 +524,23 @@ DETECT_RESPONSE_ON_SYNC = True
 #:
 #: Either way a record is still created for an alert that has none, and the
 #: match is on Alert ID, so nothing is fetched twice and nothing duplicates.
-UPDATE_EXISTING = True
+#:
+#: False, and set so deliberately. The console does not revise an alert
+#: after it raises it - the fields it sends on the thirtieth pull are the
+#: fields it sent on the first - so refreshing a record cannot bring
+#: anything new, and can only put the original values back over whatever
+#: has happened to the case since. On a two minute schedule that is thirty
+#: chances an hour to undo an analyst's work, in exchange for nothing.
+#:
+#: What this gives up: an alert whose status or verdict really does move
+#: on the console will not follow here. If that starts to matter, the
+#: answer is to refresh the few fields the console owns rather than all of
+#: them, not to turn this back on.
+#:
+#: A record with no record is still created, every run. This only decides
+#: what happens to an alert that already has one: it is left exactly as it
+#: is, and counted as "already stored".
+UPDATE_EXISTING = False
 
 #: Does a backfill refresh the records it finds already stored?
 #:
