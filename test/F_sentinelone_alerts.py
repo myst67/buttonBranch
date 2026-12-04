@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "2026-12-04-e bulk-id-fallback"
+SCRIPT_VERSION = "2026-12-04-f backfill-asks-per-alert"
 print("SentinelOne sync, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -1139,7 +1139,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name", "alert_id",
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "slice_minutes", "resume_from", "page_size", "max_pages",
-    "task_seconds", "stop_after", "raw_data",
+    "task_seconds", "stop_after", "raw_data", "existing_check",
 }
 
 
@@ -1327,6 +1327,17 @@ TASK_DEADLINE = whole("task_seconds", TASK_DEADLINE)
 #:     fields    also read the application's field definitions
 #:
 #: Empty runs the whole thing, as always.
+#: "auto", "bulk" or "each", from the task, so the right answer for one
+#: application is not baked in for the other. bulk reads every stored id
+#: in one go and is right for a small application; each asks Swimlane per
+#: alert and is the only thing that works on a large one.
+EXISTING_CHECK = (str(_input("existing_check", EXISTING_CHECK) or "")
+                  .strip().lower() or "auto")
+if EXISTING_CHECK not in ("auto", "bulk", "each"):
+    print("existing_check {!r} is not auto, bulk or each - using auto"
+          .format(EXISTING_CHECK))
+    EXISTING_CHECK = "auto"
+
 STOP_AFTER = str(_input("stop_after", "") or "").strip().lower()
 _STOP_POINTS = ("connect", "app", "query", "fetch", "fields")
 if STOP_AFTER and STOP_AFTER not in _STOP_POINTS:
@@ -4456,11 +4467,24 @@ def main():
     if ONLY_ALERT_ID:
         wanted = "each"
     elif EXISTING_CHECK == "auto":
-        # In a backfill `alerts` is still empty here - each slice fetches
-        # its own - so a count of it says "only a few, ask Swimlane per
-        # alert" when the run is about to place thousands. A backfill is
-        # never a few.
-        wanted = ("bulk" if (slice_minutes or len(alerts) >= BULK_MIN_ALERTS)
+        # A backfill used to force bulk here, on the reasoning that
+        # `alerts` is empty at this point - each slice fetches its own -
+        # so counting it says "only a few" when thousands are coming.
+        #
+        # True, and the cure was worse. The bulk read asks for every
+        # record on the application, and on Olin Case Management that
+        # call never came back inside a thirty second run: the whole
+        # budget went before the first slice began, which is why the
+        # result said "writing records" with no boundary to resume from.
+        # The time guard inside the read cannot help, because the loop it
+        # guards only starts once the call has returned.
+        #
+        # So a backfill asks per alert unless told otherwise. One search
+        # an alert is slower per alert and starts placing them at once,
+        # and existing_check=bulk is there for an application small
+        # enough to read whole.
+        wanted = ("bulk" if (not slice_minutes
+                             and len(alerts) >= BULK_MIN_ALERTS)
                   else "each")
     else:
         wanted = EXISTING_CHECK
