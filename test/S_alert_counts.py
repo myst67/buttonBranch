@@ -242,7 +242,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name",
     "start_time", "end_time", "lookback_minutes", "lookback_hours",
     "group_by", "exclude_severities", "top", "page_size", "max_pages",
-    "task_seconds", "created_field",
+    "task_seconds", "created_field", "record_margin_hours",
 }
 
 
@@ -361,6 +361,18 @@ TASK_DEADLINE = int(_input("task_seconds", TASK_DEADLINE) or TASK_DEADLINE)
 #: opened-time is the unambiguous one: FIELD_MAP["openedTime"] in the
 #: sync fills it from the console's createdAt and nothing else writes it.
 CREATED_FIELD = str(_input("created_field", "") or "").strip()
+
+#: How long after its alert a record may have been written.
+#:
+#: The server-side cut is made on the record's own creation time, which
+#: runs behind the alert's by however long the sync took to get to it -
+#: minutes for a poll, longer for a backfill. The cut is widened by this
+#: so nothing in the window is missed, and the exact comparison happens
+#: afterwards on created_field.
+#:
+#: Raise it if records were backfilled long after the alerts they are
+#: for; the only cost is a larger read.
+RECORD_MARGIN_HOURS = int(_input("record_margin_hours", 24) or 24)
 
 #: One call gets a third of it, so two can fail and the run still has
 #: time to come back and say which.
@@ -699,19 +711,41 @@ def swimlane_counts():
             got.append(record)
         return got
 
+    # Two fields, two jobs, and conflating them was the mistake.
+    #
+    # The window has to be narrowed BY SWIMLANE, or the read is the whole
+    # application and never finishes. Only an indexed date field can do
+    # that, and on this application that is the record's own Created At.
+    #
+    # But Created At is when the ROW was written, not when the alert
+    # happened - days apart for anything backfilled - so it cannot be
+    # what the counts are compared on. opened-time can, and it is TEXT
+    # here: a date range filter on it is refused, which is what sent this
+    # into reading every record.
+    #
+    # So Created At does the coarse server-side cut, widened by a margin
+    # because a row is always written at or after its alert, and
+    # created_field does the exact comparison in memory afterwards.
+    coarse = pick(("Created At", "created-at"), names) or created
+    margin = timedelta(hours=RECORD_MARGIN_HOURS)
+    filtered_here = True
     try:
+        if coarse == created:
+            raise RuntimeError("no separate record-created field")
+        print("  narrowing on {!r} from {} UTC (the window less {}h, because "
+              "a record is written at or after its alert), then comparing "
+              "on {!r}".format(coarse,
+                               (start_time - margin).strftime("%Y-%m-%d %H:%M"),
+                               RECORD_MARGIN_HOURS, created))
         records = read_bounded(app.records.search(
-            (created, GTE, start_time), (created, LTE, end_time),
-            limit=SWIMLANE_MAX_RECORDS, page_size=1000, columns=columns))
-        filtered_here = False
+            (coarse, GTE, start_time - margin), (coarse, LTE, end_time + margin),
+            limit=SWIMLANE_MAX_RECORDS, page_size=1000,
+            columns=sorted(set(columns) | {coarse})))
     except Exception as error:
-        # A date filter the application will not take is not fatal: read
-        # the column and compare here. Slower, and capped, but an answer.
-        print("  (the application would not filter on {} - {}; reading and "
-              "comparing here instead)".format(created, str(error)[:90]))
+        print("  ({} could not narrow the read - {}; reading what there is "
+              "and comparing here)".format(coarse, str(error)[:90]))
         records = read_bounded(app.records.search(
             limit=SWIMLANE_MAX_RECORDS, page_size=1000, columns=columns))
-        filtered_here = True
 
     def when_of(record):
         try:
