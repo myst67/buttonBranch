@@ -1,0 +1,130 @@
+"""Asset key hint - show a few characters of a stored API key, never all of it.
+
+The key on an asset is masked in the UI and the API, so there is no way to
+check which key an asset holds without editing it. A task running with the
+asset attached does get the real value, in sw_context.asset, and this reads
+it there and returns only a hint: the first and last few characters, the
+length, and a short fingerprint you can compare against a key you hold.
+
+Run it from the task debugger. It reads nothing else and writes nothing.
+
+----------------------------------------------------------------------
+Setup
+
+  Attach the asset to the task. That is not an input: it is chosen on the
+  task itself, and it is what fills sw_context.asset.
+
+Inputs (all optional)
+
+  field_name   the asset field that holds the key, e.g. "api_key". Omit it
+               and the script uses the only field whose name looks like a
+               secret (key / token / secret / password). If there are
+               several, it stops and lists them, names only.
+  api_key      for a task with no asset: map the key here from the Key
+               Store instead. Used only when no asset is attached.
+  show_chars   characters to show at each end, default 4. Never more than
+               an eighth of the key is shown at each end, whatever is asked.
+
+Outputs
+
+  key_hint     e.g. "AbCd...wXyZ"
+  key_length   number of characters
+  fingerprint  first 12 hex characters of the key's SHA-256
+  source       "asset" or "input"
+  field        the field the key was read from
+----------------------------------------------------------------------
+"""
+
+import hashlib
+import json
+
+SECRET_WORDS = ("key", "token", "secret", "password", "pwd")
+
+
+def _input(name, default=None):
+    inputs = getattr(sw_context, "inputs", None) or {}
+    value = inputs.get(name, default)
+    return default if value in (None, "", []) else value
+
+
+def _pick_field(asset, wanted):
+    """Name the asset field to read. Only names are ever printed."""
+    names = sorted(asset)
+    print("asset fields: {}".format(", ".join(names) or "none"))
+    if wanted:
+        if wanted not in asset:
+            raise ValueError("The asset has no field {!r}. Its fields are: {}"
+                             .format(wanted, ", ".join(names)))
+        return wanted
+    secret_like = [n for n in names
+                   if any(word in n.lower() for word in SECRET_WORDS)]
+    if len(secret_like) == 1:
+        return secret_like[0]
+    if not secret_like:
+        raise ValueError("No asset field looks like a key. Set field_name to "
+                         "one of: {}".format(", ".join(names)))
+    raise ValueError("Several fields look like keys: {}. Set field_name to "
+                     "the one you mean.".format(", ".join(secret_like)))
+
+
+def _hint(key, show):
+    """First and last characters, capped at an eighth of the key each end.
+
+    The cap keeps a short key from being mostly shown: a 32-character key
+    shows 4 + 4, a 16-character key 2 + 2, and anything under 8 shows none.
+    """
+    each_end = min(show, len(key) // 8)
+    if each_end <= 0:
+        return "*" * len(key)
+    return "{}...{}".format(key[:each_end], key[-each_end:])
+
+
+def main():
+    asset = getattr(sw_context, "asset", None) or {}
+    if asset:
+        field = _pick_field(asset, _input("field_name"))
+        key, source = asset.get(field), "asset"
+    else:
+        print("no asset is attached to this task, so reading the api_key input")
+        field, key, source = "api_key", _input("api_key"), "input"
+        if not key:
+            raise ValueError("No asset is attached and no api_key input was "
+                             "given. Attach the asset to the task, or map "
+                             "api_key from the Key Store.")
+
+    key = str(key or "").strip()
+    if not key:
+        raise ValueError("Field {!r} is empty.".format(field))
+
+    try:
+        show = int(_input("show_chars", 4))
+    except (TypeError, ValueError):
+        show = 4
+
+    result = {
+        "key_hint": _hint(key, max(show, 0)),
+        "key_length": len(key),
+        "fingerprint": hashlib.sha256(key.encode("utf-8")).hexdigest()[:12],
+        "source": source,
+        "field": field,
+    }
+    print("{source} field {field!r}: {key_hint} ({key_length} chars, "
+          "sha256 {fingerprint})".format(**result))
+    return result
+
+
+def publish(result):
+    try:
+        sink = sw_outputs
+    except NameError:
+        print("RESULT: {}".format(json.dumps(result, default=str)))
+        return
+    if isinstance(sink, dict):
+        sink.update(result)
+    elif isinstance(sink, list):
+        sink.append(result)
+    else:
+        print("RESULT: {}".format(json.dumps(result, default=str)))
+
+
+publish(main())
