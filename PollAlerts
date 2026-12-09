@@ -68,7 +68,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-i trimmed"
+SCRIPT_VERSION = "poll 2026-12-10-j threat-columns"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -265,6 +265,47 @@ FIELD_MAP = {
     "threatMitigationStatus": ("Threat Info Mitigation Status",),
     "threatConfidenceLevel": ("Threat Info Confidence Level",),
     "agentComputerName": ("Agent Realtime Info Agent Computer Name",),
+
+    # The rest of the Threat Info group. Every one of these is a fact
+    # the sync already has under the unified alert's own name; they are
+    # listed again here because the application keeps a second copy of
+    # it under the old threats API's naming, and a column nobody fills
+    # reads as a broken integration rather than as a duplicate.
+    "threatThreatName": ("Threat Info Threat Name",),
+    "threatThreatId": ("Threat Info Threat ID",),
+    "threatClassification": ("Threat Info Classification",),
+    "threatStoryline": ("Threat Info Storyline",),
+    "threatAnalystVerdict": ("Threat Info Analyst Verdict",),
+    "threatIncidentStatus": ("Threat Info Incident Status",),
+    "threatIncidentStatusDesc": ("Threat Info Incident Status Description",),
+    "threatCreatedAt": ("Threat Info Created At",),
+    "threatUpdatedAt": ("Threat Info Updated At",),
+    "threatIdentifiedAt": ("Threat Info Identified At",),
+    "threatDetectionType": ("Threat Info Detection Type",),
+    "threatEngines": ("Threat Info Engines",),
+    "threatDetectionEnginesKey": ("Threat Info Detection Engines Key",),
+    "threatDetectionEnginesTitle": ("Threat Info Detection Engines Title",),
+    "threatOriginatorProcess": ("Threat Info Originator Process",),
+    "threatInitiatingUserId": ("Threat Info Initiating User ID",),
+    "threatMd5": ("Threat Info MD5",),
+    "threatValidCertificate": ("Threat Info Is Valid Certificate",),
+    "threatCertificateId": ("Threat Info Certificate ID",),
+    "threatCollectionId": ("Threat Info Collection ID",),
+    "threatMitigationStatusDesc": ("Threat Info Mitigation Status Description",),
+    "threatMitigatedPreemptively": ("Threat Info Mitigated Preemptively",),
+    "customDetectionRuleName": ("Custom Detection Rules Rule Name",),
+
+    # The agent, under both names the application gives it.
+    "agentRealtimeComputerName": ("Agent Realtime Info Agent Computer Name",),
+    "agentRealtimeOsName": ("Agent Realtime Info Agent OS Name",),
+    "agentRealtimeUuid": ("Agent Realtime Info Agent UUID",),
+    "agentRealtimeSiteName": ("Agent Realtime Info Site Name",),
+    "agentRealtimeNetworkStatus": ("Agent Realtime Info Agent Network Status",),
+    "agentRealtimeInterfacesInet": ("Agent Realtime Info Network Interfaces Inet",),
+    "agentRealtimeMitigationMode": ("Agent Realtime Info Agent Mitigation Mode",),
+    "agentDetectionUuid": ("Agent Detection Info Agent UUID",),
+    "agentDetectionOsName": ("Agent Detection Info Agent OS Name",),
+    "agentDetectionMitigationMode": ("Agent Detection Info Agent Mitigation Mode",),
 }
 
 if DETAILS_FIELD:
@@ -914,7 +955,51 @@ FALLBACKS = {
 
 #: Keys whose value is an ISO timestamp and must reach Swimlane as a datetime.
 DATE_KEYS = {"detectedAt", "createdAt", "updatedAt", "firstSeenAt", "lastSeenAt",
-             "detectionTime", "openedTime", "resolvedTime"}
+             "detectionTime", "openedTime", "resolvedTime",
+             "threatCreatedAt", "threatUpdatedAt", "threatIdentifiedAt"}
+
+#: new key -> the key it copies. The application keeps the same fact
+#: under more than one name - the agent's UUID appears under both
+#: Agent Detection Info and Agent Realtime Info, and the alert's own
+#: name, status and timestamps appear again under Threat Info - and
+#: FIELD_MAP is keyed by the alert's key, so one key cannot fill two
+#: columns. An alias is a second key holding the same value.
+#:
+#: Nothing here fetches anything. Every source is already on the flat
+#: record by the time these are resolved.
+FIELD_ALIASES = {
+    # The Threat Info group, which is the old threats API's shape. The
+    # unified alert carries the same facts under its own names.
+    "threatThreatName": "name",
+    "threatThreatId": "id",
+    "threatClassification": "classification",
+    "threatStoryline": "storylineId",
+    "threatAnalystVerdict": "analystVerdict",
+    "threatIncidentStatus": "status",
+    "threatCreatedAt": "createdAt",
+    "threatUpdatedAt": "updatedAt",
+    "threatIdentifiedAt": "detectedAt",
+    "threatDetectionType": "analyticsType",
+    "threatEngines": "detectionEngine",
+    "threatDetectionEnginesTitle": "analyticsCategory",
+    "threatOriginatorProcess": "processParentName",
+    "threatMd5": "processMd5",
+    "customDetectionRuleName": "analyticsName",
+    # The agent, under both of the names the application gives it.
+    "agentRealtimeComputerName": "assetName",
+    "agentRealtimeOsName": "assetOsName",
+    "agentRealtimeUuid": "agentUuid",
+    "agentRealtimeSiteName": "siteName",
+    "agentRealtimeNetworkStatus": "assetConnectivity",
+    "agentRealtimeInterfacesInet": "assetIpV4",
+    "agentRealtimeMitigationMode": "assetPolicy",
+    "agentDetectionUuid": "agentUuid",
+    # These two copy their Realtime twin rather than the asset block:
+    # the OS name and the mitigation mode come off the raw record, and
+    # the asset block has neither on this console.
+    "agentDetectionOsName": "agentRealtimeOsName",
+    "agentDetectionMitigationMode": "agentRealtimeMitigationMode",
+}
 
 #: Used only when AUTO_QUERY is False, or introspection is not permitted.
 STATIC_QUERY_FIELDS = """
@@ -2009,9 +2094,19 @@ PROCESS_FIELDS = [
 
 
 def dig(block, path):
-    """A dotted path through nested dicts, or None."""
+    """A dotted path through nested dicts and lists, or None.
+
+    A numeric step indexes a list - device.agent.policies.0.name - so
+    a path can reach into the arrays OCSF uses for things there is
+    usually exactly one of.
+    """
     value = block
     for part in path.split("."):
+        if isinstance(value, list):
+            if not part.isdigit() or int(part) >= len(value):
+                return None
+            value = value[int(part)]
+            continue
         if not isinstance(value, dict):
             return None
         value = value.get(part)
@@ -2116,6 +2211,15 @@ THREAT_INFO = {
 
 #: The same, but read from the record rather than from the process.
 THREAT_INFO_RECORD = {
+    "threatIncidentStatusDesc": ("status_detail", "status", "state"),
+    "threatDetectionEnginesKey": ("analytic.desc", "finding_info.analytic.desc"),
+    "threatMitigationStatusDesc": ("remediation.desc",
+                                   "mitigation_status_description"),
+    "threatMitigatedPreemptively": ("mitigated_preemptively",),
+    "threatCollectionId": ("metadata.correlation_uid", "collection_uid"),
+    "threatInitiatingUserId": ("actor.user.uid", "evidences.0.actor.user.uid"),
+    "agentRealtimeOsName": ("device.os.name",),
+    "agentRealtimeMitigationMode": ("device.agent.policies.0.name",),
     "threatMitigationStatus": ("mitigation_status", "remediation.status",
                                "malware.0.mitigation_status", "status"),
     "threatConfidenceLevel": ("confidence", "finding_info.confidence"),
@@ -2148,6 +2252,20 @@ def threat_info(raw, labelled):
         value = first_at(raw, paths)
         if value not in (None, "", [], {}):
             found[key] = value
+
+    # The certificate, which the console shows as two columns: whether
+    # the signature verified, and the id of the certificate that did.
+    signature = first_at(process, ("file.signature",)) or {}
+    if isinstance(signature, dict) and signature:
+        state = signature.get("algorithm")
+        if state:
+            found["threatValidCertificate"] = (
+                "false" if str(state).lower().startswith("not signed")
+                else "true")
+        for key in ("certificate_id", "serial_number", "uid"):
+            if signature.get(key):
+                found["threatCertificateId"] = signature[key]
+                break
 
     # Both hashes, under the Threat Info names as well as the process
     # ones - the application has a column for each.
@@ -2428,6 +2546,11 @@ def flatten(node):
         for key, value in (extra.get("flat") or {}).items():
             if flat.get(key) in (None, "", []):
                 flat[key] = value
+
+    # The aliases, before the fallbacks so a fallback can draw on one.
+    for target, source in FIELD_ALIASES.items():
+        if flat.get(target) in (None, "", []):
+            flat[target] = flat.get(source)
 
     # Resolve the fallbacks last, so they can draw on every key above. The
     # target is always set, even to None: a key that exists only when it has a
