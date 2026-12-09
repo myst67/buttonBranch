@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-g process-detail"
+SCRIPT_VERSION = "poll 2026-12-10-h threat-info"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -248,6 +248,24 @@ FIELD_MAP = {
     # in their own right.
     "result": ("Result", "result"),
     "analystVerdict": ("threat-detections",),
+
+    # The Threat Info group. Every one of these is on the OCSF record
+    # and none of them is on the unified alert, which is why the whole
+    # block sat empty while the asset columns beside it filled. They
+    # are populated only for a named alert, because that is the only
+    # run that fetches the raw record.
+    "threatSha1": ("Threat Info SHA1", "threat-info-sha1"),
+    "threatSha256": ("Threat Info SHA256", "threat-info-sha256"),
+    "threatFilePath": ("Threat Info File Path",),
+    "threatProcessUser": ("Threat Info Process User",),
+    "threatFileSize": ("Threat Info File Size",),
+    "threatFileVerification": ("Threat Info File Verification Type",),
+    "threatFileExtension": ("Threat Info File Extension",),
+    "threatFileExtensionType": ("Threat Info File Extension Type",),
+    "threatPublisher": ("Threat Info Publisher Name",),
+    "threatMitigationStatus": ("Threat Info Mitigation Status",),
+    "threatConfidenceLevel": ("Threat Info Confidence Level",),
+    "agentComputerName": ("Agent Realtime Info Agent Computer Name",),
 }
 
 if DETAILS_FIELD:
@@ -2320,6 +2338,80 @@ def process_text(blocks):
     return "\n".join(lines).rstrip()
 
 
+#: Where the Threat Info columns come from in the OCSF record, in the
+#: order tried. The process block is searched first and the record
+#: second, because the same fact appears in both and the process one
+#: is the one the console shows under File and Process Properties.
+THREAT_INFO = {
+    "threatFilePath": ("file.path",),
+    "threatProcessUser": ("owner.name", "user.name"),
+    "threatFileSize": ("file.size",),
+    "threatFileVerification": ("file.signature.algorithm",),
+    "threatPublisher": ("file.signature.certificate.issuer",
+                        "file.company_name", "file.product.vendor_name"),
+}
+
+#: The same, but read from the record rather than from the process.
+THREAT_INFO_RECORD = {
+    "threatMitigationStatus": ("mitigation_status", "remediation.status",
+                               "malware.0.mitigation_status", "status"),
+    "threatConfidenceLevel": ("confidence", "finding_info.confidence"),
+    "agentComputerName": ("device.hostname", "device.name",
+                          "device.agent.name"),
+    "statusCode": ("status_code",),
+}
+
+#: OCSF reports confidence as a number. These are SentinelOne's words
+#: for it, and the console shows the word.
+CONFIDENCE_WORDS = {1: "Suspicious", 2: "Suspicious", 3: "Malicious"}
+
+
+def threat_info(raw, labelled):
+    """The Threat Info columns, from the raw record.
+
+    Nothing is derived that the record does not carry: an absent value
+    stays absent rather than being filled with a plausible one, because
+    a column that is confidently wrong is worse than one that is empty.
+    """
+    process = first_of_list(processes_in(raw)) or {}
+    found = {}
+    for key, paths in THREAT_INFO.items():
+        value = first_at(process, paths)
+        if value in (None, "", [], {}):
+            value = first_at(raw, paths)
+        if value not in (None, "", [], {}):
+            found[key] = value
+    for key, paths in THREAT_INFO_RECORD.items():
+        value = first_at(raw, paths)
+        if value not in (None, "", [], {}):
+            found[key] = value
+
+    # Both hashes, under the Threat Info names as well as the process
+    # ones - the application has a column for each.
+    found["threatSha1"] = labelled.get("Process File Hash Value (SHA1)")
+    found["threatSha256"] = labelled.get("Process File Hash Value (SHA256)")
+
+    # The extension, from the file name. The record does not carry it
+    # separately and the console shows it, so it is taken from the one
+    # place it can be taken from without guessing.
+    name = labelled.get("Process File Name") or ""
+    if "." in str(name):
+        found["threatFileExtension"] = str(name).rsplit(".", 1)[-1].lower()
+    mime = first_at(process, ("file.mime_type",))
+    if mime:
+        found["threatFileExtensionType"] = mime
+
+    confidence = raw.get("confidence_id")
+    if not found.get("threatConfidenceLevel") and confidence in CONFIDENCE_WORDS:
+        found["threatConfidenceLevel"] = CONFIDENCE_WORDS[confidence]
+
+    return {k: v for k, v in found.items() if v not in (None, "", [], {})}
+
+
+def first_of_list(items):
+    return items[0] if items else None
+
+
 #: alert id -> the process detail read from its OCSF record. Filled
 #: only for a named alert: alert(id:) { rawData } is one call, which is
 #: nothing for one alert and is the whole budget for a window of them.
@@ -2379,6 +2471,16 @@ def process_detail(alert_id):
         "processPid": first.get("Process PID"),
         "parentProcessCmdLine": first.get("Parent Process Command Line"),
     }
+    flat.update(threat_info(raw, first))
+
+    # MITRE hangs off the raw record's related events, not the alert -
+    # indicators is undefined on UnifiedAlert, so this is the only
+    # place the tactic and technique can come from. harvest() finds
+    # them wherever the console has put them.
+    for key, value in mitre_values(raw).items():
+        if value:
+            flat[key] = value
+
     print("{}: read {} process block(s) from the raw record"
           .format(alert_id, len(blocks)))
     return {"flat": {k: v for k, v in flat.items() if v not in (None, "")},
