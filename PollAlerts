@@ -68,7 +68,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-j threat-columns"
+SCRIPT_VERSION = "poll 2026-12-10-k asset-uuid"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -2453,7 +2453,15 @@ def flatten(node):
     flat.update(mitre_values(node))
 
     flat.update({
-        "assetId": asset.get("id"),
+        # The console's Target Asset panel shows UUID
+        # 3a51c29c36a249068b9f2f9c101bc112, and assets[].id is
+        # ykdqdpjds7ctmz7clfouhkubqu - the alert's own handle for the
+        # asset, which appears nowhere an analyst can look it up. The
+        # agent UUID is the one the console shows, so that is what
+        # Asset ID carries; the internal id stays available under
+        # assetAlertId for anyone who needs to join on it.
+        "assetId": first_present(asset, "agentUuid", "uuid", "id"),
+        "assetAlertId": asset.get("id"),
         "assetName": asset.get("name"),
         "assetOsType": asset.get("osType"),
         "assetStatus": asset.get("status"),
