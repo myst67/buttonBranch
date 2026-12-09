@@ -41,7 +41,7 @@ import time
 
 import requests
 
-SCRIPT_VERSION = "probe 2026-12-09-b argument-types"
+SCRIPT_VERSION = "probe 2026-12-09-c readable"
 print("SentinelOne write probe, build {}".format(SCRIPT_VERSION))
 
 #: Seconds the whole run may take, and one call's share of it. The
@@ -53,6 +53,13 @@ HTTP_TIMEOUT = 15
 #: How much of a response body to print. Enough to hold an errors block
 #: with its extensions, which is where the reason usually is.
 BODY_CHARS = 4000
+
+#: Print every request and response in full. Off, because the report
+#: below is the thing worth reading and the raw exchange buried it.
+VERBOSE = False
+
+#: The status and message of the most recent call, for the table.
+LAST = [None, None]
 
 
 def _input(name, default=None, required=False):
@@ -78,6 +85,8 @@ HTTP_TIMEOUT = max(3, TASK_DEADLINE // 4)
 
 APPLY = str(_input("apply", "") or "").strip().lower().startswith(
     ("y", "t", "1"))
+VERBOSE = str(_input("verbose", "") or "").strip().lower().startswith(
+    ("y", "t", "1"))
 ONLY = {n.strip().lower() for n in
         str(_input("only", "") or "").split(",") if n.strip()}
 
@@ -85,6 +94,7 @@ STATUS_VALUE = _input("status_value", "IN_PROGRESS")
 VERDICT_VALUE = _input("verdict_value", "TRUE_POSITIVE")
 ASSIGNEE_VALUE = _input("assignee_value")
 NOTE_TEXT = _input("note_text", "Swimlane write probe")
+TICKET_VALUE = _input("ticket_value")
 
 API_URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console_url)
 HEADERS = {"Content-Type": "application/json",
@@ -103,12 +113,13 @@ def post(query, variables, label, show_body=True):
     200 and returned no errors block - a GraphQL error comes back inside
     a 200, which is exactly how "it looked like it worked" happens.
     """
-    print("")
-    print("-" * 68)
-    print("  {}".format(label))
-    print("-" * 68)
-    print("  query     : {}".format(" ".join(query.split())))
-    print("  variables : {}".format(json.dumps(variables)))
+    if VERBOSE:
+        print("")
+        print("-" * 68)
+        print("  {}".format(label))
+        print("-" * 68)
+        print("  query     : {}".format(" ".join(query.split())))
+        print("  variables : {}".format(json.dumps(variables)))
     try:
         response = requests.post(
             API_URL, headers=HEADERS, timeout=HTTP_TIMEOUT,
@@ -117,33 +128,25 @@ def post(query, variables, label, show_body=True):
         print("  TRANSPORT FAILED: {}".format(error))
         return False, {"transport_error": str(error)}
 
-    print("  HTTP      : {}".format(response.status_code))
+    LAST[:] = [response.status_code, None]
     try:
         body = response.json()
     except ValueError:
-        print("  body (not JSON):")
-        print("    " + shorten(response.text))
+        LAST[1] = shorten(response.text, 300)
         return False, {"non_json": response.text[:500]}
 
-    if show_body:
+    if VERBOSE and show_body:
         print("  response  :")
         for line in shorten(json.dumps(body, indent=2)).splitlines():
             print("    " + line)
-    else:
-        # The schema's own answer is thousands of lines of every
-        # mutation on the console. The listing below is the readable
-        # form of the part that matters.
-        print("  response  : (schema, summarised below)")
 
     errors = body.get("errors")
     if errors:
-        print("  VERDICT   : REFUSED - {}".format(
-            "; ".join(str(e.get("message")) for e in errors)[:300]))
+        LAST[1] = "; ".join(str(e.get("message")) for e in errors)[:200]
         return False, body
     if response.status_code >= 300:
-        print("  VERDICT   : REFUSED - HTTP {}".format(response.status_code))
+        LAST[1] = "HTTP {}".format(response.status_code)
         return False, body
-    print("  VERDICT   : ACCEPTED by the API")
     return True, body
 
 
@@ -182,6 +185,24 @@ def alert_mutations():
             continue
         found.append(field)
     return found
+
+
+def input_fields(name):
+    """The fields of one input object, or an empty list."""
+    query = """
+    query D($name: String!) {
+      __type(name: $name) {
+        inputFields { name description
+          type { kind name ofType { kind name } } }
+      }
+    }
+    """
+    ok, body = post(query, {"name": name},
+                    "reading {}".format(name), show_body=False)
+    if not ok:
+        return []
+    info = (body.get("data") or {}).get("__type") or {}
+    return info.get("inputFields") or []
 
 
 def describe_type(name, seen, depth=0):
@@ -259,118 +280,160 @@ def type_name(node):
 #: the authority - these are the shapes seen on this one. A mutation the
 #: schema does not have is reported as absent rather than attempted,
 #: which is itself the answer.
-def attempts():
-    out = [
-        ("addAlertNote",
-         "mutation P($alertId: ID!, $text: String!, $plainText: String) "
-         "{ addAlertNote(alertId: $alertId, text: $text, "
-         "plainText: $plainText) { __typename } }",
-         {"alertId": alert_id, "text": NOTE_TEXT, "plainText": NOTE_TEXT}),
-    ]
-    if STATUS_VALUE:
-        out.append((
-            "updateAlertStatus",
-            "mutation P($alertIds: [ID!]!, $status: AlertStatus!) "
-            "{ updateAlertStatus(alertIds: $alertIds, status: $status) "
-            "{ __typename } }",
-            {"alertIds": [alert_id], "status": STATUS_VALUE}))
-    if VERDICT_VALUE:
-        out.append((
-            "updateAlertAnalystVerdict",
-            "mutation P($alertIds: [ID!]!, $analystVerdict: AnalystVerdict!) "
-            "{ updateAlertAnalystVerdict(alertIds: $alertIds, "
-            "analystVerdict: $analystVerdict) { __typename } }",
-            {"alertIds": [alert_id], "analystVerdict": VERDICT_VALUE}))
-    if ASSIGNEE_VALUE:
-        out.append((
-            "assignAlert",
-            "mutation P($alertIds: [ID!]!, $userId: ID!) "
-            "{ assignAlert(alertIds: $alertIds, userId: $userId) "
-            "{ __typename } }",
-            {"alertIds": [alert_id], "userId": ASSIGNEE_VALUE}))
-    return out
+#: What a case action wants to set, and the key under
+#: TriggerPayloadInput that sets it. Nothing here is guessed - the keys
+#: come from the schema, and a key the console does not have is
+#: reported as unsupported rather than attempted.
+WANTED = [
+    ("note", "addAlertNote", None),
+    ("status", "alertTriggerActions", "status"),
+    ("analyst verdict", "alertTriggerActions", "analystVerdict"),
+    ("assignee", "alertTriggerActions", "assignUser"),
+    ("ticket id", "alertTriggerActions", "ticketId"),
+    ("severity", "alertTriggerActions", "severity"),
+]
+
+TRIGGER = ("mutation A($filter: OrFilterSelectionInput, "
+           "$viewType: ViewType, $actions: TriggerActionInput) "
+           "{ alertTriggerActions(filter: $filter, viewType: $viewType, "
+           "actions: $actions) { __typename } }")
+
+
+def one_alert_filter():
+    """A filter that selects exactly this alert."""
+    return {"or": [{"and": [{"fieldId": "id",
+                             "stringEqual": {"value": alert_id}}]}]}
+
+
+def payload_for_field(key):
+    """The payload this action wants, or None if nothing to send."""
+    if key == "status" and STATUS_VALUE:
+        return {"status": {"value": STATUS_VALUE}}
+    if key == "analystVerdict" and VERDICT_VALUE:
+        return {"analystVerdict": {"value": VERDICT_VALUE}}
+    if key == "assignUser" and ASSIGNEE_VALUE:
+        return {"assignUser": {"id": ASSIGNEE_VALUE}}
+    if key == "ticketId" and TICKET_VALUE:
+        return {"ticketId": {"value": TICKET_VALUE}}
+    return None
+
+
+def table(rows, headings):
+    widths = [max(len(headings[i]), max((len(str(r[i])) for r in rows),
+                                        default=0))
+              for i in range(len(headings))]
+    line = "  " + "  ".join(h.ljust(widths[i]) for i, h in enumerate(headings))
+    print(line)
+    print("  " + "  ".join("-" * w for w in widths))
+    for row in rows:
+        print("  " + "  ".join(str(c).ljust(widths[i])
+                               for i, c in enumerate(row)))
 
 
 def main():
     print("")
-    print("alert    : {}".format(alert_id))
-    print("console  : {}".format(API_URL))
-    print("mode     : {}".format(
+    print("alert   : {}".format(alert_id))
+    print("mode    : {}".format(
         "ATTEMPTING WRITES - this changes a real alert" if APPLY
-        else "listing the schema only; pass apply=yes to attempt the writes"))
+        else "reporting only; pass apply=yes to attempt the writes"))
 
     found = alert_mutations()
     available = {str(f.get("name")) for f in found}
-    print("")
-    print("=" * 68)
-    print("  MUTATIONS THIS CONSOLE HAS FOR AN ALERT")
-    print("=" * 68)
-    if not found:
-        print("  none found, or the schema would not answer. If the console "
-              "has no mutation for a field, nothing can update it and that "
-              "is the whole answer.")
-    for field in sorted(found, key=lambda f: str(f.get("name"))):
-        args = ", ".join("{}: {}".format(a.get("name"), type_name(a.get("type")))
-                         for a in field.get("args") or [])
-        print("  {}({})".format(field.get("name"), args))
-        if field.get("description"):
-            print("      {}".format(str(field["description"])[:160]))
 
-    # And what those arguments accept. A mutation name on its own does
-    # not say how to use it, and alertTriggerActions is the only thing
-    # here that could change anything but a note.
-    if found:
+    # What alertTriggerActions can carry. This is the list that answers
+    # the question, and it is read from the console rather than assumed.
+    payload_keys, payload_doc = set(), {}
+    if "alertTriggerActions" in available:
+        info = input_fields("TriggerPayloadInput")
+        for field in info:
+            payload_keys.add(str(field.get("name")))
+            payload_doc[str(field.get("name"))] = (
+                str(field.get("description") or "")[:48])
+
+    print("")
+    print("=" * 70)
+    print("  WHAT THIS CONSOLE CAN CHANGE ON AN ALERT")
+    print("=" * 70)
+    rows, doable = [], {}
+    for label, mutation, key in WANTED:
+        if mutation not in available:
+            rows.append([label, mutation, "NO", "no such mutation"])
+            continue
+        if key is None:
+            rows.append([label, mutation, "yes", payload_doc.get(key, "")])
+            doable[label] = (mutation, key)
+            continue
+        if key in payload_keys:
+            rows.append([label, "{}.{}".format(mutation, key), "yes",
+                         payload_doc.get(key, "")])
+            doable[label] = (mutation, key)
+        else:
+            rows.append([label, "{}.{}".format(mutation, key), "NO",
+                         "not in TriggerPayloadInput"])
+    table(rows, ["field", "how", "supported", "note"])
+    if payload_keys:
         print("")
-        print("=" * 68)
-        print("  WHAT THOSE ARGUMENTS ACCEPT")
-        print("=" * 68)
-        seen = set()
-        for field in sorted(found, key=lambda f: str(f.get("name"))):
-            for arg in field.get("args") or []:
-                describe_type(type_name(arg.get("type")), seen)
+        print("  everything TriggerPayloadInput accepts:")
+        for key in sorted(payload_keys):
+            print("    {:<22} {}".format(key, payload_doc.get(key, "")))
 
-    planned = [a for a in attempts()
-               if not ONLY or a[0].lower() in ONLY]
-    results = {}
-
+    # ---- the attempts ------------------------------------------------
+    results, rows = {}, []
     print("")
-    print("=" * 68)
-    print("  WRITES")
-    print("=" * 68)
-    for name, query, variables in planned:
-        if available and name not in available:
-            print("")
-            print("  {}: this console has no such mutation. Nothing can be "
-                  "sent, so the field it would set cannot be updated this "
-                  "way.".format(name))
-            results[name] = "absent from the schema"
+    print("=" * 70)
+    print("  ATTEMPTS")
+    print("=" * 70)
+    for label, mutation, key in WANTED:
+        if label not in doable:
+            results[label] = "unsupported"
+            rows.append([label, "-", "-", "not supported by this console"])
             continue
+        if ONLY and label.lower() not in ONLY:
+            continue
+        if key is None:
+            query = ("mutation P($alertId: ID!, $text: String!, "
+                     "$plainText: String) { addAlertNote(alertId: $alertId, "
+                     "text: $text, plainText: $plainText) { __typename } }")
+            variables = {"alertId": alert_id, "text": NOTE_TEXT,
+                         "plainText": NOTE_TEXT}
+        else:
+            payload = payload_for_field(key)
+            if payload is None:
+                results[label] = "no value given"
+                rows.append([label, mutation, "-",
+                             "supported; give it a value to try"])
+                continue
+            query = TRIGGER
+            variables = {"filter": one_alert_filter(), "viewType": "ALL",
+                         "actions": {"payload": payload}}
         if not APPLY:
-            print("")
-            print("  {}: would be attempted. Pass apply=yes to send it."
-                  .format(name))
-            results[name] = "not attempted"
+            results[label] = "not attempted"
+            rows.append([label, mutation, "-", "apply=yes to send"])
             continue
-        ok, body = post(query, variables, name)
-        results[name] = "accepted" if ok else "refused"
+        ok, _ = post(query, variables, "{} via {}".format(label, mutation))
+        results[label] = "accepted" if ok else "refused"
+        rows.append([label, mutation, LAST[0] or "-",
+                     "ACCEPTED" if ok else "REFUSED: {}".format(LAST[1])])
+    table(rows, ["field", "mutation", "HTTP", "result"])
 
-    print("")
-    print("=" * 68)
-    print("  SUMMARY")
-    print("=" * 68)
-    for name in sorted(results):
-        print("  {:<28} {}".format(name, results[name]))
     if APPLY:
         print("")
-        print("  'accepted' means the API returned no error. It does NOT "
-              "mean the alert changed - check the console and say which "
-              "of these actually took effect.")
+        print("  'accepted' means the API returned no error. Open the alert "
+              "and confirm which of these actually changed - a 200 with no")
+        print("  errors block is not the same as a field that moved.")
+    else:
+        print("")
+        print("  nothing was sent. Pass apply=yes to attempt them.")
 
     return {"alert_id": alert_id,
             "applied": APPLY,
-            "mutations_available": sorted(available),
+            "supported": sorted(doable),
+            "unsupported": sorted(k for k, v in results.items()
+                                  if v == "unsupported"),
+            "trigger_payload_accepts": sorted(payload_keys),
             "results": results,
-            "message": "probed {} mutation(s)".format(len(results))}
+            "message": "{} of {} field(s) can be changed through this API"
+                       .format(len(doable), len(WANTED))}
 
 
 def run_with_deadline():
