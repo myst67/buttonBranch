@@ -41,7 +41,7 @@ import time
 
 import requests
 
-SCRIPT_VERSION = "probe 2026-12-09-e actions-list"
+SCRIPT_VERSION = "probe 2026-12-09-f allowed-values"
 print("SentinelOne write probe, build {}".format(SCRIPT_VERSION))
 
 #: Seconds the whole run may take, and one call's share of it. The
@@ -281,6 +281,38 @@ def input_fields(name):
     return info.get("inputFields") or []
 
 
+def enum_values(name):
+    """The values an enum accepts, or an empty list."""
+    query = """
+    query E($name: String!) {
+      __type(name: $name) { kind enumValues { name } }
+    }
+    """
+    ok, body = post(query, {"name": name},
+                    "reading {}".format(name), show_body=False)
+    if not ok:
+        return []
+    info = (body.get("data") or {}).get("__type") or {}
+    if info.get("kind") != "ENUM":
+        return []
+    return [str(v.get("name")) for v in info.get("enumValues") or []]
+
+
+def allowed_values(input_name):
+    """What the 'value' of one payload input may be set to.
+
+    status is not a string - it is an input object holding an enum, and
+    the enum's spelling is the console's, not ours. Asking saves a
+    round trip spent being told the word was wrong.
+    """
+    for field in input_fields(input_name):
+        if str(field.get("name")) != "value":
+            continue
+        inner = type_name(field.get("type"))
+        return inner, enum_values(inner)
+    return None, []
+
+
 def describe_type(name, seen, depth=0):
     """What an argument type actually accepts.
 
@@ -432,6 +464,10 @@ TRIGGER = ("mutation A($filter: OrFilterSelectionInput, "
            "actions: $actions) { __typename } }")
 TRIGGER_WANTS_LIST = [True]
 
+#: field key -> (enum type name, the values it accepts). Empty when the
+#: console would not say, in which case the value is sent as given.
+ALLOWED = {}
+
 
 def one_alert_filter():
     """A filter that selects exactly this alert."""
@@ -484,13 +520,22 @@ def main():
 
     # What alertTriggerActions can carry. This is the list that answers
     # the question, and it is read from the console rather than assumed.
-    payload_keys, payload_doc = set(), {}
+    payload_keys, payload_doc, payload_doc_type = set(), {}, {}
     if "alertTriggerActions" in available:
         info = input_fields("TriggerPayloadInput")
         for field in info:
-            payload_keys.add(str(field.get("name")))
-            payload_doc[str(field.get("name"))] = (
-                str(field.get("description") or "")[:48])
+            name = str(field.get("name"))
+            payload_keys.add(name)
+            payload_doc[name] = str(field.get("description") or "")[:48]
+            payload_doc_type[name] = type_name(field.get("type"))
+
+    # The two we send a word for. Their spelling belongs to the
+    # console, so it is read rather than assumed.
+    for key in ("status", "analystVerdict"):
+        if key in payload_keys:
+            inner = payload_doc_type.get(key)
+            if inner:
+                ALLOWED[key] = allowed_values(inner)
 
     print("")
     print("=" * 70)
@@ -513,6 +558,15 @@ def main():
             rows.append([label, "{}.{}".format(mutation, key), "NO",
                          "not in TriggerPayloadInput"])
     table(rows, ["field", "how", "supported", "note"])
+    if ALLOWED:
+        print("")
+        print("  the values this console accepts:")
+        for key in sorted(ALLOWED):
+            inner, values = ALLOWED[key]
+            print("    {:<16} {}".format(
+                key, ", ".join(values) if values
+                else "{} - console would not list them".format(inner)))
+
     if payload_keys:
         print("")
         print("  everything TriggerPayloadInput accepts:")
@@ -550,6 +604,15 @@ def main():
             variables = {"alertId": alert_id, "text": NOTE_TEXT,
                          "plainText": NOTE_TEXT}
         else:
+            inner, values = ALLOWED.get(key, (None, []))
+            given = {"status": STATUS_VALUE,
+                     "analystVerdict": VERDICT_VALUE}.get(key)
+            if values and given and str(given) not in values:
+                results[label] = "not an allowed value"
+                rows.append([label, mutation, "-", "-", "-",
+                             "{!r} is not one of: {}".format(
+                                 str(given), ", ".join(values))])
+                continue
             payload = payload_for_field(key)
             if payload is None:
                 results[label] = "no value given"
@@ -620,6 +683,7 @@ def main():
             "response_status": statuses,
             "sent": sent,
             "trigger_query": trigger_query,
+            "allowed_values": {k: v[1] for k, v in ALLOWED.items()},
             "calls": [{"call": c[0], "http_status": c[1],
                        "http_reason": c[2], "api_code": c[3],
                        "ms": c[4], "outcome": c[5]} for c in CALLS],
