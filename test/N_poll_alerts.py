@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-e id-filter-fix"
+SCRIPT_VERSION = "poll 2026-12-10-f list-fields"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -1238,7 +1238,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name", "alert_id",
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "page_size", "max_pages", "task_seconds",
-    "exclude_groups", "update_existing", "raw_data",
+    "exclude_groups", "update_existing", "raw_data", "list_fields",
 }
 
 
@@ -3722,8 +3722,72 @@ def place(app, flat, field_names):
     return "created"
 
 
+#: The type to describe and return, instead of running the sync.
+#:
+#: Guessing field names one refusal at a time costs a run each, and
+#: the report names the field that was wrong without naming the one
+#: that is right. This asks. One call, no Swimlane connection, and
+#: the answer is the list the selection should have been built from.
+LIST_FIELDS = str(_input("list_fields", "") or "").strip()
+if LIST_FIELDS.lower() in ("yes", "y", "true", "1"):
+    LIST_FIELDS = "UnifiedAlert"
+
+
+def describe(type_name):
+    """Every field on one type, with the type of each."""
+    query = """
+    query D($name: String!) {
+      __type(name: $name) {
+        kind name
+        fields { name type { kind name ofType { kind name
+                 ofType { kind name } } } }
+        inputFields { name type { kind name ofType { kind name } } }
+        enumValues { name }
+      }
+    }
+    """
+    body = post_graphql(query, {"name": type_name})
+    info = ((body or {}).get("data") or {}).get("__type")
+    if not info:
+        print("this console has no type called {!r}.".format(type_name))
+        return {"mode": "fields", "ok": False, "type": type_name,
+                "message": "no such type"}
+
+    def named(node):
+        while isinstance(node, dict):
+            if node.get("name"):
+                return node["name"]
+            node = node.get("ofType")
+        return "?"
+
+    rows = [(str(f.get("name")), named(f.get("type")))
+            for f in (info.get("fields") or info.get("inputFields") or [])]
+    values = [str(v.get("name")) for v in info.get("enumValues") or []]
+
+    print("")
+    print("{} ({}) has {} field(s):".format(
+        type_name, info.get("kind"), len(rows)))
+    for name, kind in sorted(rows):
+        print("    {:<28} {}".format(name, kind))
+    if values:
+        print("  values: {}".format(", ".join(values)))
+    print("")
+    print("Objects above are types of their own - pass one as "
+          "list_fields to see inside it.")
+    return {"mode": "fields", "ok": True, "type": type_name,
+            "fields": ["{}: {}".format(n, k) for n, k in sorted(rows)],
+            "enum_values": values,
+            "message": "{} field(s) on {}".format(len(rows), type_name)}
+
+
 def main():
     """One window of alerts, placed once."""
+    if LIST_FIELDS:
+        # Before anything else, and without Swimlane: this answers a
+        # question about the console and nothing else.
+        step("describing {}".format(LIST_FIELDS))
+        return describe(LIST_FIELDS)
+
     mark = step("connecting to Swimlane")
     swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
                         swimlane_user, swimlane_pwd, verify_ssl=False,
