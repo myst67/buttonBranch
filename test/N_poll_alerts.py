@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-f list-fields"
+SCRIPT_VERSION = "poll 2026-12-10-g process-detail"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -2207,6 +2207,184 @@ def first_present(source, *keys):
     return None
 
 
+HASH_NAMES = {1: "MD5", 2: "SHA1", 3: "SHA256", 4: "SHA512"}
+
+#: What to read out of a process block, and what to call it. The labels
+#: are the console's own, so the record reads the same as the alert.
+PROCESS_FIELDS = [
+    ("Process Name", ("name",)),
+    ("Process Command Line", ("cmd_line",)),
+    ("Process User Name", ("owner.name", "user.name")),
+    ("Process File Name", ("file.name",)),
+    ("Process File Path", ("file.path",)),
+    ("Process File Signature", ("file.signature.algorithm",)),
+    ("Process File Size", ("file.size",)),
+    ("Process PID", ("pid",)),
+    ("Parent Process Name", ("parent_process.name",)),
+    ("Parent Process Command Line", ("parent_process.cmd_line",)),
+    ("Parent Process Path", ("parent_process.path",)),
+    ("Parent Process PID", ("parent_process.pid",)),
+]
+
+
+def dig(block, path):
+    """A dotted path through nested dicts, or None."""
+    value = block
+    for part in path.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def first_at(block, paths):
+    for path in paths:
+        value = dig(block, path)
+        if value not in (None, "", [], {}):
+            return value
+    return None
+
+
+def hashes_of(block):
+    """The file hashes, by name rather than by OCSF's number."""
+    found = {}
+    for entry in (dig(block, "file.hashes") or []):
+        if not isinstance(entry, dict):
+            continue
+        name = HASH_NAMES.get(entry.get("algorithm_id"),
+                              str(entry.get("algorithm")
+                                  or entry.get("algorithm_id")))
+        if entry.get("value"):
+            found[name] = entry["value"]
+    return found
+
+
+def processes_in(document):
+    """Every process block in the OCSF record, in the order found.
+
+    The record nests them under evidences, and an evidence may carry
+    the actor's process as well as its own. Both are wanted, and
+    duplicates are dropped by pid and command line rather than by
+    identity, because the same process arrives under two keys.
+    """
+    found, seen = [], set()
+
+    def take(block):
+        if not isinstance(block, dict) or not block:
+            return
+        mark = (str(block.get("pid")), str(block.get("cmd_line")),
+                str(block.get("name")))
+        if mark in seen:
+            return
+        seen.add(mark)
+        found.append(block)
+
+    evidences = document.get("evidences")
+    for evidence in (evidences if isinstance(evidences, list) else []):
+        if not isinstance(evidence, dict):
+            continue
+        take(evidence.get("process"))
+        take(dig(evidence, "actor.process"))
+    take(document.get("process"))
+    take(dig(document, "actor.process"))
+    return found
+
+
+def read_process(block):
+    """One process block as the console's own labelled fields."""
+    values = []
+    for label, paths in PROCESS_FIELDS:
+        value = first_at(block, paths)
+        if value not in (None, "", [], {}):
+            values.append((label, value))
+    for name, value in sorted(hashes_of(block).items()):
+        values.append(("Process File Hash Value ({})".format(name), value))
+    return values
+
+
+def process_text(blocks):
+    """The process detail as a block of text for a multi-line field.
+
+    Named apart from the sync's own as_text(), which turns one value
+    into a string for one field and is a different job entirely - the
+    two collided and the lifted one lost.
+    """
+    lines = []
+    for index, values in enumerate(blocks, 1):
+        if len(blocks) > 1:
+            lines.append("Process {}".format(index))
+        width = max([len(label) for label, _ in values] or [0])
+        for label, value in values:
+            lines.append("  {}  {}".format(label.ljust(width), value))
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+#: alert id -> the process detail read from its OCSF record. Filled
+#: only for a named alert: alert(id:) { rawData } is one call, which is
+#: nothing for one alert and is the whole budget for a window of them.
+RAW_PROCESS = {}
+
+RAW_PROCESS_QUERY = "query R($id: ID!) { alert(id: $id) { rawData } }"
+
+
+def process_detail(alert_id):
+    """The process blocks on one alert's raw record, or None.
+
+    The unified alert does not carry them - the console's Raw Data tab
+    is an OCSF document and the processes hang off evidences[]. This
+    is the only thing that needs that document, so it is fetched only
+    when one alert is named and never on a scheduled run.
+    """
+    try:
+        body = post_graphql(RAW_PROCESS_QUERY, {"id": alert_id})
+    except Exception as error:
+        print("could not read the raw record for {} ({}); the rest of the "
+              "sync is unaffected.".format(alert_id, str(error)[:160]))
+        return None
+    raw = ((body or {}).get("data") or {}).get("alert") or {}
+    raw = raw.get("rawData")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            print("the raw record for {} is text that is not JSON."
+                  .format(alert_id))
+            return None
+    if not isinstance(raw, dict):
+        print("this console returned no raw record for {}.".format(alert_id))
+        return None
+
+    blocks = [read_process(block) for block in processes_in(raw)]
+    blocks = [values for values in blocks if values]
+    if not blocks:
+        print("the raw record for {} carries no process block."
+              .format(alert_id))
+        return None
+
+    # The first process fills the mapped fields; the text carries all
+    # of them, because an alert can name more than one.
+    first = dict(blocks[0])
+    flat = {
+        "processCmdLine": first.get("Process Command Line"),
+        "processParentName": first.get("Parent Process Name"),
+        "processFileName": first.get("Process File Name"),
+        "processFilePath": first.get("Process File Path"),
+        "processSha1": first.get("Process File Hash Value (SHA1)"),
+        "processSha256": first.get("Process File Hash Value (SHA256)"),
+        "processMd5": first.get("Process File Hash Value (MD5)"),
+        "processCertSubject": first.get("Process File Signature"),
+        "processName": first.get("Process Name"),
+        "processUser": first.get("Process User Name"),
+        "processPid": first.get("Process PID"),
+        "parentProcessCmdLine": first.get("Parent Process Command Line"),
+    }
+    print("{}: read {} process block(s) from the raw record"
+          .format(alert_id, len(blocks)))
+    return {"flat": {k: v for k, v in flat.items() if v not in (None, "")},
+            "text": process_text(blocks), "count": len(blocks)}
+
+
 def flatten(node):
     """One alert as a flat dict of scalars, ready for FIELD_MAP."""
     asset = first_of(node.get("assets"))
@@ -2377,6 +2555,15 @@ def flatten(node):
         str(p.get("name")) for p in (node.get("attackPaths") or [])
         if isinstance(p, dict))
 
+    # The OCSF process detail, when one was fetched for this alert.
+    # Before the fallbacks, so fileName, filePath and fileHash can draw
+    # on it the same way they draw on the alert's own process block.
+    extra = RAW_PROCESS.get(str(flat.get("id")))
+    if extra:
+        for key, value in (extra.get("flat") or {}).items():
+            if flat.get(key) in (None, "", []):
+                flat[key] = value
+
     # Resolve the fallbacks last, so they can draw on every key above. The
     # target is always set, even to None: a key that exists only when it has a
     # value is invisible to the discovery listing and raises on direct access.
@@ -2390,6 +2577,9 @@ def flatten(node):
 
     if DETAILS_FIELD:
         flat["_details"] = format_details(node)
+        if extra and extra.get("text"):
+            flat["_details"] = "{}\n\nProcess detail (raw record)\n{}".format(
+                flat["_details"], extra["text"])
     return flat
 
 
@@ -3839,6 +4029,15 @@ def main():
               "so group names will be empty and no alert can be excluded "
               "by group.")
 
+    # One named alert, so its raw record is worth a call. A window is
+    # not: that is one call per alert on top of the pages, which is
+    # what takes this task out.
+    if ONLY_ALERT_ID and alerts:
+        mark = step("reading the process detail", mark)
+        detail = process_detail(ONLY_ALERT_ID)
+        if detail:
+            RAW_PROCESS[str(ONLY_ALERT_ID)] = detail
+
     mark = step("reading the field definitions", mark)
     global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS, LOOSE_NAMES
     KEY_NAMES = key_to_name(app)
@@ -3919,6 +4118,8 @@ def main():
               "query_blocks_dropped": sorted(set(DROPPED_BLOCKS)),
               "query_refusals": REFUSAL_TEXT[:6],
               "single_alert_id": ONLY_ALERT_ID or None,
+              "process_blocks": sum(d.get("count", 0)
+                                    for d in RAW_PROCESS.values()),
               "single_alert_filter_used": bool(ONLY_ALERT_ID and _id_filter_ok),
               "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},
               "write_refused": WRITE_REFUSED,
