@@ -68,7 +68,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-k asset-uuid"
+SCRIPT_VERSION = "poll 2026-12-10-l smaller-writes"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -118,12 +118,24 @@ TEXT_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 #: How to render it: "json" indented, "paths" as one a.b.c = value per line,
 #: or "both" with the paths first and the JSON after.
-DETAILS_FORMAT = "both"
+#: "json", "paths" or "both".
+#:
+#: json, not both. The paths listing is the same document written out a
+#: second time, one line per leaf, so "both" put two copies of every
+#: alert in the field - and the field is written on every record and
+#: read back in full by a refresh, which is the slowest thing either
+#: does.
+DETAILS_FORMAT = "json"
 
 #: Swimlane text fields have a size limit and a very long alert can exceed it.
 #: The text is cut at this length with a line saying so, rather than the write
 #: failing and losing the record.
-DETAILS_MAX_CHARS = 120000
+#: 20000, not 120000. A record carrying 120k of text costs that on
+#: every write, and a refresh reads it back before deciding whether
+#: anything changed: a single-alert refresh was moving a quarter of a
+#: megabyte to establish that nothing had. 20k holds the whole of an
+#: ordinary alert; the long ones say where they were cut.
+DETAILS_MAX_CHARS = 20000
 
 #: Alert key -> Swimlane field. The right side is either a display name, a
 #: field key, or a tuple of candidates tried in order - the first one the
@@ -699,11 +711,21 @@ NOW_DOING = ["starting"]
 
 
 def step(label, since=None):
-    """Close the stage that was running, and name the one starting now."""
+    """Close the stage that was running, and name the one starting now.
+
+    Printed, not whispered. Our own deadline returns the stage it was
+    in, but a run the PLATFORM kills returns nothing at all - and then
+    the only evidence left is what was already on stdout. One line per
+    stage is the difference between "Timeout Error" and knowing which
+    call did not come back.
+    """
     now = time.time()
     if since is not None and NOW_DOING[0]:
         STAGES.append((NOW_DOING[0], now - since))
+        print("... {} took {:.1f}s".format(NOW_DOING[0], now - since))
     NOW_DOING[0] = label
+    if label:
+        print("... {}".format(label))
     return now
 
 
