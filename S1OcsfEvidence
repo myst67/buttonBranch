@@ -1,5 +1,5 @@
 /*
- * s1 ocsf evidence v1.1.0
+ * s1 ocsf evidence v1.2.0
  *
  * The alert's process blocks, exactly as the console's OCSF Evidence tab
  * shows them: ten rows under a numbered Process heading, in the
@@ -40,17 +40,27 @@ const SOURCE_FIELDS = [
 // The rows, in the console's order. Each is a label and the paths
 // that may hold it; the first path with a value wins. Add or remove a
 // line here and the panel follows.
+// Two spellings each, because two different documents can end up in
+// that field. The OCSF record is snake_case and nests the parent under
+// parent_process; the unified alert is camelCase and flattens it to
+// parentName. Reading only the first found three rows out of ten.
 const ROWS = [
-  ['Process Name', ['name', 'file.name']],
-  ['Process Command Line', ['cmd_line']],
-  ['Process User Name', ['owner.name', 'user.name']],
-  ['Process File Name', ['file.name']],
-  ['Process File Path', ['file.path']],
-  ['Process File Hash Value (SHA1)', ['@SHA1']],
-  ['Process File Hash Value (SHA256)', ['@SHA256']],
-  ['Process PID', ['pid']],
-  ['Parent Process Name', ['parent_process.name']],
-  ['Parent Process Command Line', ['parent_process.cmd_line']],
+  ['Process Name', ['name', 'file.name', 'fileName']],
+  ['Process Command Line', ['cmd_line', 'cmdLine', 'commandLine']],
+  ['Process User Name', ['owner.name', 'user.name', 'owner', 'user',
+                         'userName', 'integrityLevel']],
+  ['Process File Name', ['file.name', 'fileName', 'name']],
+  ['Process File Path', ['file.path', 'filePath', 'path']],
+  ['Process File Hash Value (SHA1)', ['@SHA1', 'file.sha1', 'sha1',
+                                      'fileHashSha1']],
+  ['Process File Hash Value (SHA256)', ['@SHA256', 'file.sha256', 'sha256',
+                                        'fileHashSha256']],
+  ['Process PID', ['pid', 'processId', 'parent_process.child_pid']],
+  ['Parent Process Name', ['parent_process.name', 'parentName',
+                           'parentProcess.name', 'parentProcessName']],
+  ['Parent Process Command Line', ['parent_process.cmd_line',
+                                   'parentProcess.cmdLine',
+                                   'parentCmdLine', 'parentCommandLine']],
 ];
 
 const EMPTY_TEXT =
@@ -179,13 +189,24 @@ const HASH_NAMES = { 1: 'MD5', 2: 'SHA1', 3: 'SHA256', 4: 'SHA512' };
 function hashesOf(block) {
   const out = {};
   const list = dig(block, 'file.hashes');
-  if (!Array.isArray(list)) return out;
-  for (let i = 0; i < list.length; i++) {
-    const entry = list[i];
-    if (!entry || !entry.value) continue;
-    const name = HASH_NAMES[entry.algorithm_id] ||
-                 str(entry.algorithm) || str(entry.algorithm_id);
-    out[name] = entry.value;
+  if (Array.isArray(list)) {
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      if (!entry || !entry.value) continue;
+      const name = HASH_NAMES[entry.algorithm_id] ||
+                   str(entry.algorithm) || str(entry.algorithm_id);
+      out[name] = entry.value;
+    }
+  }
+  // The unified alert carries them as plain fields rather than as a
+  // list keyed by number, so both shapes are read.
+  const plain = [['SHA1', 'file.sha1'], ['SHA256', 'file.sha256'],
+                 ['MD5', 'file.md5']];
+  for (let i = 0; i < plain.length; i++) {
+    if (!out[plain[i][0]]) {
+      const value = dig(block, plain[i][1]);
+      if (value) out[plain[i][0]] = value;
+    }
   }
   return out;
 }
@@ -307,24 +328,28 @@ export default class extends SwimlaneElement {
     const source = this.sourceText();
     if (!source) return html`<p class="empty">${EMPTY_TEXT}</p>`;
 
-    const doc = jsonIn(source);
-    if (!doc) {
-      // No JSON in the field: fall back to the labelled block, which
-      // already carries these same rows under these same names.
-      const pairs = labelledPairs(source);
-      if (!pairs.length) {
-        return html`
-          <p class="empty">
-            The field holds no OCSF record this widget can read. Point
-            SOURCE_FIELDS at the field the poll writes it to.
-          </p>
-        `;
-      }
+    // The labelled block first. The poll writes it from the OCSF
+    // record and labels it with these exact ten names, so where it is
+    // present it is both complete and already in the console's words.
+    // The JSON in that same field is usually the unified alert, which
+    // carries three of the ten.
+    const pairs = labelledPairs(source);
+    if (pairs.length) {
       return html`
         <section>
           <h4>Process <span class="n">1</span></h4>
           <dl>${pairs.map((pair) => this.row(pair[0], pair[1]))}</dl>
         </section>
+      `;
+    }
+
+    const doc = jsonIn(source);
+    if (!doc) {
+      return html`
+        <p class="empty">
+          The field holds no OCSF record this widget can read. Point
+          SOURCE_FIELDS at the field the poll writes it to.
+        </p>
       `;
     }
 
