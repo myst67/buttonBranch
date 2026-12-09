@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-d prune-by-field"
+SCRIPT_VERSION = "poll 2026-12-10-e id-filter-fix"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -1131,10 +1131,13 @@ STATIC_QUERY_SCOPE = """
 #: own block rather than every field on the record.
 EXTRA_QUERY_BLOCKS = [
     ("scope", STATIC_QUERY_SCOPE),
+    # uid, tags and indicators are undefined on UnifiedAlert - the
+    # console said so by name, so they are not asked for rather than
+    # asked for and pruned every run. The uid the External ID field
+    # wants lives on the raw OCSF record, not on the alert.
     ("alert detail",
-     "uid labels result exclusionHash attackPathExists "
+     "labels result exclusionHash attackPathExists "
      "primaryIndicatorType aiInvestigationStatus attackSurfaces dataSources"),
-    ("tags", "tags { key value }"),
     ("attack paths", "attackPaths { name }"),
     ("incident", "incident { id name }"),
     ("resolve data", "resolveData { resolvedAt resolvedDuration }"),
@@ -1148,11 +1151,6 @@ EXTRA_QUERY_BLOCKS = [
     ("detection-time asset",
      "detectionTime { asset { ipV4 ipV6 domain osName osRevision policy "
      "consoleIpAddress } }"),
-    # MITRE hangs off the indicators, three levels down. A selection that
-    # stops short of it looks exactly like a console that does not have it.
-    ("mitre",
-     "indicators { name category "
-     "tactics { name techniques { name } } }"),
 ]
 
 #: How many times the selection may be narrowed before giving up on it
@@ -1894,23 +1892,35 @@ def fetch_page(after=None):
         return call()
     except RuntimeError as error:
         text = str(error)
-        if ONLY_ALERT_ID and _id_filter_ok and (
-                ALERT_ID_FILTER_FIELD in text or "fieldId" in text
-                or "FilterInput" in text):
+        # Not a substring test. ALERT_ID_FILTER_FIELD is "id", and
+        # "id" appears inside "FieldUndefined" - so a selection field
+        # this console does not have was read as a refused id filter,
+        # the filter was dropped, and the run went looking for one
+        # named alert in a fifteen-minute window. It found nothing and
+        # said nothing was there.
+        selection_error = ("FieldUndefined" in text
+                           or "edges/node/" in text
+                           or "is undefined" in text)
+        looks_like_the_filter = (
+            "FilterInput" in text
+            or "fieldId" in text
+            or re.search(r"(?<![A-Za-z0-9_]){}(?![A-Za-z0-9_])"
+                         .format(re.escape(ALERT_ID_FILTER_FIELD)), text))
+        if (ONLY_ALERT_ID and _id_filter_ok and looks_like_the_filter
+                and not selection_error):
             # Not every FilterInput exposes the id. Fall back to the window
             # and pick the alert out on this side - which only finds it if it
             # was created inside lookback_hours, so say so plainly.
-            say("this console will not filter on {!r} ({}). Fetching the "
+            print("this console will not filter on {!r} ({}). Fetching the "
                   "last {} instead and picking the alert out here - it will "
                   "only be found if it was created in that window; widen it "
                   "if it was not."
                   .format(ALERT_ID_FILTER_FIELD, text[:140], WINDOW_TEXT))
             _id_filter_ok = False
             return call()
-        rejected = _server_filter and any(
+        rejected = (_server_filter and not selection_error and any(
             word in text for word in ("FilterInput", "fieldId", "severity",
-                                      "WrongType", "ValidationError",
-                                      "Unknown field", "is undefined"))
+                                      "WrongType", "ValidationError")))
         if not rejected:
             raise
         say("the console rejected the severity filter ({}); fetching without "
