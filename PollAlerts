@@ -68,7 +68,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-l smaller-writes"
+SCRIPT_VERSION = "poll 2026-12-10-m bounded-raw"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -703,6 +703,21 @@ S1_TIMEOUT = 15
 #: Where each stage of a run spent its time, printed at the end whether or
 #: not VERBOSE is on. A run that is too slow and does not say where the time
 #: went can only be guessed at, and guessing has cost enough already.
+#: When this run began, for the stages that have to decide whether
+#: there is time left to do their work at all.
+#:
+#: The deadline we set only helps if it fires before the platform's,
+#: and on this tenant the platform's is under fifteen seconds - so a
+#: stage that takes ten is not something to report on afterwards, it
+#: is something not to start.
+RUN_STARTED = time.time()
+
+
+def seconds_left():
+    """What remains of this run's own deadline."""
+    return TASK_DEADLINE - (time.time() - RUN_STARTED)
+
+
 STAGES = []
 
 #: The stage running right now, so a run that never finishes can still say
@@ -1613,22 +1628,30 @@ def paths(value, prefix=""):
 
 
 
-def post_graphql(query, variables):
+def post_graphql(query, variables, timeout=None, attempts=None):
     """One GraphQL call, retrying the transient failures.
 
     The original called response.json() straight off the request. A 429 or a
     gateway error returns a body that is not the expected shape - sometimes not
     JSON at all - so the failure surfaced as a confusing parse error rather
     than as the rate limit it was.
+
+    timeout and attempts override the defaults for one call. A caller
+    that knows it is working inside a few seconds of a deadline needs
+    to be able to say so: four attempts with backoff between them can
+    outlast the whole run, and the retries help nothing if the task is
+    killed before the last one.
     """
     body = {"query": query, "variables": variables}
     last_error = None
+    call_timeout = S1_TIMEOUT if timeout is None else timeout
+    max_attempts = MAX_ATTEMPTS if attempts is None else max(1, attempts)
 
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    for attempt in range(1, max_attempts + 1):
         try:
             response = requests.post(API_URL, headers=HEADERS,
                                      data=json.dumps(body),
-                                     timeout=S1_TIMEOUT)
+                                     timeout=call_timeout)
         except requests.RequestException as error:
             last_error = "transport: {}".format(error)
             status = 0
@@ -1668,7 +1691,7 @@ def post_graphql(query, variables):
             raise RuntimeError("POST {} returned {}. {} Body: {}"
                                .format(API_URL, status, hint, (last_error or "")[:300]))
 
-        if attempt == MAX_ATTEMPTS:
+        if attempt == max_attempts:
             break
 
         # The server's own Retry-After beats a guess, because it is the only
@@ -1681,12 +1704,19 @@ def post_graphql(query, variables):
             except (TypeError, ValueError):
                 pass
         wait = min(wait, MAX_DELAY)
+        # Never sleep past the deadline. A backoff longer than the time
+        # left buys nothing: the platform kills the task mid-wait and
+        # the run reports nothing at all.
+        wait = min(wait, max(0, seconds_left() - 1))
+        if wait <= 0:
+            last_error = "{} (no time left to retry)".format(last_error)
+            break
         say("attempt {}/{} failed ({}); waiting {}s"
-              .format(attempt, MAX_ATTEMPTS, last_error, wait))
+              .format(attempt, max_attempts, last_error, wait))
         time.sleep(wait)
 
     raise RuntimeError("SentinelOne call failed after {} attempts. Last: {}"
-                       .format(MAX_ATTEMPTS, last_error))
+                       .format(max_attempts, last_error))
 
 
 def graphql_message(errors):
@@ -2315,12 +2345,28 @@ def first_of_list(items):
     return items[0] if items else None
 
 
+#: Why the raw record was not read, when it was not.
+RAW_SKIPPED = []
+
 #: alert id -> the process detail read from its OCSF record. Filled
 #: only for a named alert: alert(id:) { rawData } is one call, which is
 #: nothing for one alert and is the whole budget for a window of them.
 RAW_PROCESS = {}
 
 RAW_PROCESS_QUERY = "query R($id: ID!) { alert(id: $id) { rawData } }"
+
+
+#: The raw record is fetched only if this much of the deadline is
+#: still unspent, and it is given at most this long to answer.
+#:
+#: It is the one call a single-alert run makes that a window run does
+#: not, and the OCSF document is the largest thing this integration
+#: moves. Unbounded, it is what turns a run that would have finished
+#: into one the platform kills - and a killed run reports nothing, so
+#: the alert gets no record update either. Bounded, the worst case is
+#: an alert that syncs without its process block and says so.
+RAW_MIN_SECONDS_LEFT = 8
+RAW_MAX_SECONDS = 6
 
 
 def process_detail(alert_id):
@@ -2331,8 +2377,19 @@ def process_detail(alert_id):
     is the only thing that needs that document, so it is fetched only
     when one alert is named and never on a scheduled run.
     """
+    left = seconds_left()
+    if left < RAW_MIN_SECONDS_LEFT:
+        RAW_SKIPPED.append(
+            "only {:.0f}s of the {}s deadline left; the raw record needs "
+            "about {}s".format(left, TASK_DEADLINE, RAW_MAX_SECONDS))
+        print("not reading the raw record: {}".format(RAW_SKIPPED[0]))
+        print("the alert still syncs - raise task_seconds to get the "
+              "process block as well.")
+        return None
     try:
-        body = post_graphql(RAW_PROCESS_QUERY, {"id": alert_id})
+        body = post_graphql(RAW_PROCESS_QUERY, {"id": alert_id},
+                            timeout=min(S1_TIMEOUT, RAW_MAX_SECONDS),
+                            attempts=1)
     except Exception as error:
         print("could not read the raw record for {} ({}); the rest of the "
               "sync is unaffected.".format(alert_id, str(error)[:160]))
@@ -4036,6 +4093,7 @@ def main():
               "single_alert_id": ONLY_ALERT_ID or None,
               "process_blocks": sum(d.get("count", 0)
                                     for d in RAW_PROCESS.values()),
+              "raw_record_skipped": RAW_SKIPPED[0] if RAW_SKIPPED else None,
               "single_alert_filter_used": bool(ONLY_ALERT_ID and _id_filter_ok),
               "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},
               "write_refused": WRITE_REFUSED,
