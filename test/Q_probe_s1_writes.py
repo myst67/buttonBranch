@@ -48,7 +48,7 @@ import time
 
 import requests
 
-SCRIPT_VERSION = "update 2026-12-10-a four-fields"
+SCRIPT_VERSION = "update 2026-12-10-b show-payload"
 print("SentinelOne alert update, build {}".format(SCRIPT_VERSION))
 
 #: Seconds the whole run may take. The platform kills a task at a limit
@@ -203,6 +203,7 @@ def main():
     print("")
 
     rows, results, updated, failed, skipped = [], {}, [], {}, []
+    bodies = []
     for label, key, value in FIELDS:
         if value in (None, ""):
             skipped.append(label)
@@ -221,8 +222,11 @@ def main():
                 "viewType": "ALL",
                 "actions": [{"payload": payload_for(key, value)}]}
 
+        bodies.append([label, {"query": " ".join(query.split()),
+                               "variables": variables}])
         ok, code, api_code, message = call(query, variables)
-        results[label] = {"sent": value, "http_status": code,
+        results[label] = {"sent": value, "payload": bodies[-1][1],
+                          "http_status": code,
                           "api_code": api_code, "ok": ok,
                           "message": message}
         if ok:
@@ -242,6 +246,15 @@ def main():
     if skipped:
         print("")
         print("  not sent (no value given): {}".format(", ".join(skipped)))
+
+    # The exact body of each request, as it went over the wire. This is
+    # what a vendor ticket needs, and what settles an argument about
+    # whether a field was ever actually asked for.
+    print("")
+    print("  REQUEST PAYLOAD SENT")
+    for label, body in bodies:
+        print("    {}:".format(label))
+        print("      {}".format(json.dumps(body, sort_keys=True)))
     print("")
     print("  UPDATED means the console accepted the write. Severity "
           "cannot be set through this API.")
@@ -252,6 +265,7 @@ def main():
             "failed": failed,
             "skipped": skipped,
             "results": results,
+            "payloads": {label: body for label, body in bodies},
             "message": "{} of {} field(s) updated".format(
                 len(updated), len(rows))}
 
