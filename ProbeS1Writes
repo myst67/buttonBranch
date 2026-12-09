@@ -41,7 +41,7 @@ import time
 
 import requests
 
-SCRIPT_VERSION = "probe 2026-12-09-a"
+SCRIPT_VERSION = "probe 2026-12-09-b argument-types"
 print("SentinelOne write probe, build {}".format(SCRIPT_VERSION))
 
 #: Seconds the whole run may take, and one call's share of it. The
@@ -184,6 +184,66 @@ def alert_mutations():
     return found
 
 
+def describe_type(name, seen, depth=0):
+    """What an argument type actually accepts.
+
+    The reason this exists: the console has no updateAlertStatus. It has
+    alertTriggerActions(actions: TriggerActionInput), and whatever that
+    input holds is the only route to changing anything but a note. A
+    list of mutation names stops one step short of the answer.
+
+    Input objects are followed one level into their own fields, because
+    the useful part is usually nested - the action is an enum inside an
+    input inside the argument.
+    """
+    if not name or name in seen or depth > 2:
+        return
+    seen.add(name)
+    query = """
+    query D($name: String!) {
+      __type(name: $name) {
+        kind name description
+        enumValues { name description }
+        inputFields {
+          name description
+          type { kind name ofType { kind name ofType { kind name } } }
+        }
+      }
+    }
+    """
+    try:
+        response = requests.post(
+            API_URL, headers=HEADERS, timeout=HTTP_TIMEOUT,
+            data=json.dumps({"query": query, "variables": {"name": name}}))
+        body = response.json()
+    except Exception as error:
+        print("  {}: could not be read ({})".format(name, str(error)[:100]))
+        return
+    info = (body.get("data") or {}).get("__type")
+    if not info:
+        return
+    pad = "  " + "    " * depth
+    kind = info.get("kind")
+    if kind == "ENUM":
+        values = [v.get("name") for v in info.get("enumValues") or []]
+        print("{}{} (enum): {}".format(pad, name, ", ".join(values) or "none"))
+        return
+    fields = info.get("inputFields") or []
+    if not fields:
+        return
+    print("{}{} accepts:".format(pad, name))
+    nested = []
+    for field in fields:
+        inner = type_name(field.get("type"))
+        print("{}    {}: {}{}".format(
+            pad, field.get("name"), inner,
+            "   {}".format(str(field["description"])[:90])
+            if field.get("description") else ""))
+        nested.append(inner)
+    for inner in nested:
+        describe_type(inner, seen, depth + 1)
+
+
 def type_name(node):
     """A readable name for a possibly-wrapped GraphQL type."""
     while isinstance(node, dict):
@@ -255,6 +315,19 @@ def main():
         print("  {}({})".format(field.get("name"), args))
         if field.get("description"):
             print("      {}".format(str(field["description"])[:160]))
+
+    # And what those arguments accept. A mutation name on its own does
+    # not say how to use it, and alertTriggerActions is the only thing
+    # here that could change anything but a note.
+    if found:
+        print("")
+        print("=" * 68)
+        print("  WHAT THOSE ARGUMENTS ACCEPT")
+        print("=" * 68)
+        seen = set()
+        for field in sorted(found, key=lambda f: str(f.get("name"))):
+            for arg in field.get("args") or []:
+                describe_type(type_name(arg.get("type")), seen)
 
     planned = [a for a in attempts()
                if not ONLY or a[0].lower() in ONLY]
