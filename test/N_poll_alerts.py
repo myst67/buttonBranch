@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-c refresh-one-alert"
+SCRIPT_VERSION = "poll 2026-12-10-d prune-by-field"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -1158,7 +1158,11 @@ EXTRA_QUERY_BLOCKS = [
 #: How many times the selection may be narrowed before giving up on it
 #: and asking for the base fields alone. Each round is one call, and it
 #: happens on the first page only.
-MAX_QUERY_PRUNES = 4
+#:
+#: One per block plus a couple to spare: giving up early meant falling
+#: back to the base fields and losing every extra field because four
+#: names were wrong, which is the opposite of the point.
+MAX_QUERY_PRUNES = 14
 
 #: Status codes worth calling again. 429 is the rate limit; the 5xx entries are
 #: transient. A 4xx other than 429 will fail again identically.
@@ -1555,17 +1559,66 @@ def refused_names(error_text):
     return names
 
 
+def drop_field(text, name):
+    """Remove one field from a selection, with its braces if it has any.
+
+    Whole-block pruning threw away eight good fields to be rid of one
+    bad one, which is how a console that has 'labels' but not 'uid'
+    ended up returning neither. This takes out the named field only.
+    """
+    pattern = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name)
+                         + r"(?![A-Za-z0-9_])")
+    while True:
+        found = pattern.search(text)
+        if not found:
+            return text
+        start, end = found.span()
+        rest = text[end:]
+        stripped = rest.lstrip()
+        if stripped.startswith("{"):
+            # A block of its own: take it and everything it contains.
+            depth, index = 0, end + (len(rest) - len(stripped))
+            while index < len(text):
+                if text[index] == "{":
+                    depth += 1
+                elif text[index] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        index += 1
+                        break
+                index += 1
+            end = index
+        text = (text[:start] + " " + text[end:])
+
+
+def empty_selection(text):
+    """True when a block has nothing left to ask for."""
+    return not re.sub(r"[{}\s]", "", text)
+
+
 def prune_blocks(blocks, error_text):
-    """Drop the blocks this console refused. Returns (kept, dropped)."""
+    """Remove the fields this console refused. Returns (kept, dropped).
+
+    A block is dropped only when nothing is left of it; otherwise it
+    goes back with the offending field taken out and the rest intact.
+    """
     names = refused_names(error_text)
     if not names:
         return blocks, []
     kept, dropped = [], []
     for label, text in blocks:
-        if any(re.search(r"\b{}\b".format(re.escape(name)), text)
-               for name in names):
+        hits = [name for name in names
+                if re.search(r"(?<![A-Za-z0-9_]){}(?![A-Za-z0-9_])"
+                             .format(re.escape(name)), text)]
+        if not hits:
+            kept.append((label, text))
+            continue
+        for name in hits:
+            text = drop_field(text, name)
+        if empty_selection(text):
             dropped.append(label)
         else:
+            dropped.append("{} ({})".format(label, ", ".join(sorted(hits))))
             kept.append((label, text))
     return kept, dropped
 
@@ -3000,6 +3053,11 @@ UNRESOLVED_FIELDS = {}
 #: Selection blocks this console refused, for the run's own report.
 DROPPED_BLOCKS = []
 
+#: What the console said, per round. Without this the report names a
+#: block and not one field name, and the next guess is as blind as the
+#: last - which is exactly how this went wrong the first time.
+REFUSAL_TEXT = []
+
 
 def payload_for(flat, field_names):
     """The FIELD_MAP pairs this alert can actually fill."""
@@ -3682,6 +3740,7 @@ def main():
         except RuntimeError as error:
             if not any(word in str(error).lower() for word in UNDEFINED_FIELD):
                 raise
+            REFUSAL_TEXT.append(str(error)[:400])
             blocks, dropped = prune_blocks(blocks, str(error))
             if not dropped:
                 break
@@ -3698,9 +3757,13 @@ def main():
         DROPPED_BLOCKS.extend(dropped_blocks)
         QUERY = build_query(STATIC_QUERY_FIELDS)
         alerts = fetch_alerts()
-    if "scope" in dropped_blocks:
-        print("the scope fields are among them, so group names will be "
-              "empty and no alert can be excluded by group.")
+    # Asked of the selection that survived rather than of the dropped
+    # list, which now names fields as well as blocks: what matters is
+    # whether groupName is still being asked for, not how it went.
+    if not any("groupName" in text for _, text in blocks):
+        print("groupName is not among the fields this console will serve, "
+              "so group names will be empty and no alert can be excluded "
+              "by group.")
 
     mark = step("reading the field definitions", mark)
     global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS, LOOSE_NAMES
@@ -3780,6 +3843,9 @@ def main():
               "unknown_fields": sorted(UNKNOWN_FIELDS),
               "unresolved_fields": sorted(UNRESOLVED_FIELDS),
               "query_blocks_dropped": sorted(set(DROPPED_BLOCKS)),
+              "query_refusals": REFUSAL_TEXT[:6],
+              "single_alert_id": ONLY_ALERT_ID or None,
+              "single_alert_filter_used": bool(ONLY_ALERT_ID and _id_filter_ok),
               "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},
               "write_refused": WRITE_REFUSED,
               "skipped_calculated": sorted(SKIPPED_CALCULATED),
