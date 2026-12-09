@@ -41,7 +41,7 @@ import time
 
 import requests
 
-SCRIPT_VERSION = "probe 2026-12-09-d status-codes"
+SCRIPT_VERSION = "probe 2026-12-09-e actions-list"
 print("SentinelOne write probe, build {}".format(SCRIPT_VERSION))
 
 #: Seconds the whole run may take, and one call's share of it. The
@@ -350,6 +350,60 @@ def type_name(node):
     return "?"
 
 
+def full_type(node):
+    """The type exactly as the schema declares it, wrappers and all.
+
+    TriggerActionInput, [TriggerActionInput!]!, and so on. The wrappers
+    are the whole point: this console wants a LIST of actions, and a
+    single object is refused with a type mismatch that reads like a
+    permissions problem if the declaration is assumed rather than read.
+    """
+    if not isinstance(node, dict):
+        return "?"
+    kind = node.get("kind")
+    if kind == "NON_NULL":
+        return full_type(node.get("ofType")) + "!"
+    if kind == "LIST":
+        return "[" + full_type(node.get("ofType")) + "]"
+    return node.get("name") or "?"
+
+
+def is_list(node):
+    """True when the argument wants a list rather than one object."""
+    while isinstance(node, dict):
+        kind = node.get("kind")
+        if kind == "LIST":
+            return True
+        if kind == "NON_NULL":
+            node = node.get("ofType")
+            continue
+        return False
+    return False
+
+
+def trigger_parts(field):
+    """The alertTriggerActions call, built from this console's schema.
+
+    Returns (query, wants_a_list, arguments_we_are_not_sending). The
+    argument names and their types are read, never assumed, so a
+    console that renames or re-wraps one is followed rather than
+    guessed at.
+    """
+    args = {str(a.get("name")): a for a in (field.get("args") or [])}
+    sending = ("filter", "viewType", "actions")
+    decls, passes = [], []
+    for name in sending:
+        if name not in args:
+            continue
+        decls.append("${}: {}".format(name, full_type(args[name].get("type"))))
+        passes.append("{}: ${}".format(name, name))
+    query = ("mutation A({}) {{ alertTriggerActions({}) "
+             "{{ __typename }} }}".format(", ".join(decls),
+                                          ", ".join(passes)))
+    skipped = sorted(n for n in args if n not in sending)
+    return query, is_list(args.get("actions", {}).get("type")), skipped
+
+
 #: The writes worth attempting, as (name, query, variables).
 #:
 #: Names vary between console versions, so the schema listing above is
@@ -369,10 +423,14 @@ WANTED = [
     ("severity", "alertTriggerActions", "severity"),
 ]
 
+#: The alertTriggerActions call, as the schema declares it. Filled in
+#: at run time by trigger_parts(); this is only the fallback for a
+#: console that will not describe its own mutation.
 TRIGGER = ("mutation A($filter: OrFilterSelectionInput, "
-           "$viewType: ViewType, $actions: TriggerActionInput) "
+           "$viewType: ViewType, $actions: [TriggerActionInput!]!) "
            "{ alertTriggerActions(filter: $filter, viewType: $viewType, "
            "actions: $actions) { __typename } }")
+TRIGGER_WANTS_LIST = [True]
 
 
 def one_alert_filter():
@@ -415,6 +473,14 @@ def main():
 
     found = alert_mutations()
     available = {str(f.get("name")) for f in found}
+    by_name = {str(f.get("name")): f for f in found}
+
+    # How this console declares the call we are about to make.
+    trigger_query, skipped_args = TRIGGER, []
+    if "alertTriggerActions" in by_name:
+        trigger_query, wants_list, skipped_args = trigger_parts(
+            by_name["alertTriggerActions"])
+        TRIGGER_WANTS_LIST[0] = wants_list
 
     # What alertTriggerActions can carry. This is the list that answers
     # the question, and it is read from the console rather than assumed.
@@ -454,11 +520,21 @@ def main():
             print("    {:<22} {}".format(key, payload_doc.get(key, "")))
 
     # ---- the attempts ------------------------------------------------
-    results, statuses, rows = {}, {}, []
+    results, statuses, rows, sent = {}, {}, [], {}
     print("")
     print("=" * 70)
     print("  ATTEMPTS")
     print("=" * 70)
+    if "alertTriggerActions" in available:
+        print("  the call, as this console declares it:")
+        print("    {}".format(trigger_query))
+        print("    actions takes {}".format(
+            "a LIST of actions" if TRIGGER_WANTS_LIST[0]
+            else "one action object"))
+        if skipped_args:
+            print("    arguments not being sent: {}".format(
+                ", ".join(skipped_args)))
+        print("")
     for label, mutation, key in WANTED:
         if label not in doable:
             results[label] = "unsupported"
@@ -480,14 +556,17 @@ def main():
                 rows.append([label, mutation, "-", "-", "-",
                              "supported; give it a value to try"])
                 continue
-            query = TRIGGER
+            query = trigger_query
+            action = {"payload": payload}
             variables = {"filter": one_alert_filter(), "viewType": "ALL",
-                         "actions": {"payload": payload}}
+                         "actions": [action] if TRIGGER_WANTS_LIST[0]
+                         else action}
         if not APPLY:
             results[label] = "not attempted"
             rows.append([label, mutation, "-", "-", "-",
                          "apply=yes to send"])
             continue
+        sent[label] = variables
         ok, _ = post(query, variables, "{} via {}".format(label, mutation))
         results[label] = "accepted" if ok else "refused"
         statuses[label] = {"http_status": LAST[0],
@@ -500,6 +579,13 @@ def main():
                      "ACCEPTED" if ok else "REFUSED: {}".format(LAST[1])])
     table(rows, ["field", "mutation", "HTTP", "http status", "api code",
                  "result"])
+
+    if sent:
+        print("")
+        print("  exactly what was sent, per field:")
+        for label in sorted(sent):
+            print("    {}:".format(label))
+            print("      {}".format(json.dumps(sent[label], sort_keys=True)))
 
     # ---- every call, with its status -------------------------------
     if CALLS:
@@ -532,6 +618,8 @@ def main():
             "trigger_payload_accepts": sorted(payload_keys),
             "results": results,
             "response_status": statuses,
+            "sent": sent,
+            "trigger_query": trigger_query,
             "calls": [{"call": c[0], "http_status": c[1],
                        "http_reason": c[2], "api_code": c[3],
                        "ms": c[4], "outcome": c[5]} for c in CALLS],
