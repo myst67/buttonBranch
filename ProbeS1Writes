@@ -41,7 +41,7 @@ import time
 
 import requests
 
-SCRIPT_VERSION = "probe 2026-12-09-c readable"
+SCRIPT_VERSION = "probe 2026-12-09-d status-codes"
 print("SentinelOne write probe, build {}".format(SCRIPT_VERSION))
 
 #: Seconds the whole run may take, and one call's share of it. The
@@ -58,8 +58,23 @@ BODY_CHARS = 4000
 #: below is the thing worth reading and the raw exchange buried it.
 VERBOSE = False
 
-#: The status and message of the most recent call, for the table.
-LAST = [None, None]
+#: The most recent call, for the tables below:
+#: [http code, message, http reason, api error code, milliseconds]
+LAST = [None, None, None, None, None]
+
+#: Every call this run made, in order. The HTTP code alone never
+#: answers the question - a GraphQL refusal arrives inside a 200 - so
+#: both the transport status and the API's own code are kept.
+CALLS = []
+
+#: Reason phrases, for when the HTTP library does not hand one over.
+REASONS = {200: "OK", 201: "Created", 204: "No Content",
+           400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+           404: "Not Found", 405: "Method Not Allowed",
+           408: "Request Timeout", 422: "Unprocessable Entity",
+           429: "Too Many Requests", 500: "Internal Server Error",
+           502: "Bad Gateway", 503: "Service Unavailable",
+           504: "Gateway Timeout"}
 
 
 def _input(name, default=None, required=False):
@@ -106,6 +121,53 @@ def shorten(text, limit=BODY_CHARS):
     return text if len(text) <= limit else text[:limit] + "  ...(truncated)"
 
 
+def reason_of(response):
+    """The HTTP reason phrase - from the library, or by code."""
+    text = str(getattr(response, "reason", "") or "").strip()
+    if text:
+        return text
+    return REASONS.get(getattr(response, "status_code", None), "")
+
+
+def error_code(errors):
+    """The API's own code for a refusal, which is the useful one.
+
+    A GraphQL error carries its machine-readable code under
+    extensions.code; some consoles put it under extensions.errorCode or
+    name it in the exception. Whichever is there is reported verbatim.
+    """
+    for error in errors:
+        extensions = error.get("extensions") or {}
+        for key in ("code", "errorCode", "status", "statusCode"):
+            if extensions.get(key):
+                return str(extensions[key])[:40]
+        exception = extensions.get("exception") or {}
+        if isinstance(exception, dict) and exception.get("code"):
+            return str(exception["code"])[:40]
+        if error.get("errorType"):
+            return str(error["errorType"])[:40]
+    return "no code given"
+
+
+def status_line():
+    """The last call's status as one readable string, code included."""
+    code = LAST[0]
+    if code is None:
+        return "no reply"
+    return "{} {}".format(code, LAST[2] or "").strip()
+
+
+def finish(label, ok, body):
+    """Record the call, then hand post()'s answer back unchanged."""
+    CALLS.append([label,
+                  LAST[0] if LAST[0] is not None else "-",
+                  LAST[2] or "-",
+                  LAST[3] or "-",
+                  LAST[4] if LAST[4] is not None else "-",
+                  "OK" if ok else (LAST[1] or "failed")])
+    return ok, body
+
+
 def post(query, variables, label, show_body=True):
     """One call, with the request and the whole answer printed.
 
@@ -120,34 +182,48 @@ def post(query, variables, label, show_body=True):
         print("-" * 68)
         print("  query     : {}".format(" ".join(query.split())))
         print("  variables : {}".format(json.dumps(variables)))
+    LAST[:] = [None, None, None, None, None]
+    started = time.time()
     try:
         response = requests.post(
             API_URL, headers=HEADERS, timeout=HTTP_TIMEOUT,
             data=json.dumps({"query": query, "variables": variables}))
     except Exception as error:
-        print("  TRANSPORT FAILED: {}".format(error))
-        return False, {"transport_error": str(error)}
+        LAST[1] = "transport failed: {}".format(error)[:200]
+        LAST[2] = "no reply"
+        LAST[3] = "transport"
+        LAST[4] = int((time.time() - started) * 1000)
+        if VERBOSE:
+            print("  TRANSPORT FAILED: {}".format(error))
+        return finish(label, False, {"transport_error": str(error)})
 
-    LAST[:] = [response.status_code, None]
+    LAST[0] = response.status_code
+    LAST[2] = reason_of(response)
+    LAST[4] = int((time.time() - started) * 1000)
     try:
         body = response.json()
     except ValueError:
-        LAST[1] = shorten(response.text, 300)
-        return False, {"non_json": response.text[:500]}
+        LAST[1] = shorten(getattr(response, "text", ""), 300)
+        LAST[3] = "not JSON"
+        return finish(label, False,
+                      {"non_json": str(getattr(response, "text", ""))[:500]})
 
     if VERBOSE and show_body:
         print("  response  :")
         for line in shorten(json.dumps(body, indent=2)).splitlines():
             print("    " + line)
 
-    errors = body.get("errors")
+    errors = body.get("errors") or []
     if errors:
         LAST[1] = "; ".join(str(e.get("message")) for e in errors)[:200]
-        return False, body
+        LAST[3] = error_code(errors)
+        return finish(label, False, body)
     if response.status_code >= 300:
-        LAST[1] = "HTTP {}".format(response.status_code)
-        return False, body
-    return True, body
+        LAST[1] = "HTTP {} {}".format(response.status_code, LAST[2])
+        LAST[3] = str(response.status_code)
+        return finish(label, False, body)
+    LAST[3] = "none"
+    return finish(label, True, body)
 
 
 def alert_mutations():
@@ -378,7 +454,7 @@ def main():
             print("    {:<22} {}".format(key, payload_doc.get(key, "")))
 
     # ---- the attempts ------------------------------------------------
-    results, rows = {}, []
+    results, statuses, rows = {}, {}, []
     print("")
     print("=" * 70)
     print("  ATTEMPTS")
@@ -386,7 +462,8 @@ def main():
     for label, mutation, key in WANTED:
         if label not in doable:
             results[label] = "unsupported"
-            rows.append([label, "-", "-", "not supported by this console"])
+            rows.append([label, "-", "-", "-", "-",
+                         "not supported by this console"])
             continue
         if ONLY and label.lower() not in ONLY:
             continue
@@ -400,7 +477,7 @@ def main():
             payload = payload_for_field(key)
             if payload is None:
                 results[label] = "no value given"
-                rows.append([label, mutation, "-",
+                rows.append([label, mutation, "-", "-", "-",
                              "supported; give it a value to try"])
                 continue
             query = TRIGGER
@@ -408,19 +485,41 @@ def main():
                          "actions": {"payload": payload}}
         if not APPLY:
             results[label] = "not attempted"
-            rows.append([label, mutation, "-", "apply=yes to send"])
+            rows.append([label, mutation, "-", "-", "-",
+                         "apply=yes to send"])
             continue
         ok, _ = post(query, variables, "{} via {}".format(label, mutation))
         results[label] = "accepted" if ok else "refused"
-        rows.append([label, mutation, LAST[0] or "-",
+        statuses[label] = {"http_status": LAST[0],
+                           "http_reason": LAST[2],
+                           "api_code": LAST[3],
+                           "ms": LAST[4],
+                           "message": LAST[1]}
+        rows.append([label, mutation, LAST[0] if LAST[0] is not None else "-",
+                     LAST[2] or "-", LAST[3] or "-",
                      "ACCEPTED" if ok else "REFUSED: {}".format(LAST[1])])
-    table(rows, ["field", "mutation", "HTTP", "result"])
+    table(rows, ["field", "mutation", "HTTP", "http status", "api code",
+                 "result"])
+
+    # ---- every call, with its status -------------------------------
+    if CALLS:
+        print("")
+        print("=" * 70)
+        print("  API RESPONSE STATUS - EVERY CALL THIS RUN MADE")
+        print("=" * 70)
+        table(CALLS, ["call", "HTTP", "http status", "api code", "ms",
+                      "outcome"])
+        print("")
+        print("  HTTP is the transport code; api code is what the console "
+              "itself called the outcome.")
+        print("  A refusal arrives inside a 200, so 200 with an api code "
+              "that is not 'none' is a refusal.")
 
     if APPLY:
         print("")
-        print("  'accepted' means the API returned no error. Open the alert "
-              "and confirm which of these actually changed - a 200 with no")
-        print("  errors block is not the same as a field that moved.")
+        print("  'accepted' means HTTP 2xx and no errors block. Open the "
+              "alert and confirm which of these actually changed - a 200")
+        print("  with no errors block is not the same as a field that moved.")
     else:
         print("")
         print("  nothing was sent. Pass apply=yes to attempt them.")
@@ -432,6 +531,10 @@ def main():
                                   if v == "unsupported"),
             "trigger_payload_accepts": sorted(payload_keys),
             "results": results,
+            "response_status": statuses,
+            "calls": [{"call": c[0], "http_status": c[1],
+                       "http_reason": c[2], "api_code": c[3],
+                       "ms": c[4], "outcome": c[5]} for c in CALLS],
             "message": "{} of {} field(s) can be changed through this API"
                        .format(len(doable), len(WANTED))}
 
