@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-a full-selection"
+SCRIPT_VERSION = "poll 2026-12-10-b refresh-existing"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -1236,7 +1236,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name", "alert_id",
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "page_size", "max_pages", "task_seconds",
-    "exclude_groups",
+    "exclude_groups", "update_existing", "raw_data",
 }
 
 
@@ -1353,6 +1353,22 @@ max_pages = whole("max_pages", 10)
 
 # The input wins, so one alert can be fetched without editing the script.
 ONLY_ALERT_ID = str(_input("alert_id", ONLY_ALERT_ID) or "").strip()
+
+# Refresh what is already in Swimlane, rather than leaving it alone.
+#
+# It was a constant here and nothing read the input, so a task that
+# passed update_existing=true was obeyed by nothing and said nothing -
+# the quietest kind of no. It is an input now, and place() honours it.
+#
+# Off by default and worth leaving off for a 2-minute poll: a refresh
+# costs a search that returns the whole record and then a save, per
+# alert. With a single alert_id that is two calls; across a window it
+# is the budget.
+if str(_input("update_existing", "") or "").strip().lower().startswith(
+        ("y", "t", "1")):
+    UPDATE_EXISTING = True
+    say("refreshing records that already exist. Analyst-owned fields are "
+        "left as they are.")
 #: Set False if the console turns the id filter down, so the alert is picked
 #: out of the window on this side instead.
 _id_filter_ok = bool(ONLY_ALERT_ID)
@@ -3503,12 +3519,84 @@ def exists(app, alert_id):
     return bool(list(app.records.search(query, limit=1)))
 
 
-def place(app, flat, field_names):
-    """Create a record for this alert, or leave the one it has alone.
+def find_record(app, alert_id):
+    """The whole record for this alert, or None.
 
-    The whole of what a poll does. No refresh: the console does not
-    revise an alert after it raises it, so a second write could only put
-    the original values back over whatever has happened to the case.
+    Deliberately not exists(): a refresh has to write to the record, and
+    for that it needs the record rather than one column of it. This is
+    the expensive read the poll avoids, which is why it happens only
+    when update_existing asks for it.
+    """
+    query = (KEY_FIELD, EQ, alert_id)
+    try:
+        found = list(app.records.search(query, limit=1))
+    except Exception as error:
+        say("  {}: could not read the existing record ({})"
+            .format(alert_id, str(error)[:120]))
+        return None
+    return found[0] if found else None
+
+
+def same_value(current, wanted):
+    """True when writing this would change nothing."""
+    if current in (None, "") and wanted in (None, ""):
+        return True
+    return str(current).strip() == str(wanted).strip()
+
+
+def refresh(record, flat, values, field_names, alert_id):
+    """Write the sync's values onto a record that already exists.
+
+    What an analyst owns is left alone - keep_analyst_values drops a
+    status the console would push back from On Hold, and a time to
+    respond already measured is never overwritten. Everything else is
+    the console's to correct.
+
+    Only fields that would actually change are written, so a record
+    the sync already agrees with costs a read and no save.
+    """
+    wanted = keep_analyst_values(record, values)
+    wanted = clear_emptied(record, flat, wanted, field_names)
+    wanted.update(response_values(record, flat, field_names))
+
+    changed = {}
+    for field, value in wanted.items():
+        if field in UNKNOWN_FIELDS or field == resolve_field(KEY_FIELD):
+            continue
+        try:
+            current = record[field]
+        except Exception:
+            continue                   # not addressable; nothing to compare
+        if same_value(current, value):
+            continue
+        changed[field] = value
+    if not changed:
+        return "already current"
+
+    for field, value in changed.items():
+        try:
+            record[field] = value
+        except Exception as error:
+            say("  {}: {!r} refused {!r} ({})".format(
+                alert_id, field, value, str(error)[:100]))
+            changed.pop(field, None)
+    if not changed:
+        return "already current"
+    record.save()
+    verify_written(record, changed, alert_id)
+    say("  {}: updated {} field(s): {}".format(
+        alert_id, len(changed), ", ".join(sorted(changed))[:200]))
+    return "updated"
+
+
+def place(app, flat, field_names):
+    """Create a record for this alert, refresh it, or leave it alone.
+
+    A poll creates. The console does not revise an alert after it raises
+    it, so a second write could only put the original values back over
+    whatever has happened to the case - which is why a refresh happens
+    only when update_existing asks for one, and leaves the fields an
+    analyst owns untouched when it does.
     """
     alert_id = flat.get("id")
     if not alert_id:
@@ -3527,7 +3615,11 @@ def place(app, flat, field_names):
     # alert in the window to learn one bit, "it is already here".
     #
     # One column of one record answers the same question.
-    if exists(app, alert_id):
+    if UPDATE_EXISTING:
+        record = find_record(app, alert_id)
+        if record is not None:
+            return refresh(record, flat, values, field_names, alert_id)
+    elif exists(app, alert_id):
         return "already stored"
     try:
         created = app.records.create(**values)
@@ -3614,7 +3706,7 @@ def main():
                 "message": refusal}
 
     counts = {"created": 0, "already stored": 0, "excluded": 0,
-              "skipped": 0, "failed": 0}
+              "skipped": 0, "failed": 0, "updated": 0, "already current": 0}
     failures, excluded_by = [], {}
     started = time.time()
     slowest, seen, stopped = 0.0, 0, None
@@ -3651,9 +3743,10 @@ def main():
         print("{} of {} alert(s) carried no group name, so the group "
               "exclusion could not apply to them"
               .format(NO_GROUP_NAME[0], len(alerts)))
-    print("{} alert(s): {} created, {} already stored, {} excluded, "
-          "{} skipped, {} failed".format(
-              len(alerts), counts["created"], counts["already stored"],
+    print("{} alert(s): {} created, {} updated, {} already current, "
+          "{} already stored, {} excluded, {} skipped, {} failed".format(
+              len(alerts), counts["created"], counts["updated"],
+              counts["already current"], counts["already stored"],
               counts["excluded"], counts["skipped"], counts["failed"]))
     print("where the time went: {}".format(
         ", ".join("{} {:.1f}s".format(label, secs) for label, secs in STAGES)))
