@@ -1,16 +1,13 @@
 """SentinelOne unified alerts -> Swimlane 10.x case management records.
 
-Two modes, set by DISCOVERY below.
+A window of alerts, placed once. New alerts get a record; alerts
+already stored are left alone, and the run reports a count of each.
 
-  DISCOVERY = True   Calls the API, prints exactly what came back, and writes
-                     nothing. Run this first: it answers "what data am I
-                     actually getting" and prints the app's field names beside
-                     the alert's keys so the mapping can be filled in from
-                     evidence rather than guessed.
-
-  DISCOVERY = False  Normal run: creates a record for a new alert, updates the
-                     record for one already stored, and reports a count of
-                     each at the end.
+One named alert is the other way to run it: the window is set aside,
+that alert's record is refreshed rather than skipped, and its OCSF raw
+record is fetched for the process block and the Threat Info columns -
+one extra call, which is affordable for one alert and is not
+affordable for a window of them.
 
 Inputs expected on the task
 ---------------------------
@@ -22,8 +19,13 @@ lookback_minutes  wins over lookback_hours when set   (optional)
                   Use it for a frequent poll: lookback_hours is a whole
                   number of hours, so the smallest window it can ask for
                   is an hour, re-fetched in full on every run.
+alert_id          one alert, refreshed, with its raw record (optional)
+update_existing   "no" to leave that one alert's record alone (optional)
+list_fields       describe a console type and stop     (optional)
+exclude_groups    scope groups never to store         (optional)
 page_size         default 100, max 1000              (optional)
 max_pages         default 10, a stop on runaway paging (optional)
+task_seconds      the run's own deadline, default 30  (optional)
 """
 
 import json
@@ -66,7 +68,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-h threat-info"
+SCRIPT_VERSION = "poll 2026-12-10-i trimmed"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -76,9 +78,6 @@ def say(*args, **kwargs):
     """print(), unless the run is meant to be quiet."""
     if VERBOSE:
         print(*args, **kwargs)
-
-#: True inspects and prints; False writes records. Start with True.
-DISCOVERY = False
 
 #: The Swimlane application alerts are stored in. Pass app_name as an input to
 #: override it, so the same script can serve dev and prod without an edit.
@@ -345,19 +344,6 @@ EXCLUDE_GROUPS = {"safebreach"}
 #: matches nothing can be told from one with nothing to match on.
 NO_GROUP_NAME = [0]
 
-#: Print the first response body exactly as SentinelOne sent it, before any
-#: parsing or flattening. This is the only view that shows what the API really
-#: returned rather than what this script made of it.
-RAW_RESPONSE = False
-
-#: How much of a raw dump to print. The task log truncates eventually; raise
-#: this if an alert is cut off mid-object.
-RAW_CHARS = 120000
-
-#: How many "a.b.c = value" lines to print from the response. One alert with
-#: every nested object expanded runs to a few hundred.
-RAW_LINES = 3000
-
 #: SLA targets in minutes, by severity, lowercased. These are policy: nothing
 #: in a SentinelOne alert says what your targets are, so they are declared
 #: here and the clock is measured against them.
@@ -563,21 +549,6 @@ ANALYST_OWNED = {
                "auto closed", "bulk closed"},
 }
 
-#: Stamp a response time when a sync first sees an alert that has been acted
-#: on, having previously seen it untouched.
-#:
-#: SentinelOne records that an analyst acted - analystVerdict leaves UNDEFINED,
-#: status leaves NEW, a note appears - but never when. The only honest reading
-#: available here is "between the previous sync and this one", so the figure is
-#: accurate to the interval this script runs on: hourly runs give hourly
-#: resolution. A tighter number has to come from the Swimlane record's own
-#: status change, or from the first note's timestamp via the notes API.
-#:
-#: Nothing is stamped for an alert that already shows a response the first
-#: time it is seen: the response happened before this script was watching, and
-#: an invented duration is worse than an empty field.
-DETECT_RESPONSE_ON_SYNC = True
-
 #: What a run does with an alert whose record is already in Swimlane.
 #:
 #: False leaves it entirely alone. This is the setting a frequent poll
@@ -663,19 +634,6 @@ CONSTANT_FIELDS = {
         "SentinelOne",
 }
 
-#: Fill a constant on a record that already exists and has none.
-#:
-#: UPDATE_EXISTING False leaves an existing record completely alone, which
-#: is right for everything the console sends - it would undo the analyst's
-#: triage. A constant is different: it says where the record came from,
-#: the console has no opinion about it, and a record created before the
-#: constant existed simply has a blank where the answer belongs.
-#:
-#: Only a blank is ever filled. A field that already holds something is
-#: left exactly as it is, so this cannot overwrite anybody's work, which
-#: is the whole reason an existing record is otherwise untouched.
-BACKFILL_CONSTANTS = True
-
 #: Seconds any one Swimlane call may take.
 #:
 #: The SDK's own default is 60, which is a long time to find out a call is
@@ -744,65 +702,6 @@ def step(label, since=None):
 TASK_DEADLINE = 6
 
 
-#: Walk a long window in slices of this many minutes, one fetch each.
-#:
-#: 0 fetches the whole window in one go, which is what a two minute poll
-#: wants. A backfill does not: two days is one enormous fetch, one
-#: enormous page walk, and a task killed partway with nothing to show.
-#: 100 slices it into pieces small enough that each finishes.
-#:
-#: Slices are walked oldest first, so a run that stops partway has done a
-#: contiguous stretch and the rest is one date forward - not a scattering.
-SLICE_MINUTES = 0
-
-#: Start the walk here instead of at the beginning of the window.
-#:
-#: A run that runs out of time prints the boundary it reached. Pass that
-#: back as resume_from and the next run carries on from it. No state is
-#: kept anywhere: the boundary is the state, and it is in the output.
-#: Given as an input, not edited here.
-RESUME_FROM = ""
-
-#: Which node selection to try first.
-#:
-#: "static"     STATIC_QUERY_FIELDS, and introspect only if the console
-#:              rejects it.
-#: "introspect" build from the schema on every run.
-#:
-#: Static first, because introspection is the one cost this sync pays on
-#: every run that has nothing to do with how much work the run has: four
-#: calls at AUTO_QUERY_DEPTH 4, falling back through 3, 2 and 1 if the
-#: console refuses, before a single alert is fetched. The counting task
-#: next to this one asks the same console for the same window with a
-#: fixed query and comes back in seconds, which is the measurement that
-#: settled it.
-#:
-#: Nothing is lost by trying. A static field the console does not have is
-#: named in the error, the schema is introspected, and the run carries on
-#: - one wasted round trip rather than a run that never starts.
-QUERY_FIRST = "static"
-
-
-#: Create new records this many at a time, in one request each.
-#:
-#: 0 creates them one by one, which is what this did: one HTTP round trip
-#: per alert, measured at twenty alerts in thirty-five seconds. A backfill
-#: of a few thousand at that rate is dozens of runs.
-#:
-#: bulk_create sends a batch in one request. The SDK says two things about
-#: it that shape the code below: it does not return the records it made,
-#: so a created record cannot be read back and verified, and a validation
-#: failure anywhere in a batch aborts the whole batch - none of them are
-#: created. So a batch that fails is retried one at a time, which finds
-#: the offending alert, names it, and stores the rest.
-#:
-#: Only creates are batched. An update has to read the record first and
-#: is left alone.
-BULK_CREATE = 50
-
-#: New records waiting to be written, and the ids they carry.
-PENDING = []
-PENDING_IDS = []
 
 #: Count, do not write.
 #:
@@ -843,10 +742,6 @@ RECONCILE = False
 #: Set it comfortably under whatever Swimlane allows the task.
 RUN_BUDGET_SECONDS = 240
 
-#: Stop after this many records are written, whatever the clock says.
-#: 0 means no limit. A blunter version of the budget above, for a tenant
-#: whose saves are slow enough that a count is easier to reason about.
-MAX_WRITES_PER_RUN = 0
 #: The writing budget has to end before the task does, or it never gets to
 #: stop cleanly: the hard deadline fires first, the run is cut off mid
 #: slice, and the one thing the next run needs - the boundary to resume
@@ -932,41 +827,6 @@ PLACED_SO_FAR = [0]
 RESUME_AT = [None]
 
 
-#: How the "is this alert already stored" question is asked.
-#:
-#: "bulk" reads the Alert IDs already on the application once, at the start
-#: of the run, and answers from that set. One search, one column, a
-#: thousand records a page.
-#:
-#: "each" asks Swimlane once per alert, which is what this did before. On a
-#: fifteen minute window that is a handful of searches and costs nothing. On
-#: a twenty-four hour sweep it is one Swimlane round trip for every alert in
-#: the day, serially, and that is what runs out of time - not SentinelOne,
-#: which hands over a thousand alerts in one request.
-#:
-#: With UPDATE_EXISTING False the bulk set answers completely and no
-#: per-alert search is made at all. With it True the set still saves the
-#: search for every alert that turns out to be new.
-EXISTING_CHECK = "auto"
-
-#: Below this many alerts in a run, one search per alert is cheaper than
-#: the bulk read, so "auto" asks per alert.
-#:
-#: The bulk read is one request per thousand records ON THE APPLICATION,
-#: not per alert in the window, so its cost has nothing to do with how
-#: much work this run has to do. Fetching a hundred thousand stored ids to
-#: place three alerts is the slower way round, and fetching them to place
-#: one - which is what a single alert_id run does - is absurd.
-BULK_MIN_ALERTS = 25
-
-#: Stop the bulk read above this many records and use per-alert searches
-#: instead.
-#:
-#: A capped read is a set with holes in it, and a hole means an alert whose
-#: record exists is not found and a second record is created for it. So a
-#: truncated set is thrown away rather than used, and the run says so.
-BULK_MAX_RECORDS = 50000
-
 #: Fields this application stores as numbers, by name and by key. Filled
 #: once per run; empty where the definitions could not be read, and then
 #: nothing is checked and the SDK's own error stands.
@@ -998,11 +858,6 @@ SKIPPED_CALCULATED = set()
 #: all: the record simply had a blank in it and the run looked clean. That
 #: is the exact failure this script exists to make visible.
 WRITE_REFUSED = {}
-
-#: Alert IDs already on the application, filled once per run when
-#: EXISTING_CHECK is "bulk". Added to as records are created, so an alert
-#: appearing twice in one window is not created twice.
-KNOWN_IDS = None
 
 #: Values meaning "nobody has acted yet". Anything else counts as a response.
 UNTOUCHED_VERDICTS = {"undefined", "", "none"}
@@ -1057,62 +912,9 @@ FALLBACKS = {
     "filePath": ("processFilePath",),
 }
 
-#: Keys that exist to feed FALLBACKS rather than to be written anywhere.
-#: Without this they are listed as unmapped on every run, which reads as
-#: something missing when it is the opposite.
-SOURCES_ONLY = {"uid", "rawUid", "findingUid", "analyticsUid",
-                "stateId", "statusId", "rawState"}
-
 #: Keys whose value is an ISO timestamp and must reach Swimlane as a datetime.
 DATE_KEYS = {"detectedAt", "createdAt", "updatedAt", "firstSeenAt", "lastSeenAt",
              "detectionTime", "openedTime", "resolvedTime"}
-
-#: Build the query from the schema the console actually exposes, rather than
-#: from a fixed list. GraphQL rejects the whole query when one field is
-#: undefined and names only the first, so a hand-written selection costs a
-#: round trip per missing field. Set False to use STATIC_QUERY_FIELDS below.
-AUTO_QUERY = True
-
-#: How deep to follow object fields when building the selection. The raw data
-#: field is meant to hold everything the alert carries, and a shallow
-#: selection is the one thing that makes that impossible - a field the query
-#: never asked for cannot appear in the response, in the details field, or in
-#: the discovery listing, and looks exactly like a field the console does not
-#: have. So this asks for everything within reach.
-#:
-#: 4 reaches indicators -> tactics -> techniques -> name, which is the deepest
-#: thing seen on a live tenant. Each level multiplies the query, and a console
-#: may refuse one this large on depth or complexity grounds - so a refusal is
-#: not fatal: AUTO_QUERY_FALLBACKS are tried in turn and the run says which
-#: depth it settled on. Lower this if the response is larger than wanted.
-AUTO_QUERY_DEPTH = 4
-
-#: Depths to try, in order, when the console refuses the query built at
-#: AUTO_QUERY_DEPTH. The last of these is shallow enough that no console has
-#: been seen to refuse it.
-AUTO_QUERY_FALLBACKS = (3, 2, 1)
-
-#: Field name -> how deep to follow that one branch, overriding
-#: AUTO_QUERY_DEPTH from that point down.
-#:
-#: This is what MITRE needs. The console's Raw Data tab shows tactics and
-#: techniques, but they are not alert fields - they hang off the indicators,
-#: three or four levels down (indicators -> tactics -> techniques -> name), so
-#: a selection that stops at 2 never asks for them and the response looks as
-#: though the console does not have them.
-#:
-#: Only branches named here go deeper, so the query grows where it needs to
-#: and nowhere else. A name that is not on this schema is ignored.
-DEEP_FIELDS = {
-    "indicators": 4,
-    "indicator": 4,
-    "tactics": 4,
-    "techniques": 3,
-    "mitre": 4,
-    "mitreAttack": 4,
-    "attackTechniques": 3,
-    "analytics": 3,
-}
 
 #: Used only when AUTO_QUERY is False, or introspection is not permitted.
 STATIC_QUERY_FIELDS = """
@@ -1256,7 +1058,7 @@ KNOWN_INPUTS = {
     "s1_console_url", "app_name", "alert_id",
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "page_size", "max_pages", "task_seconds",
-    "exclude_groups", "update_existing", "raw_data", "list_fields",
+    "exclude_groups", "update_existing", "list_fields",
 }
 
 
@@ -1654,27 +1456,6 @@ query listAlerts($filters: [FilterInput!], $sortBy: String!, $sortOrder: SortOrd
 """ % node_fields
 
 
-INTROSPECT = """
-query IntrospectType($name: String!) {
-  __type(name: $name) {
-    name
-    kind
-    possibleTypes { kind name }
-    fields {
-      name
-      args { name type { kind name ofType { kind name } } }
-      type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }
-    }
-  }
-}
-"""
-
-
-
-
-
-
-_type_cache = {}
 
 
 
@@ -1683,16 +1464,6 @@ _type_cache = {}
 
 
 
-#: reason -> the field paths left out of the selection for it. The honest
-#: answer to "is everything being fetched": these are what is not, and why.
-SKIPPED = {}
-
-
-
-
-#: The discovered plan for fetching a raw record, or False once the schema has
-#: been read and found not to offer one. None means "not looked yet".
-_RAW_PLAN = None
 
 
 
@@ -1701,9 +1472,11 @@ _RAW_PLAN = None
 
 
 
-#: The raw dump is worth seeing once, not once per page and not for the
-#: introspection call that happens first.
-_raw_printed = False
+
+
+
+
+
 
 
 def paths(value, prefix=""):
@@ -1860,10 +1633,6 @@ UNDEFINED_FIELD = ("cannot query field", "undefined field", "fieldundefined",
 REFUSED_FILTER = ("filterinput", "fieldid", "severity", "wrongtype",
                   "validationerror")
 
-#: True once the schema has been read, so a rejected static query costs one
-#: introspection and not one per page.
-_introspected = False
-
 
 
 
@@ -1956,12 +1725,6 @@ QUERY = None
 
 
 
-
-#: Signs that the query itself was refused for its size, rather than for
-#: naming something the schema does not have. A rejection of that second kind
-#: must not be retried shallower - it would hide the real cause.
-TOO_BIG = ("depth", "complexity", "too large", "exceeds", "maximum",
-           "cost", "nesting", "limit")
 
 
 
@@ -3573,108 +3336,6 @@ def response_values(record, flat, field_names):
     return values
 
 
-#: Set False once the fields are confirmed working, to keep the task log
-#: short. One alert is traced, not every alert, so the cost is a few lines.
-TRACE_SELECTIONS = True
-
-#: Fetch each alert's raw OCSF record as a second GraphQL call.
-#:
-#: The record behind the console's Raw data tab is not a field on the alert -
-#: a full depth-4 selection with nothing left out does not contain it - but it
-#: is served by the same endpoint, as a per-alert lookup. Palo Alto's
-#: SentinelOne integration exposes it as sentinelone-get-alert-with-raw-
-#: indicators, taking an alert_id and returning "Full OCSF-formatted raw data
-#: object for the alert", so the data is reachable; the field names are not
-#: published, and differ between console versions, so they are discovered from
-#: the schema rather than guessed.
-#:
-#: This costs ONE EXTRA CALL PER ALERT. On a two-hour window of sixty alerts
-#: that is sixty calls on top of the page fetches, which is worth it for a
-#: single alert being investigated and usually not for a scheduled sync. Hence
-#: off by default, and limited when on.
-FETCH_RAW_DATA = True
-
-#: ...but only where the cost is worth paying, and a scheduled sync is not
-#: where. The comment above has said so all along and the flag did not
-#: enforce it.
-#:
-#: What it costs on an ordinary run: one introspection of the console's
-#: schema - raw_data_plan reads the root Query type to find out how to ask
-#: - and then one HTTP call for every alert in the window, up to a hundred.
-#: A window with thirty alerts is thirty-one extra calls that nothing in
-#: the sync's own mapping needs. A schema walk is what made every run at
-#: the start of this work time out, and this path was never covered by
-#: QUERY_FIRST.
-#:
-#: And it exactly matches which runs survive: a single alert_id fetches
-#: one raw record, a scheduled run fetches up to a hundred.
-#:
-#: So: a named alert gets its raw record, because that is somebody looking
-#: at one alert and waiting. Everything else does not, unless raw_data=yes
-#: asks for it.
-_raw_wanted = str(_input("raw_data", "") or "").strip().lower()
-RAW_DATA_FORCED = _raw_wanted.startswith(("y", "t", "1"))
-if FETCH_RAW_DATA and not (ONLY_ALERT_ID or RAW_DATA_FORCED):
-    FETCH_RAW_DATA = False
-    print("not fetching raw records: that is an introspection plus a call "
-          "per alert, and no alert_id was named. Pass raw_data=yes to "
-          "fetch them anyway.")
-
-#: Never fetch the raw record for more than this many alerts in one run, so a
-#: wide window cannot quietly make hundreds of calls. Raise it if a sync must
-#: carry the record for every alert; the cost is one call each.
-RAW_DATA_MAX_ALERTS = 100
-
-#: How many raw records to print in full in the task log. The field on the
-#: record holds all of them regardless - this is only about what is readable
-#: in the log, where a hundred OCSF documents would bury everything else. The
-#: alert named by ONLY_ALERT_ID is always printed, however this is set.
-DUMP_RAW_RECORDS = 1
-
-#: Field names on a single-alert query that may hold the raw record, tried in
-#: order. The first the schema actually has is used.
-RAW_DATA_FIELDS = ("rawData", "rawJson", "raw", "ocsf", "ocsfEvidence",
-                   "evidence", "rawIndicators", "indicators", "observables")
-
-#: Root query names that look like "one alert by id", tried before falling
-#: back to any root query taking a single id-shaped argument.
-SINGLE_ALERT_QUERIES = ("alert", "unifiedAlert", "alertById", "getAlert")
-
-#: Words to hunt for across the whole GraphQL schema, printed with each
-#: match's type and arguments.
-#:
-#: This exists because the console's Raw data tab and the unified alert are
-#: two different documents. The tab shows an OCSF record - snake_case, with
-#: finding_info, related_events and attacks[].tactic - while the alert is
-#: camelCase with analytics, assets and attackPaths. The MITRE detail is in
-#: the first and simply is not in the second, so no depth setting on
-#: UnifiedAlert will ever reach it. What it needs is a different field, or a
-#: different root query, and this names the candidates rather than guessing.
-FIND_IN_SCHEMA = ("raw", "ocsf", "evidence", "json", "finding", "event",
-                  "indicator", "attack", "tactic", "technique", "mitre",
-                  "threat", "payload", "detail")
-
-#: Introspect the root Query type and print every query the console offers,
-#: with its arguments. "alerts" is the only one this script uses, and if the
-#: raw record is reachable at all it is reachable through one of the others.
-LIST_ROOT_QUERIES = True
-
-#: Field names or keys whose raw definition is printed, exactly as the SDK
-#: reports it. This is the one thing that settles a dropdown that will not
-#: populate: it shows whether the field is a selection field at all, and under
-#: which key its options are listed - which differs between builds, and an
-#: option list looked for under the wrong name reads as no options and sends
-#: the console's wording instead. Matched loosely, so "severity" catches
-#: Severity Dropdown and severity-dropdown alike. Empty to print nothing.
-DUMP_FIELD_DEFS = {"severity-dropdown", "alert-status"}
-
-#: Extra alert keys to trace alongside the dropdowns. Add the key of any field
-#: that is coming out empty: the trace separates the causes, which the empty
-#: field cannot. "" is accepted as a key so a whole-record trace is possible
-#: by listing FIELD_MAP's keys here.
-TRACE_FIELDS = {"assigneeEmail", "assigneeName", "_details"}
-
-_TRACED = []
 
 
 
