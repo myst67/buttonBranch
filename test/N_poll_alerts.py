@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-b refresh-existing"
+SCRIPT_VERSION = "poll 2026-12-10-c refresh-one-alert"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -1356,19 +1356,36 @@ ONLY_ALERT_ID = str(_input("alert_id", ONLY_ALERT_ID) or "").strip()
 
 # Refresh what is already in Swimlane, rather than leaving it alone.
 #
-# It was a constant here and nothing read the input, so a task that
-# passed update_existing=true was obeyed by nothing and said nothing -
-# the quietest kind of no. It is an input now, and place() honours it.
+# Tied to alert_id rather than left as a flag anyone can set, because
+# the flag is the dangerous part. A refresh is a search that returns
+# the WHOLE record plus a save, per alert - the exact read that made
+# every poll time out. Left switchable, it only has to be set once on
+# the scheduled task, by anyone, to take the 2-minute poll down; and
+# it would look like a timeout rather than like a setting.
 #
-# Off by default and worth leaving off for a 2-minute poll: a refresh
-# costs a search that returns the whole record and then a save, per
-# alert. With a single alert_id that is two calls; across a window it
-# is the budget.
-if str(_input("update_existing", "") or "").strip().lower().startswith(
-        ("y", "t", "1")):
-    UPDATE_EXISTING = True
-    say("refreshing records that already exist. Analyst-owned fields are "
-        "left as they are.")
+# So: one named alert refreshes, because that is somebody looking at
+# one alert and waiting, and it costs two calls. A window never does,
+# whatever the inputs say. The poll cannot be talked into the
+# expensive path.
+#
+# update_existing survives only as a way to turn the single-alert
+# refresh off - alert_id with update_existing=no fetches and reports
+# without writing.
+_update_input = str(_input("update_existing", "") or "").strip().lower()
+if ONLY_ALERT_ID:
+    UPDATE_EXISTING = not _update_input.startswith(("n", "f", "0"))
+    if UPDATE_EXISTING:
+        print("one alert named, so its record is refreshed if it already "
+              "exists. Analyst-owned fields are left as they are.")
+    else:
+        print("update_existing is off, so the record is left alone even "
+              "though one alert was named.")
+elif _update_input.startswith(("y", "t", "1")):
+    UPDATE_EXISTING = False
+    print("update_existing needs an alert_id and is being ignored. "
+          "Refreshing a whole window is a whole-record read and a save "
+          "per alert, which is what times this task out - name one alert, "
+          "or run the bulk refresh as its own task.")
 #: Set False if the console turns the id filter down, so the alert is picked
 #: out of the window on this side instead.
 _id_filter_ok = bool(ONLY_ALERT_ID)
@@ -3584,7 +3601,7 @@ def refresh(record, flat, values, field_names, alert_id):
         return "already current"
     record.save()
     verify_written(record, changed, alert_id)
-    say("  {}: updated {} field(s): {}".format(
+    print("  {}: updated {} field(s): {}".format(
         alert_id, len(changed), ", ".join(sorted(changed))[:200]))
     return "updated"
 
