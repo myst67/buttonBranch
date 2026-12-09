@@ -66,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "repair 2026-12-08-a"
+SCRIPT_VERSION = "repair 2026-12-10-a full-selection"
 print("SentinelOne repair, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -1115,6 +1115,51 @@ STATIC_QUERY_SCOPE = """
   detectionTime { scope { accountId accountName groupId groupName siteId siteName } }
 """
 
+#: Everything else flatten() knows how to read, which the query above
+#: never asked for. That gap is why a record arrives with twenty fields
+#: filled and forty empty: the mapping was complete and the request was
+#: not, so the console returned nothing to map.
+#:
+#: These cost nothing. The alerts come back one page per call however
+#: many fields each node carries, so a wider selection is the same
+#: number of HTTP calls - unlike the raw OCSF record, which is one call
+#: per alert and is why it is not fetched here.
+#:
+#: Each block is separate because a field name this console does not
+#: have fails the WHOLE query, and the error names the field. A refused
+#: block is dropped and the rest still go, so one wrong guess costs its
+#: own block rather than every field on the record.
+EXTRA_QUERY_BLOCKS = [
+    ("scope", STATIC_QUERY_SCOPE),
+    ("alert detail",
+     "uid labels result exclusionHash attackPathExists "
+     "primaryIndicatorType aiInvestigationStatus attackSurfaces dataSources"),
+    ("tags", "tags { key value }"),
+    ("attack paths", "attackPaths { name }"),
+    ("incident", "incident { id name }"),
+    ("resolve data", "resolveData { resolvedAt resolvedDuration }"),
+    ("analytics", "analytics { category name typeValue uid }"),
+    ("process",
+     "process { cmdLine parentName "
+     "file { name path sha256 sha1 md5 certSubject } }"),
+    ("asset detail",
+     "assets { osVersion lastLoggedInUser connectivityToConsole subcategory "
+     "assetTypeClassifier role origin tags { key value } }"),
+    ("detection-time asset",
+     "detectionTime { asset { ipV4 ipV6 domain osName osRevision policy "
+     "consoleIpAddress } }"),
+    # MITRE hangs off the indicators, three levels down. A selection that
+    # stops short of it looks exactly like a console that does not have it.
+    ("mitre",
+     "indicators { name category "
+     "tactics { name techniques { name } } }"),
+]
+
+#: How many times the selection may be narrowed before giving up on it
+#: and asking for the base fields alone. Each round is one call, and it
+#: happens on the first page only.
+MAX_QUERY_PRUNES = 4
+
 #: Status codes worth calling again. 429 is the rate limit; the 5xx entries are
 #: transient. A 4xx other than 429 will fail again identically.
 RETRY_ON = {429, 500, 502, 503, 504}
@@ -1476,6 +1521,37 @@ def window_ms():
 # ======================================================================
 # The query
 # ======================================================================
+
+def blocks_text(blocks):
+    """The selection these blocks add, as one string."""
+    return "\n" + "\n".join(text for _, text in blocks) + "\n"
+
+
+def refused_names(error_text):
+    """The field names a GraphQL validation error complains about."""
+    names = set()
+    for pattern in (r"[Cc]annot query field [\"']([A-Za-z0-9_]+)[\"']",
+                    r"[Uu]ndefined field [\"']?([A-Za-z0-9_]+)",
+                    r"[Ff]ield [\"']([A-Za-z0-9_]+)[\"'] is not defined",
+                    r"[Uu]nknown field [\"']?([A-Za-z0-9_]+)"):
+        names.update(re.findall(pattern, error_text))
+    return names
+
+
+def prune_blocks(blocks, error_text):
+    """Drop the blocks this console refused. Returns (kept, dropped)."""
+    names = refused_names(error_text)
+    if not names:
+        return blocks, []
+    kept, dropped = [], []
+    for label, text in blocks:
+        if any(re.search(r"\b{}\b".format(re.escape(name)), text)
+               for name in names):
+            dropped.append(label)
+        else:
+            kept.append((label, text))
+    return kept, dropped
+
 
 def build_query(node_fields):
     """The listAlerts query, around whatever selection the schema allows."""
@@ -2904,6 +2980,9 @@ def for_selection(key, value, field=None):
 #: used to be left to discovery, which is off on a normal run.
 UNRESOLVED_FIELDS = {}
 
+#: Selection blocks this console refused, for the run's own report.
+DROPPED_BLOCKS = []
+
 
 def payload_for(flat, field_names):
     """The FIELD_MAP pairs this alert can actually fill."""
@@ -3547,19 +3626,41 @@ def main():
 
     mark = step("building the query", mark)
     global QUERY
-    QUERY = build_query(STATIC_QUERY_FIELDS + STATIC_QUERY_SCOPE)
+    blocks = list(EXTRA_QUERY_BLOCKS)
+    QUERY = build_query(STATIC_QUERY_FIELDS + blocks_text(blocks))
 
     mark = step("fetching alerts", mark)
-    try:
-        alerts = fetch_alerts()
-    except RuntimeError as error:
-        if not any(word in str(error).lower() for word in UNDEFINED_FIELD):
-            raise
-        print("this console does not have the scope fields ({}); fetching "
-              "without them. Group names will be empty, so no alert can be "
-              "excluded by group.".format(str(error)[:120]))
+    # A field this console does not have fails the whole query, and the
+    # error names it. So the refused block is dropped and the rest are
+    # asked for again, rather than falling back to the bare minimum and
+    # leaving forty fields empty because one guess was wrong.
+    alerts, dropped_blocks = None, []
+    for _ in range(MAX_QUERY_PRUNES):
+        try:
+            alerts = fetch_alerts()
+            break
+        except RuntimeError as error:
+            if not any(word in str(error).lower() for word in UNDEFINED_FIELD):
+                raise
+            blocks, dropped = prune_blocks(blocks, str(error))
+            if not dropped:
+                break
+            dropped_blocks.extend(dropped)
+            DROPPED_BLOCKS.extend(dropped)
+            print("this console does not have: {} ({}); asking without "
+                  "{}.".format(", ".join(dropped), str(error)[:100],
+                               "it" if len(dropped) == 1 else "them"))
+            QUERY = build_query(STATIC_QUERY_FIELDS + blocks_text(blocks))
+    if alerts is None:
+        print("narrowing the selection did not help; fetching the base "
+              "fields only. Most columns will be empty.")
+        dropped_blocks = [label for label, _ in EXTRA_QUERY_BLOCKS]
+        DROPPED_BLOCKS.extend(dropped_blocks)
         QUERY = build_query(STATIC_QUERY_FIELDS)
         alerts = fetch_alerts()
+    if "scope" in dropped_blocks:
+        print("the scope fields are among them, so group names will be "
+              "empty and no alert can be excluded by group.")
 
     mark = step("reading the field definitions", mark)
     global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS, LOOSE_NAMES
@@ -3665,6 +3766,7 @@ def main():
               "checked": checked,
               "left_to_check": left_to_check,
               "bulk_read_complete": complete,
+              "query_blocks_dropped": sorted(set(DROPPED_BLOCKS)),
               "stopped_early": stopped,
               "failures": failures[:20],
               "excluded_by": excluded_by,
