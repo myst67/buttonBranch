@@ -1,0 +1,25 @@
+(
+  $q := queries;
+  $size := batch_size;
+  $total := $count($q);
+  $num_batches := $size > 0 ? $ceil($total / $size) : 0;
+  $indexes := $num_batches > 0 ? [1..$num_batches] : [];
+  $batches := [$indexes.(
+    $i := $;
+    $start := ($i - 1) * $size;
+    $slice := [$filter($q, function($v, $idx) {
+      $idx >= $start and $idx < $start + $size
+    })];
+    {
+      "batch_number": $i,
+      "queries": $slice,
+      "query_count": $count($slice)
+    }
+  )];
+  {
+    "batches": $batches,
+    "total_batches": $num_batches,
+    "total_queries": $total,
+    "batch_size": $size
+  }
+)
