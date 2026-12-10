@@ -387,10 +387,52 @@ def note_text(who, when, reason):
         "The SLA clock keeps running; a hold is not a resolution."])
 
 
+#: Why the console was not told, when it was not. A note that never
+#: left is otherwise indistinguishable from one that did: the press
+#: reports success either way, because the record was saved.
+CONSOLE_REASON = []
+
 #: Lines naming the Swimlane case, added to every note this script
 #: writes. Filled once the record is in hand; empty if it is not, and
 #: then the note simply does not carry them.
 NOTE_EXTRA = []
+
+
+def dropdown_options(app, name):
+    """The values a selection field will accept, or an empty list.
+
+    Asked only when a write did not stick. A selection field given a
+    value that is not one of its options keeps nothing and raises
+    nothing, so the list is the difference between "it did not work"
+    and knowing what to put in HOLD_STATUS.
+    """
+    if not name:
+        return []
+    for attribute in ("_fields_by_name", "field_definitions", "fields"):
+        holder = getattr(app, attribute, None)
+        if isinstance(holder, dict):
+            definitions = list(holder.values())
+        elif isinstance(holder, (list, tuple)):
+            definitions = list(holder)
+        else:
+            continue
+        for definition in definitions:
+            if not isinstance(definition, dict):
+                definition = getattr(definition, "__dict__", {}) or {}
+            if definition.get("name") != name:
+                continue
+            values = (definition.get("values") or definition.get("options")
+                      or [])
+            out = []
+            for value in values:
+                if isinstance(value, dict):
+                    text = value.get("name") or value.get("value")
+                else:
+                    text = value
+                if text:
+                    out.append(str(text))
+            return out
+    return []
 
 
 def tell_console(text):
@@ -401,8 +443,16 @@ def tell_console(text):
     console = clean(_input("s1_console_url"))
     alert_id = clean(_input("alert_id"))
     if not (token and console and alert_id):
-        print("console: not told (needs sentinelone_api_token, "
-              "s1_console_url and alert_id)")
+        missing = [name for name, value in
+                   (("sentinelone_api_token", token),
+                    ("s1_console_url", console),
+                    ("alert_id", alert_id)) if not value]
+        CONSOLE_REASON.append(
+            "no note was written: this task has no {}. Bind {} on the "
+            "button's task - the other buttons have them."
+            .format(", ".join(missing),
+                    "it" if len(missing) == 1 else "them"))
+        print("console: {}".format(CONSOLE_REASON[-1]))
         return None
     import requests
     query = ("mutation N($alertId: ID!, $text: String!, $plainText: String) "
@@ -710,22 +760,50 @@ def main():
                 continue
             if landed in (None, ""):
                 lost.append(name)
-                print("  {} did not stick. If it is a dropdown, {!r} is "
-                      "probably not one of its options.".format(name, value))
+                options = dropdown_options(app, name)
+                if options:
+                    print("  {} did not stick: {!r} is not one of its "
+                          "options, which are: {}".format(
+                              name, value, ", ".join(options)))
+                else:
+                    print("  {} did not stick. If it is a dropdown, {!r} is "
+                          "probably not one of its options."
+                          .format(name, value))
 
     step("telling SentinelOne")
     noted = tell_console(note_text(email or who, now, reason))
 
+    # The status is the whole press. If it did not stick, this did not
+    # work, whatever else was written - and saying ok here is what put
+    # a success toast on a case still sitting in its old status.
+    status_field = field("status")
+    status_held = bool(status_field) and status_field not in lost
+    options = dropdown_options(app, status_field) if status_field else []
+
     step("done")
-    return {"ok": True, "held": True, "record_updated": bool(written),
+    if not status_held:
+        message = ("the case was NOT put on hold: {} would not take {!r}"
+                   .format(status_field or "no status field on this "
+                           "application", HOLD_STATUS))
+        if options:
+            message += ". It accepts: {}".format(", ".join(options))
+        print(message)
+    else:
+        message = "on hold, by {}{}".format(
+            who or "unknown",
+            " - {}".format(reason) if reason else " - no reason given")
+
+    return {"ok": status_held, "held": status_held,
+            "record_updated": bool(written),
             "held_at": now.isoformat(), "held_by": who,
             "held_by_email": email, "hold_reason": reason,
-            "console_noted": noted, "skipped": skipped, "not_kept": lost,
+            "console_noted": noted,
+            "console_reason": CONSOLE_REASON[0] if CONSOLE_REASON else None,
+            "status_field": status_field,
+            "status_options": options,
+            "skipped": skipped, "not_kept": lost,
             "written": sorted(written),
-            "message": "on hold, by {}{}".format(
-                who or "unknown",
-                " - {}".format(reason) if reason else
-                " - no reason given")}
+            "message": message}
 
 
 #: The record this press is about, and its field names, once main() has
