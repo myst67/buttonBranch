@@ -411,10 +411,64 @@ def note_text(who, when, reason, was_closed, count):
         "The resolution figures have been cleared; the case is open again."])
 
 
+#: Which build of this file the task is actually running.
+#:
+#: Printed before anything else. A task holds a COPY of this script,
+#: and a copy is only as new as the last paste. A press that prints no
+#: build line at all is not running this file.
+SCRIPT_VERSION = "reinvestigate 2026-12-10-a"
+print("Swimlane Re-Investigate, build {}".format(SCRIPT_VERSION))
+
+#: Why the console was not told, when it was not. A note that never
+#: left is otherwise indistinguishable from one that did: the press
+#: reports success either way, because the record was saved.
+CONSOLE_REASON = []
+
+#: What the status refusal said, so the result carries it and not only
+#: the log. A press that moved nothing must say so where it is read.
+REFUSAL = []
+
 #: Lines naming the Swimlane case, added to every note this script
 #: writes. Filled once the record is in hand; empty if it is not, and
 #: then the note simply does not carry them.
 NOTE_EXTRA = []
+
+
+def dropdown_options(app, name):
+    """The values a selection field will accept, or an empty list.
+
+    Asked only when a write did not stick. A selection field given a
+    value that is not one of its options keeps nothing and raises
+    nothing, so the list is the difference between "it did not work"
+    and knowing what to put in HOLD_STATUS.
+    """
+    if not name:
+        return []
+    for attribute in ("_fields_by_name", "field_definitions", "fields"):
+        holder = getattr(app, attribute, None)
+        if isinstance(holder, dict):
+            definitions = list(holder.values())
+        elif isinstance(holder, (list, tuple)):
+            definitions = list(holder)
+        else:
+            continue
+        for definition in definitions:
+            if not isinstance(definition, dict):
+                definition = getattr(definition, "__dict__", {}) or {}
+            if definition.get("name") != name:
+                continue
+            values = (definition.get("values") or definition.get("options")
+                      or [])
+            out = []
+            for value in values:
+                if isinstance(value, dict):
+                    text = value.get("name") or value.get("value")
+                else:
+                    text = value
+                if text:
+                    out.append(str(text))
+            return out
+    return []
 
 
 def tell_console(text):
@@ -425,8 +479,16 @@ def tell_console(text):
     console = clean(_input("s1_console_url"))
     alert_id = clean(_input("alert_id"))
     if not (token and console and alert_id):
-        print("console: not told (needs sentinelone_api_token, "
-              "s1_console_url and alert_id)")
+        missing = [name for name, value in
+                   (("sentinelone_api_token", token),
+                    ("s1_console_url", console),
+                    ("alert_id", alert_id)) if not value]
+        CONSOLE_REASON.append(
+            "no note was written: this task has no {}. Bind {} on the "
+            "button's task."
+            .format(", ".join(missing),
+                    "it" if len(missing) == 1 else "them"))
+        print("console: {}".format(CONSOLE_REASON[-1]))
         return None
     import requests
     query = ("mutation N($alertId: ID!, $text: String!, $plainText: String) "
@@ -746,22 +808,48 @@ def main():
                 continue
             if landed in (None, "") and value is not None:
                 lost.append(name)
-                print("  {} did not stick. If it is a dropdown, {!r} is "
-                      "probably not one of its options.".format(name, value))
+                options = dropdown_options(app, name)
+                if options:
+                    print("  {} did not stick: {!r} is not one of its "
+                          "options, which are: {}".format(
+                              name, value, ", ".join(options)))
+                else:
+                    print("  {} did not stick. If it is a dropdown, {!r} is "
+                          "probably not one of its options."
+                          .format(name, value))
 
     step("telling SentinelOne")
     noted = tell_console(note_text(email or who, now, reason,
                                    was_closed, count))
 
+    # The status is the whole press. A selection field handed a value
+    # that is not one of its options keeps nothing and raises nothing,
+    # so a press that moved no status used to report success and put a
+    # green toast over a case that had not changed.
+    status_field = field("status")
+    status_moved = bool(status_field) and status_field not in lost
+    status_options = (dropdown_options(app, status_field)
+                      if status_field else [])
+    if not status_moved:
+        refusal = ("the case was NOT reopened: {} would not take {!r}"
+                   .format(status_field or "no status field on this "
+                           "application", REOPEN_STATUS))
+        if status_options:
+            refusal += ". It accepts: {}".format(", ".join(status_options))
+        print(refusal)
+        REFUSAL.append(refusal)
+
     step("done")
-    return {"ok": True, "reopened": True, "record_updated": bool(written),
+    return {"ok": status_moved, "reopened": status_moved, "record_updated": bool(written),
+            "console_reason": CONSOLE_REASON[0] if CONSOLE_REASON else None,
+            "status_field": status_field, "status_options": status_options,
             "reopened_at": now.isoformat(), "reopened_by": who,
             "reopened_by_email": email, "reason": reason,
             "was_closed_at": str(was_closed) if was_closed else None,
             "reopen_count": count, "cleared": list(CLEARED),
             "console_noted": noted, "skipped": skipped, "not_kept": lost,
             "written": sorted(written),
-            "message": "reopened by {} (reopen {}){}".format(
+            "message": REFUSAL[0] if REFUSAL else "reopened by {} (reopen {}){}".format(
                 who or "unknown", count,
                 " - {}".format(reason) if reason else "")}
 
