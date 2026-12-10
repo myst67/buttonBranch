@@ -1,29 +1,16 @@
 """SentinelOne unified alerts -> Swimlane 10.x case management records.
 
-The scheduled poll. A window of alerts, placed once: a new alert gets
-a record, an alert already stored is left alone, and the run reports a
-count of each.
+Two modes, set by DISCOVERY below.
 
-What it does NOT do, because every one of them costs a call per alert
-and this runs every two minutes against production:
+  DISCOVERY = True   Calls the API, prints exactly what came back, and writes
+                     nothing. Run this first: it answers "what data am I
+                     actually getting" and prints the app's field names beside
+                     the alert's keys so the mapping can be filled in from
+                     evidence rather than guessed.
 
-  - fetch an alert's OCSF raw record (that is the process block and
-    the Threat Info columns that only live there)
-  - refresh a record that already exists
-  - describe a console type
-
-Those are AlertUpdate, which does them for one named alert.
-
-What it DOES now carry, because none of it costs an extra call - a
-page is one call however many fields each alert brings back:
-
-  - the wider selection: process, incident, resolve data, analytics,
-    the asset's OS version, last user, subcategory and tags, and the
-    network detail on detectionTime.asset
-  - the Threat Info and Agent Info columns, which are the same facts
-    the application keeps a second copy of under the old threats
-    API's naming
-  - Asset ID as the UUID the console shows
+  DISCOVERY = False  Normal run: creates a record for a new alert, updates the
+                     record for one already stored, and reports a count of
+                     each at the end.
 
 Inputs expected on the task
 ---------------------------
@@ -35,12 +22,8 @@ lookback_minutes  wins over lookback_hours when set   (optional)
                   Use it for a frequent poll: lookback_hours is a whole
                   number of hours, so the smallest window it can ask for
                   is an hour, re-fetched in full on every run.
-alert_id          fetch one alert instead of a window (optional)
-exclude_groups    scope groups never to store         (optional)
 page_size         default 100, max 1000              (optional)
 max_pages         default 10, a stop on runaway paging (optional)
-task_seconds      the run's own deadline, default 30  (optional)
-                  It only helps if it fires before the platform's.
 """
 
 import json
@@ -83,7 +66,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "poll 2026-12-10-n wider-selection"
+SCRIPT_VERSION = "poll 2026-12-04-c groups-and-severity"
 print("SentinelOne poll, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -93,6 +76,9 @@ def say(*args, **kwargs):
     """print(), unless the run is meant to be quiet."""
     if VERBOSE:
         print(*args, **kwargs)
+
+#: True inspects and prints; False writes records. Start with True.
+DISCOVERY = False
 
 #: The Swimlane application alerts are stored in. Pass app_name as an input to
 #: override it, so the same script can serve dev and prod without an edit.
@@ -133,24 +119,12 @@ TEXT_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 #: How to render it: "json" indented, "paths" as one a.b.c = value per line,
 #: or "both" with the paths first and the JSON after.
-#: "json", "paths" or "both".
-#:
-#: json, not both. The paths listing is the same document written out a
-#: second time, one line per leaf, so "both" put two copies of every
-#: alert in the field - and the field is written on every record and
-#: read back in full by a refresh, which is the slowest thing either
-#: does.
-DETAILS_FORMAT = "json"
+DETAILS_FORMAT = "both"
 
 #: Swimlane text fields have a size limit and a very long alert can exceed it.
 #: The text is cut at this length with a line saying so, rather than the write
 #: failing and losing the record.
-#: 20000, not 120000. A record carrying 120k of text costs that on
-#: every write, and a refresh reads it back before deciding whether
-#: anything changed: a single-alert refresh was moving a quarter of a
-#: megabyte to establish that nothing had. 20k holds the whole of an
-#: ordinary alert; the long ones say where they were cut.
-DETAILS_MAX_CHARS = 20000
+DETAILS_MAX_CHARS = 120000
 
 #: Alert key -> Swimlane field. The right side is either a display name, a
 #: field key, or a tuple of candidates tried in order - the first one the
@@ -274,65 +248,6 @@ FIELD_MAP = {
     # in their own right.
     "result": ("Result", "result"),
     "analystVerdict": ("threat-detections",),
-
-    # The Threat Info group. Every one of these is on the OCSF record
-    # and none of them is on the unified alert, which is why the whole
-    # block sat empty while the asset columns beside it filled. They
-    # are populated only for a named alert, because that is the only
-    # run that fetches the raw record.
-    "threatSha1": ("Threat Info SHA1", "threat-info-sha1"),
-    "threatSha256": ("Threat Info SHA256", "threat-info-sha256"),
-    "threatFilePath": ("Threat Info File Path",),
-    "threatProcessUser": ("Threat Info Process User",),
-    "threatFileSize": ("Threat Info File Size",),
-    "threatFileVerification": ("Threat Info File Verification Type",),
-    "threatFileExtension": ("Threat Info File Extension",),
-    "threatFileExtensionType": ("Threat Info File Extension Type",),
-    "threatPublisher": ("Threat Info Publisher Name",),
-    "threatMitigationStatus": ("Threat Info Mitigation Status",),
-    "threatConfidenceLevel": ("Threat Info Confidence Level",),
-    "agentComputerName": ("Agent Realtime Info Agent Computer Name",),
-
-    # The rest of the Threat Info group. Every one of these is a fact
-    # the sync already has under the unified alert's own name; they are
-    # listed again here because the application keeps a second copy of
-    # it under the old threats API's naming, and a column nobody fills
-    # reads as a broken integration rather than as a duplicate.
-    "threatThreatName": ("Threat Info Threat Name",),
-    "threatThreatId": ("Threat Info Threat ID",),
-    "threatClassification": ("Threat Info Classification",),
-    "threatStoryline": ("Threat Info Storyline",),
-    "threatAnalystVerdict": ("Threat Info Analyst Verdict",),
-    "threatIncidentStatus": ("Threat Info Incident Status",),
-    "threatIncidentStatusDesc": ("Threat Info Incident Status Description",),
-    "threatCreatedAt": ("Threat Info Created At",),
-    "threatUpdatedAt": ("Threat Info Updated At",),
-    "threatIdentifiedAt": ("Threat Info Identified At",),
-    "threatDetectionType": ("Threat Info Detection Type",),
-    "threatEngines": ("Threat Info Engines",),
-    "threatDetectionEnginesKey": ("Threat Info Detection Engines Key",),
-    "threatDetectionEnginesTitle": ("Threat Info Detection Engines Title",),
-    "threatOriginatorProcess": ("Threat Info Originator Process",),
-    "threatInitiatingUserId": ("Threat Info Initiating User ID",),
-    "threatMd5": ("Threat Info MD5",),
-    "threatValidCertificate": ("Threat Info Is Valid Certificate",),
-    "threatCertificateId": ("Threat Info Certificate ID",),
-    "threatCollectionId": ("Threat Info Collection ID",),
-    "threatMitigationStatusDesc": ("Threat Info Mitigation Status Description",),
-    "threatMitigatedPreemptively": ("Threat Info Mitigated Preemptively",),
-    "customDetectionRuleName": ("Custom Detection Rules Rule Name",),
-
-    # The agent, under both names the application gives it.
-    "agentRealtimeComputerName": ("Agent Realtime Info Agent Computer Name",),
-    "agentRealtimeOsName": ("Agent Realtime Info Agent OS Name",),
-    "agentRealtimeUuid": ("Agent Realtime Info Agent UUID",),
-    "agentRealtimeSiteName": ("Agent Realtime Info Site Name",),
-    "agentRealtimeNetworkStatus": ("Agent Realtime Info Agent Network Status",),
-    "agentRealtimeInterfacesInet": ("Agent Realtime Info Network Interfaces Inet",),
-    "agentRealtimeMitigationMode": ("Agent Realtime Info Agent Mitigation Mode",),
-    "agentDetectionUuid": ("Agent Detection Info Agent UUID",),
-    "agentDetectionOsName": ("Agent Detection Info Agent OS Name",),
-    "agentDetectionMitigationMode": ("Agent Detection Info Agent Mitigation Mode",),
 }
 
 if DETAILS_FIELD:
@@ -411,6 +326,19 @@ EXCLUDE_GROUPS = {"safebreach"}
 #: Alerts seen with no group name at all, counted so an exclusion that
 #: matches nothing can be told from one with nothing to match on.
 NO_GROUP_NAME = [0]
+
+#: Print the first response body exactly as SentinelOne sent it, before any
+#: parsing or flattening. This is the only view that shows what the API really
+#: returned rather than what this script made of it.
+RAW_RESPONSE = False
+
+#: How much of a raw dump to print. The task log truncates eventually; raise
+#: this if an alert is cut off mid-object.
+RAW_CHARS = 120000
+
+#: How many "a.b.c = value" lines to print from the response. One alert with
+#: every nested object expanded runs to a few hundred.
+RAW_LINES = 3000
 
 #: SLA targets in minutes, by severity, lowercased. These are policy: nothing
 #: in a SentinelOne alert says what your targets are, so they are declared
@@ -617,6 +545,21 @@ ANALYST_OWNED = {
                "auto closed", "bulk closed"},
 }
 
+#: Stamp a response time when a sync first sees an alert that has been acted
+#: on, having previously seen it untouched.
+#:
+#: SentinelOne records that an analyst acted - analystVerdict leaves UNDEFINED,
+#: status leaves NEW, a note appears - but never when. The only honest reading
+#: available here is "between the previous sync and this one", so the figure is
+#: accurate to the interval this script runs on: hourly runs give hourly
+#: resolution. A tighter number has to come from the Swimlane record's own
+#: status change, or from the first note's timestamp via the notes API.
+#:
+#: Nothing is stamped for an alert that already shows a response the first
+#: time it is seen: the response happened before this script was watching, and
+#: an invented duration is worse than an empty field.
+DETECT_RESPONSE_ON_SYNC = True
+
 #: What a run does with an alert whose record is already in Swimlane.
 #:
 #: False leaves it entirely alone. This is the setting a frequent poll
@@ -702,6 +645,19 @@ CONSTANT_FIELDS = {
         "SentinelOne",
 }
 
+#: Fill a constant on a record that already exists and has none.
+#:
+#: UPDATE_EXISTING False leaves an existing record completely alone, which
+#: is right for everything the console sends - it would undo the analyst's
+#: triage. A constant is different: it says where the record came from,
+#: the console has no opinion about it, and a record created before the
+#: constant existed simply has a blank where the answer belongs.
+#:
+#: Only a blank is ever filled. A field that already holds something is
+#: left exactly as it is, so this cannot overwrite anybody's work, which
+#: is the whole reason an existing record is otherwise untouched.
+BACKFILL_CONSTANTS = True
+
 #: Seconds any one Swimlane call may take.
 #:
 #: The SDK's own default is 60, which is a long time to find out a call is
@@ -718,21 +674,6 @@ S1_TIMEOUT = 15
 #: Where each stage of a run spent its time, printed at the end whether or
 #: not VERBOSE is on. A run that is too slow and does not say where the time
 #: went can only be guessed at, and guessing has cost enough already.
-#: When this run began, for the stages that have to decide whether
-#: there is time left to do their work at all.
-#:
-#: The deadline we set only helps if it fires before the platform's,
-#: and on this tenant the platform's is under fifteen seconds - so a
-#: stage that takes ten is not something to report on afterwards, it
-#: is something not to start.
-RUN_STARTED = time.time()
-
-
-def seconds_left():
-    """What remains of this run's own deadline."""
-    return TASK_DEADLINE - (time.time() - RUN_STARTED)
-
-
 STAGES = []
 
 #: The stage running right now, so a run that never finishes can still say
@@ -741,21 +682,11 @@ NOW_DOING = ["starting"]
 
 
 def step(label, since=None):
-    """Close the stage that was running, and name the one starting now.
-
-    Printed, not whispered. Our own deadline returns the stage it was
-    in, but a run the PLATFORM kills returns nothing at all - and then
-    the only evidence left is what was already on stdout. One line per
-    stage is the difference between "Timeout Error" and knowing which
-    call did not come back.
-    """
+    """Close the stage that was running, and name the one starting now."""
     now = time.time()
     if since is not None and NOW_DOING[0]:
         STAGES.append((NOW_DOING[0], now - since))
-        print("... {} took {:.1f}s".format(NOW_DOING[0], now - since))
     NOW_DOING[0] = label
-    if label:
-        print("... {}".format(label))
     return now
 
 
@@ -795,6 +726,65 @@ def step(label, since=None):
 TASK_DEADLINE = 6
 
 
+#: Walk a long window in slices of this many minutes, one fetch each.
+#:
+#: 0 fetches the whole window in one go, which is what a two minute poll
+#: wants. A backfill does not: two days is one enormous fetch, one
+#: enormous page walk, and a task killed partway with nothing to show.
+#: 100 slices it into pieces small enough that each finishes.
+#:
+#: Slices are walked oldest first, so a run that stops partway has done a
+#: contiguous stretch and the rest is one date forward - not a scattering.
+SLICE_MINUTES = 0
+
+#: Start the walk here instead of at the beginning of the window.
+#:
+#: A run that runs out of time prints the boundary it reached. Pass that
+#: back as resume_from and the next run carries on from it. No state is
+#: kept anywhere: the boundary is the state, and it is in the output.
+#: Given as an input, not edited here.
+RESUME_FROM = ""
+
+#: Which node selection to try first.
+#:
+#: "static"     STATIC_QUERY_FIELDS, and introspect only if the console
+#:              rejects it.
+#: "introspect" build from the schema on every run.
+#:
+#: Static first, because introspection is the one cost this sync pays on
+#: every run that has nothing to do with how much work the run has: four
+#: calls at AUTO_QUERY_DEPTH 4, falling back through 3, 2 and 1 if the
+#: console refuses, before a single alert is fetched. The counting task
+#: next to this one asks the same console for the same window with a
+#: fixed query and comes back in seconds, which is the measurement that
+#: settled it.
+#:
+#: Nothing is lost by trying. A static field the console does not have is
+#: named in the error, the schema is introspected, and the run carries on
+#: - one wasted round trip rather than a run that never starts.
+QUERY_FIRST = "static"
+
+
+#: Create new records this many at a time, in one request each.
+#:
+#: 0 creates them one by one, which is what this did: one HTTP round trip
+#: per alert, measured at twenty alerts in thirty-five seconds. A backfill
+#: of a few thousand at that rate is dozens of runs.
+#:
+#: bulk_create sends a batch in one request. The SDK says two things about
+#: it that shape the code below: it does not return the records it made,
+#: so a created record cannot be read back and verified, and a validation
+#: failure anywhere in a batch aborts the whole batch - none of them are
+#: created. So a batch that fails is retried one at a time, which finds
+#: the offending alert, names it, and stores the rest.
+#:
+#: Only creates are batched. An update has to read the record first and
+#: is left alone.
+BULK_CREATE = 50
+
+#: New records waiting to be written, and the ids they carry.
+PENDING = []
+PENDING_IDS = []
 
 #: Count, do not write.
 #:
@@ -835,6 +825,10 @@ RECONCILE = False
 #: Set it comfortably under whatever Swimlane allows the task.
 RUN_BUDGET_SECONDS = 240
 
+#: Stop after this many records are written, whatever the clock says.
+#: 0 means no limit. A blunter version of the budget above, for a tenant
+#: whose saves are slow enough that a count is easier to reason about.
+MAX_WRITES_PER_RUN = 0
 #: The writing budget has to end before the task does, or it never gets to
 #: stop cleanly: the hard deadline fires first, the run is cut off mid
 #: slice, and the one thing the next run needs - the boundary to resume
@@ -920,6 +914,41 @@ PLACED_SO_FAR = [0]
 RESUME_AT = [None]
 
 
+#: How the "is this alert already stored" question is asked.
+#:
+#: "bulk" reads the Alert IDs already on the application once, at the start
+#: of the run, and answers from that set. One search, one column, a
+#: thousand records a page.
+#:
+#: "each" asks Swimlane once per alert, which is what this did before. On a
+#: fifteen minute window that is a handful of searches and costs nothing. On
+#: a twenty-four hour sweep it is one Swimlane round trip for every alert in
+#: the day, serially, and that is what runs out of time - not SentinelOne,
+#: which hands over a thousand alerts in one request.
+#:
+#: With UPDATE_EXISTING False the bulk set answers completely and no
+#: per-alert search is made at all. With it True the set still saves the
+#: search for every alert that turns out to be new.
+EXISTING_CHECK = "auto"
+
+#: Below this many alerts in a run, one search per alert is cheaper than
+#: the bulk read, so "auto" asks per alert.
+#:
+#: The bulk read is one request per thousand records ON THE APPLICATION,
+#: not per alert in the window, so its cost has nothing to do with how
+#: much work this run has to do. Fetching a hundred thousand stored ids to
+#: place three alerts is the slower way round, and fetching them to place
+#: one - which is what a single alert_id run does - is absurd.
+BULK_MIN_ALERTS = 25
+
+#: Stop the bulk read above this many records and use per-alert searches
+#: instead.
+#:
+#: A capped read is a set with holes in it, and a hole means an alert whose
+#: record exists is not found and a second record is created for it. So a
+#: truncated set is thrown away rather than used, and the run says so.
+BULK_MAX_RECORDS = 50000
+
 #: Fields this application stores as numbers, by name and by key. Filled
 #: once per run; empty where the definitions could not be read, and then
 #: nothing is checked and the SDK's own error stands.
@@ -951,6 +980,11 @@ SKIPPED_CALCULATED = set()
 #: all: the record simply had a blank in it and the run looked clean. That
 #: is the exact failure this script exists to make visible.
 WRITE_REFUSED = {}
+
+#: Alert IDs already on the application, filled once per run when
+#: EXISTING_CHECK is "bulk". Added to as records are created, so an alert
+#: appearing twice in one window is not created twice.
+KNOWN_IDS = None
 
 #: Values meaning "nobody has acted yet". Anything else counts as a response.
 UNTOUCHED_VERDICTS = {"undefined", "", "none"}
@@ -1005,58 +1039,61 @@ FALLBACKS = {
     "filePath": ("processFilePath",),
 }
 
+#: Keys that exist to feed FALLBACKS rather than to be written anywhere.
+#: Without this they are listed as unmapped on every run, which reads as
+#: something missing when it is the opposite.
+SOURCES_ONLY = {"uid", "rawUid", "findingUid", "analyticsUid",
+                "stateId", "statusId", "rawState"}
+
 #: Keys whose value is an ISO timestamp and must reach Swimlane as a datetime.
 DATE_KEYS = {"detectedAt", "createdAt", "updatedAt", "firstSeenAt", "lastSeenAt",
-             "detectionTime", "openedTime", "resolvedTime",
-             "threatCreatedAt", "threatUpdatedAt", "threatIdentifiedAt"}
+             "detectionTime", "openedTime", "resolvedTime"}
 
-#: new key -> the key it copies. The application keeps the same fact
-#: under more than one name - the agent's UUID appears under both
-#: Agent Detection Info and Agent Realtime Info, and the alert's own
-#: name, status and timestamps appear again under Threat Info - and
-#: FIELD_MAP is keyed by the alert's key, so one key cannot fill two
-#: columns. An alias is a second key holding the same value.
+#: Build the query from the schema the console actually exposes, rather than
+#: from a fixed list. GraphQL rejects the whole query when one field is
+#: undefined and names only the first, so a hand-written selection costs a
+#: round trip per missing field. Set False to use STATIC_QUERY_FIELDS below.
+AUTO_QUERY = True
+
+#: How deep to follow object fields when building the selection. The raw data
+#: field is meant to hold everything the alert carries, and a shallow
+#: selection is the one thing that makes that impossible - a field the query
+#: never asked for cannot appear in the response, in the details field, or in
+#: the discovery listing, and looks exactly like a field the console does not
+#: have. So this asks for everything within reach.
 #:
-#: Nothing here fetches anything. Every source is already on the flat
-#: record by the time these are resolved.
-FIELD_ALIASES = {
-    # The Threat Info group, which is the old threats API's shape. The
-    # unified alert carries the same facts under its own names.
-    "threatThreatName": "name",
-    "threatThreatId": "id",
-    "threatClassification": "classification",
-    "threatStoryline": "storylineId",
-    "threatAnalystVerdict": "analystVerdict",
-    "threatIncidentStatus": "status",
-    "threatCreatedAt": "createdAt",
-    "threatUpdatedAt": "updatedAt",
-    "threatIdentifiedAt": "detectedAt",
-    "threatDetectionType": "analyticsType",
-    "threatEngines": "detectionEngine",
-    "threatDetectionEnginesTitle": "analyticsCategory",
-    "threatOriginatorProcess": "processParentName",
-    # From the alert's own process block, which the wider selection
-    # now asks for. The rest of the Threat Info group needs the OCSF
-    # record and stays empty here - AlertUpdate fills those.
-    "threatSha1": "processSha1",
-    "threatSha256": "processSha256",
-    "threatFilePath": "processFilePath",
-    "threatMd5": "processMd5",
-    "customDetectionRuleName": "analyticsName",
-    # The agent, under both of the names the application gives it.
-    "agentRealtimeComputerName": "assetName",
-    "agentRealtimeOsName": "assetOsName",
-    "agentRealtimeUuid": "agentUuid",
-    "agentRealtimeSiteName": "siteName",
-    "agentRealtimeNetworkStatus": "assetConnectivity",
-    "agentRealtimeInterfacesInet": "assetIpV4",
-    "agentRealtimeMitigationMode": "assetPolicy",
-    "agentDetectionUuid": "agentUuid",
-    # These two copy their Realtime twin rather than the asset block:
-    # the OS name and the mitigation mode come off the raw record, and
-    # the asset block has neither on this console.
-    "agentDetectionOsName": "agentRealtimeOsName",
-    "agentDetectionMitigationMode": "agentRealtimeMitigationMode",
+#: 4 reaches indicators -> tactics -> techniques -> name, which is the deepest
+#: thing seen on a live tenant. Each level multiplies the query, and a console
+#: may refuse one this large on depth or complexity grounds - so a refusal is
+#: not fatal: AUTO_QUERY_FALLBACKS are tried in turn and the run says which
+#: depth it settled on. Lower this if the response is larger than wanted.
+AUTO_QUERY_DEPTH = 4
+
+#: Depths to try, in order, when the console refuses the query built at
+#: AUTO_QUERY_DEPTH. The last of these is shallow enough that no console has
+#: been seen to refuse it.
+AUTO_QUERY_FALLBACKS = (3, 2, 1)
+
+#: Field name -> how deep to follow that one branch, overriding
+#: AUTO_QUERY_DEPTH from that point down.
+#:
+#: This is what MITRE needs. The console's Raw Data tab shows tactics and
+#: techniques, but they are not alert fields - they hang off the indicators,
+#: three or four levels down (indicators -> tactics -> techniques -> name), so
+#: a selection that stops at 2 never asks for them and the response looks as
+#: though the console does not have them.
+#:
+#: Only branches named here go deeper, so the query grows where it needs to
+#: and nowhere else. A name that is not on this schema is ignored.
+DEEP_FIELDS = {
+    "indicators": 4,
+    "indicator": 4,
+    "tactics": 4,
+    "techniques": 3,
+    "mitre": 4,
+    "mitreAttack": 4,
+    "attackTechniques": 3,
+    "analytics": 3,
 }
 
 #: Used only when AUTO_QUERY is False, or introspection is not permitted.
@@ -1077,53 +1114,6 @@ STATIC_QUERY_FIELDS = """
 STATIC_QUERY_SCOPE = """
   detectionTime { scope { accountId accountName groupId groupName siteId siteName } }
 """
-
-#: Everything else flatten() knows how to read, which the query above
-#: never asked for. That gap is why a record arrives with twenty fields
-#: filled and forty empty: the mapping was complete and the request was
-#: not, so the console returned nothing to map.
-#:
-#: These cost nothing. The alerts come back one page per call however
-#: many fields each node carries, so a wider selection is the same
-#: number of HTTP calls - unlike the raw OCSF record, which is one call
-#: per alert and is why it is not fetched here.
-#:
-#: Each block is separate because a field name this console does not
-#: have fails the WHOLE query, and the error names the field. A refused
-#: block is dropped and the rest still go, so one wrong guess costs its
-#: own block rather than every field on the record.
-EXTRA_QUERY_BLOCKS = [
-    ("scope", STATIC_QUERY_SCOPE),
-    # uid, tags and indicators are undefined on UnifiedAlert - the
-    # console said so by name, so they are not asked for rather than
-    # asked for and pruned every run. The uid the External ID field
-    # wants lives on the raw OCSF record, not on the alert.
-    ("alert detail",
-     "labels result exclusionHash attackPathExists "
-     "primaryIndicatorType aiInvestigationStatus attackSurfaces dataSources"),
-    ("attack paths", "attackPaths { name }"),
-    ("incident", "incident { id name }"),
-    ("resolve data", "resolveData { resolvedAt resolvedDuration }"),
-    ("analytics", "analytics { category name typeValue uid }"),
-    ("process",
-     "process { cmdLine parentName "
-     "file { name path sha256 sha1 md5 certSubject } }"),
-    ("asset detail",
-     "assets { osVersion lastLoggedInUser connectivityToConsole subcategory "
-     "assetTypeClassifier role origin tags { key value } }"),
-    ("detection-time asset",
-     "detectionTime { asset { ipV4 ipV6 domain osName osRevision policy "
-     "consoleIpAddress } }"),
-]
-
-#: How many times the selection may be narrowed before giving up on it
-#: and asking for the base fields alone. Each round is one call, and it
-#: happens on the first page only.
-#:
-#: One per block plus a couple to spare: giving up early meant falling
-#: back to the base fields and losing every extra field because four
-#: names were wrong, which is the opposite of the point.
-MAX_QUERY_PRUNES = 14
 
 #: Status codes worth calling again. 429 is the rate limit; the 5xx entries are
 #: transient. A 4xx other than 429 will fail again identically.
@@ -1318,13 +1308,13 @@ max_pages = whole("max_pages", 10)
 
 # The input wins, so one alert can be fetched without editing the script.
 ONLY_ALERT_ID = str(_input("alert_id", ONLY_ALERT_ID) or "").strip()
-
-# No refresh here. A window run creates records for alerts that have
-# none and leaves the rest alone: refreshing one costs a search that
-# returns the WHOLE record and then a save, per alert, which is the
-# read that times this task out. AlertUpdate does that for one named
-# alert, where it costs two calls.
-UPDATE_EXISTING = False
+#: Set False if the console turns the id filter down, so the alert is picked
+#: out of the window on this side instead.
+_id_filter_ok = bool(ONLY_ALERT_ID)
+if ONLY_ALERT_ID:
+    say("fetching the single alert {!r}: the time window, the severity "
+          "filter and the severity exclusions are all set aside for it."
+          .format(ONLY_ALERT_ID))
 
 API_URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console_url)
 
@@ -1471,86 +1461,6 @@ def window_ms():
 # The query
 # ======================================================================
 
-def blocks_text(blocks):
-    """The selection these blocks add, as one string."""
-    return "\n" + "\n".join(text for _, text in blocks) + "\n"
-
-
-def refused_names(error_text):
-    """The field names a GraphQL validation error complains about."""
-    names = set()
-    for pattern in (r"[Cc]annot query field [\"']([A-Za-z0-9_]+)[\"']",
-                    r"[Uu]ndefined field [\"']?([A-Za-z0-9_]+)",
-                    r"[Ff]ield [\"']([A-Za-z0-9_]+)[\"'] is not defined",
-                    r"[Uu]nknown field [\"']?([A-Za-z0-9_]+)"):
-        names.update(re.findall(pattern, error_text))
-    return names
-
-
-def drop_field(text, name):
-    """Remove one field from a selection, with its braces if it has any.
-
-    Whole-block pruning threw away eight good fields to be rid of one
-    bad one, which is how a console that has 'labels' but not 'uid'
-    ended up returning neither. This takes out the named field only.
-    """
-    pattern = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name)
-                         + r"(?![A-Za-z0-9_])")
-    while True:
-        found = pattern.search(text)
-        if not found:
-            return text
-        start, end = found.span()
-        rest = text[end:]
-        stripped = rest.lstrip()
-        if stripped.startswith("{"):
-            # A block of its own: take it and everything it contains.
-            depth, index = 0, end + (len(rest) - len(stripped))
-            while index < len(text):
-                if text[index] == "{":
-                    depth += 1
-                elif text[index] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        index += 1
-                        break
-                index += 1
-            end = index
-        text = (text[:start] + " " + text[end:])
-
-
-def empty_selection(text):
-    """True when a block has nothing left to ask for."""
-    return not re.sub(r"[{}\s]", "", text)
-
-
-def prune_blocks(blocks, error_text):
-    """Remove the fields this console refused. Returns (kept, dropped).
-
-    A block is dropped only when nothing is left of it; otherwise it
-    goes back with the offending field taken out and the rest intact.
-    """
-    names = refused_names(error_text)
-    if not names:
-        return blocks, []
-    kept, dropped = [], []
-    for label, text in blocks:
-        hits = [name for name in names
-                if re.search(r"(?<![A-Za-z0-9_]){}(?![A-Za-z0-9_])"
-                             .format(re.escape(name)), text)]
-        if not hits:
-            kept.append((label, text))
-            continue
-        for name in hits:
-            text = drop_field(text, name)
-        if empty_selection(text):
-            dropped.append(label)
-        else:
-            dropped.append("{} ({})".format(label, ", ".join(sorted(hits))))
-            kept.append((label, text))
-    return kept, dropped
-
-
 def build_query(node_fields):
     """The listAlerts query, around whatever selection the schema allows."""
     return """
@@ -1566,6 +1476,27 @@ query listAlerts($filters: [FilterInput!], $sortBy: String!, $sortOrder: SortOrd
 """ % node_fields
 
 
+INTROSPECT = """
+query IntrospectType($name: String!) {
+  __type(name: $name) {
+    name
+    kind
+    possibleTypes { kind name }
+    fields {
+      name
+      args { name type { kind name ofType { kind name } } }
+      type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }
+    }
+  }
+}
+"""
+
+
+
+
+
+
+_type_cache = {}
 
 
 
@@ -1574,6 +1505,16 @@ query listAlerts($filters: [FilterInput!], $sortBy: String!, $sortOrder: SortOrd
 
 
 
+#: reason -> the field paths left out of the selection for it. The honest
+#: answer to "is everything being fetched": these are what is not, and why.
+SKIPPED = {}
+
+
+
+
+#: The discovered plan for fetching a raw record, or False once the schema has
+#: been read and found not to offer one. None means "not looked yet".
+_RAW_PLAN = None
 
 
 
@@ -1582,11 +1523,9 @@ query listAlerts($filters: [FilterInput!], $sortBy: String!, $sortOrder: SortOrd
 
 
 
-
-
-
-
-
+#: The raw dump is worth seeing once, not once per page and not for the
+#: introspection call that happens first.
+_raw_printed = False
 
 
 def paths(value, prefix=""):
@@ -1616,30 +1555,22 @@ def paths(value, prefix=""):
 
 
 
-def post_graphql(query, variables, timeout=None, attempts=None):
+def post_graphql(query, variables):
     """One GraphQL call, retrying the transient failures.
 
     The original called response.json() straight off the request. A 429 or a
     gateway error returns a body that is not the expected shape - sometimes not
     JSON at all - so the failure surfaced as a confusing parse error rather
     than as the rate limit it was.
-
-    timeout and attempts override the defaults for one call. A caller
-    that knows it is working inside a few seconds of a deadline needs
-    to be able to say so: four attempts with backoff between them can
-    outlast the whole run, and the retries help nothing if the task is
-    killed before the last one.
     """
     body = {"query": query, "variables": variables}
     last_error = None
-    call_timeout = S1_TIMEOUT if timeout is None else timeout
-    max_attempts = MAX_ATTEMPTS if attempts is None else max(1, attempts)
 
-    for attempt in range(1, max_attempts + 1):
+    for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             response = requests.post(API_URL, headers=HEADERS,
                                      data=json.dumps(body),
-                                     timeout=call_timeout)
+                                     timeout=S1_TIMEOUT)
         except requests.RequestException as error:
             last_error = "transport: {}".format(error)
             status = 0
@@ -1679,7 +1610,7 @@ def post_graphql(query, variables, timeout=None, attempts=None):
             raise RuntimeError("POST {} returned {}. {} Body: {}"
                                .format(API_URL, status, hint, (last_error or "")[:300]))
 
-        if attempt == max_attempts:
+        if attempt == MAX_ATTEMPTS:
             break
 
         # The server's own Retry-After beats a guess, because it is the only
@@ -1692,19 +1623,12 @@ def post_graphql(query, variables, timeout=None, attempts=None):
             except (TypeError, ValueError):
                 pass
         wait = min(wait, MAX_DELAY)
-        # Never sleep past the deadline. A backoff longer than the time
-        # left buys nothing: the platform kills the task mid-wait and
-        # the run reports nothing at all.
-        wait = min(wait, max(0, seconds_left() - 1))
-        if wait <= 0:
-            last_error = "{} (no time left to retry)".format(last_error)
-            break
         say("attempt {}/{} failed ({}); waiting {}s"
-              .format(attempt, max_attempts, last_error, wait))
+              .format(attempt, MAX_ATTEMPTS, last_error, wait))
         time.sleep(wait)
 
     raise RuntimeError("SentinelOne call failed after {} attempts. Last: {}"
-                       .format(max_attempts, last_error))
+                       .format(MAX_ATTEMPTS, last_error))
 
 
 def graphql_message(errors):
@@ -1758,6 +1682,10 @@ UNDEFINED_FIELD = ("cannot query field", "undefined field", "fieldundefined",
 REFUSED_FILTER = ("filterinput", "fieldid", "severity", "wrongtype",
                   "validationerror")
 
+#: True once the schema has been read, so a rejected static query costs one
+#: introspection and not one per page.
+_introspected = False
+
 
 
 
@@ -1804,35 +1732,23 @@ def fetch_page(after=None):
         return call()
     except RuntimeError as error:
         text = str(error)
-        # Not a substring test. ALERT_ID_FILTER_FIELD is "id", and
-        # "id" appears inside "FieldUndefined" - so a selection field
-        # this console does not have was read as a refused id filter,
-        # the filter was dropped, and the run went looking for one
-        # named alert in a fifteen-minute window. It found nothing and
-        # said nothing was there.
-        selection_error = ("FieldUndefined" in text
-                           or "edges/node/" in text
-                           or "is undefined" in text)
-        looks_like_the_filter = (
-            "FilterInput" in text
-            or "fieldId" in text
-            or re.search(r"(?<![A-Za-z0-9_]){}(?![A-Za-z0-9_])"
-                         .format(re.escape(ALERT_ID_FILTER_FIELD)), text))
-        if (ONLY_ALERT_ID and _id_filter_ok and looks_like_the_filter
-                and not selection_error):
+        if ONLY_ALERT_ID and _id_filter_ok and (
+                ALERT_ID_FILTER_FIELD in text or "fieldId" in text
+                or "FilterInput" in text):
             # Not every FilterInput exposes the id. Fall back to the window
             # and pick the alert out on this side - which only finds it if it
             # was created inside lookback_hours, so say so plainly.
-            print("this console will not filter on {!r} ({}). Fetching the "
+            say("this console will not filter on {!r} ({}). Fetching the "
                   "last {} instead and picking the alert out here - it will "
                   "only be found if it was created in that window; widen it "
                   "if it was not."
                   .format(ALERT_ID_FILTER_FIELD, text[:140], WINDOW_TEXT))
             _id_filter_ok = False
             return call()
-        rejected = (_server_filter and not selection_error and any(
+        rejected = _server_filter and any(
             word in text for word in ("FilterInput", "fieldId", "severity",
-                                      "WrongType", "ValidationError")))
+                                      "WrongType", "ValidationError",
+                                      "Unknown field", "is undefined"))
         if not rejected:
             raise
         say("the console rejected the severity filter ({}); fetching without "
@@ -1850,6 +1766,12 @@ QUERY = None
 
 
 
+
+#: Signs that the query itself was refused for its size, rather than for
+#: naming something the schema does not have. A rejection of that second kind
+#: must not be retried shallower - it would hide the real cause.
+TOO_BIG = ("depth", "complexity", "too large", "exceeds", "maximum",
+           "cost", "nesting", "limit")
 
 
 
@@ -2113,129 +2035,6 @@ def first_present(source, *keys):
     return None
 
 
-HASH_NAMES = {1: "MD5", 2: "SHA1", 3: "SHA256", 4: "SHA512"}
-
-#: What to read out of a process block, and what to call it. The labels
-#: are the console's own, so the record reads the same as the alert.
-PROCESS_FIELDS = [
-    ("Process Name", ("name",)),
-    ("Process Command Line", ("cmd_line",)),
-    ("Process User Name", ("owner.name", "user.name")),
-    ("Process File Name", ("file.name",)),
-    ("Process File Path", ("file.path",)),
-    ("Process File Signature", ("file.signature.algorithm",)),
-    ("Process File Size", ("file.size",)),
-    ("Process PID", ("pid",)),
-    ("Parent Process Name", ("parent_process.name",)),
-    ("Parent Process Command Line", ("parent_process.cmd_line",)),
-    ("Parent Process Path", ("parent_process.path",)),
-    ("Parent Process PID", ("parent_process.pid",)),
-]
-
-
-def dig(block, path):
-    """A dotted path through nested dicts and lists, or None.
-
-    A numeric step indexes a list - device.agent.policies.0.name - so
-    a path can reach into the arrays OCSF uses for things there is
-    usually exactly one of.
-    """
-    value = block
-    for part in path.split("."):
-        if isinstance(value, list):
-            if not part.isdigit() or int(part) >= len(value):
-                return None
-            value = value[int(part)]
-            continue
-        if not isinstance(value, dict):
-            return None
-        value = value.get(part)
-    return value
-
-
-def first_at(block, paths):
-    for path in paths:
-        value = dig(block, path)
-        if value not in (None, "", [], {}):
-            return value
-    return None
-
-
-def hashes_of(block):
-    """The file hashes, by name rather than by OCSF's number."""
-    found = {}
-    for entry in (dig(block, "file.hashes") or []):
-        if not isinstance(entry, dict):
-            continue
-        name = HASH_NAMES.get(entry.get("algorithm_id"),
-                              str(entry.get("algorithm")
-                                  or entry.get("algorithm_id")))
-        if entry.get("value"):
-            found[name] = entry["value"]
-    return found
-
-
-def processes_in(document):
-    """Every process block in the OCSF record, in the order found.
-
-    The record nests them under evidences, and an evidence may carry
-    the actor's process as well as its own. Both are wanted, and
-    duplicates are dropped by pid and command line rather than by
-    identity, because the same process arrives under two keys.
-    """
-    found, seen = [], set()
-
-    def take(block):
-        if not isinstance(block, dict) or not block:
-            return
-        mark = (str(block.get("pid")), str(block.get("cmd_line")),
-                str(block.get("name")))
-        if mark in seen:
-            return
-        seen.add(mark)
-        found.append(block)
-
-    evidences = document.get("evidences")
-    for evidence in (evidences if isinstance(evidences, list) else []):
-        if not isinstance(evidence, dict):
-            continue
-        take(evidence.get("process"))
-        take(dig(evidence, "actor.process"))
-    take(document.get("process"))
-    take(dig(document, "actor.process"))
-    return found
-
-
-def read_process(block):
-    """One process block as the console's own labelled fields."""
-    values = []
-    for label, paths in PROCESS_FIELDS:
-        value = first_at(block, paths)
-        if value not in (None, "", [], {}):
-            values.append((label, value))
-    for name, value in sorted(hashes_of(block).items()):
-        values.append(("Process File Hash Value ({})".format(name), value))
-    return values
-
-
-def process_text(blocks):
-    """The process detail as a block of text for a multi-line field.
-
-    Named apart from the sync's own as_text(), which turns one value
-    into a string for one field and is a different job entirely - the
-    two collided and the lifted one lost.
-    """
-    lines = []
-    for index, values in enumerate(blocks, 1):
-        if len(blocks) > 1:
-            lines.append("Process {}".format(index))
-        width = max([len(label) for label, _ in values] or [0])
-        for label, value in values:
-            lines.append("  {}  {}".format(label.ljust(width), value))
-        lines.append("")
-    return "\n".join(lines).rstrip()
-
-
 def flatten(node):
     """One alert as a flat dict of scalars, ready for FIELD_MAP."""
     asset = first_of(node.get("assets"))
@@ -2321,15 +2120,7 @@ def flatten(node):
     flat.update(mitre_values(node))
 
     flat.update({
-        # The console's Target Asset panel shows UUID
-        # 3a51c29c36a249068b9f2f9c101bc112, and assets[].id is
-        # ykdqdpjds7ctmz7clfouhkubqu - the alert's own handle for the
-        # asset, which appears nowhere an analyst can look it up. The
-        # agent UUID is the one the console shows, so that is what
-        # Asset ID carries; the internal id stays available under
-        # assetAlertId for anyone who needs to join on it.
-        "assetId": first_present(asset, "agentUuid", "uuid", "id"),
-        "assetAlertId": asset.get("id"),
+        "assetId": asset.get("id"),
         "assetName": asset.get("name"),
         "assetOsType": asset.get("osType"),
         "assetStatus": asset.get("status"),
@@ -2413,11 +2204,6 @@ def flatten(node):
     flat["attackPaths"] = ", ".join(
         str(p.get("name")) for p in (node.get("attackPaths") or [])
         if isinstance(p, dict))
-
-    # The aliases, before the fallbacks so a fallback can draw on one.
-    for target, source in FIELD_ALIASES.items():
-        if flat.get(target) in (None, "", []):
-            flat[target] = flat.get(source)
 
     # Resolve the fallbacks last, so they can draw on every key above. The
     # target is always set, even to None: a key that exists only when it has a
@@ -3102,14 +2888,6 @@ def for_selection(key, value, field=None):
 #: used to be left to discovery, which is off on a normal run.
 UNRESOLVED_FIELDS = {}
 
-#: Selection blocks this console refused, for the run's own report.
-DROPPED_BLOCKS = []
-
-#: What the console said, per round. Without this the report names a
-#: block and not one field name, and the next guess is as blind as the
-#: last - which is exactly how this went wrong the first time.
-REFUSAL_TEXT = []
-
 
 def payload_for(flat, field_names):
     """The FIELD_MAP pairs this alert can actually fill."""
@@ -3323,6 +3101,108 @@ def response_values(record, flat, field_names):
     return values
 
 
+#: Set False once the fields are confirmed working, to keep the task log
+#: short. One alert is traced, not every alert, so the cost is a few lines.
+TRACE_SELECTIONS = True
+
+#: Fetch each alert's raw OCSF record as a second GraphQL call.
+#:
+#: The record behind the console's Raw data tab is not a field on the alert -
+#: a full depth-4 selection with nothing left out does not contain it - but it
+#: is served by the same endpoint, as a per-alert lookup. Palo Alto's
+#: SentinelOne integration exposes it as sentinelone-get-alert-with-raw-
+#: indicators, taking an alert_id and returning "Full OCSF-formatted raw data
+#: object for the alert", so the data is reachable; the field names are not
+#: published, and differ between console versions, so they are discovered from
+#: the schema rather than guessed.
+#:
+#: This costs ONE EXTRA CALL PER ALERT. On a two-hour window of sixty alerts
+#: that is sixty calls on top of the page fetches, which is worth it for a
+#: single alert being investigated and usually not for a scheduled sync. Hence
+#: off by default, and limited when on.
+FETCH_RAW_DATA = True
+
+#: ...but only where the cost is worth paying, and a scheduled sync is not
+#: where. The comment above has said so all along and the flag did not
+#: enforce it.
+#:
+#: What it costs on an ordinary run: one introspection of the console's
+#: schema - raw_data_plan reads the root Query type to find out how to ask
+#: - and then one HTTP call for every alert in the window, up to a hundred.
+#: A window with thirty alerts is thirty-one extra calls that nothing in
+#: the sync's own mapping needs. A schema walk is what made every run at
+#: the start of this work time out, and this path was never covered by
+#: QUERY_FIRST.
+#:
+#: And it exactly matches which runs survive: a single alert_id fetches
+#: one raw record, a scheduled run fetches up to a hundred.
+#:
+#: So: a named alert gets its raw record, because that is somebody looking
+#: at one alert and waiting. Everything else does not, unless raw_data=yes
+#: asks for it.
+_raw_wanted = str(_input("raw_data", "") or "").strip().lower()
+RAW_DATA_FORCED = _raw_wanted.startswith(("y", "t", "1"))
+if FETCH_RAW_DATA and not (ONLY_ALERT_ID or RAW_DATA_FORCED):
+    FETCH_RAW_DATA = False
+    print("not fetching raw records: that is an introspection plus a call "
+          "per alert, and no alert_id was named. Pass raw_data=yes to "
+          "fetch them anyway.")
+
+#: Never fetch the raw record for more than this many alerts in one run, so a
+#: wide window cannot quietly make hundreds of calls. Raise it if a sync must
+#: carry the record for every alert; the cost is one call each.
+RAW_DATA_MAX_ALERTS = 100
+
+#: How many raw records to print in full in the task log. The field on the
+#: record holds all of them regardless - this is only about what is readable
+#: in the log, where a hundred OCSF documents would bury everything else. The
+#: alert named by ONLY_ALERT_ID is always printed, however this is set.
+DUMP_RAW_RECORDS = 1
+
+#: Field names on a single-alert query that may hold the raw record, tried in
+#: order. The first the schema actually has is used.
+RAW_DATA_FIELDS = ("rawData", "rawJson", "raw", "ocsf", "ocsfEvidence",
+                   "evidence", "rawIndicators", "indicators", "observables")
+
+#: Root query names that look like "one alert by id", tried before falling
+#: back to any root query taking a single id-shaped argument.
+SINGLE_ALERT_QUERIES = ("alert", "unifiedAlert", "alertById", "getAlert")
+
+#: Words to hunt for across the whole GraphQL schema, printed with each
+#: match's type and arguments.
+#:
+#: This exists because the console's Raw data tab and the unified alert are
+#: two different documents. The tab shows an OCSF record - snake_case, with
+#: finding_info, related_events and attacks[].tactic - while the alert is
+#: camelCase with analytics, assets and attackPaths. The MITRE detail is in
+#: the first and simply is not in the second, so no depth setting on
+#: UnifiedAlert will ever reach it. What it needs is a different field, or a
+#: different root query, and this names the candidates rather than guessing.
+FIND_IN_SCHEMA = ("raw", "ocsf", "evidence", "json", "finding", "event",
+                  "indicator", "attack", "tactic", "technique", "mitre",
+                  "threat", "payload", "detail")
+
+#: Introspect the root Query type and print every query the console offers,
+#: with its arguments. "alerts" is the only one this script uses, and if the
+#: raw record is reachable at all it is reachable through one of the others.
+LIST_ROOT_QUERIES = True
+
+#: Field names or keys whose raw definition is printed, exactly as the SDK
+#: reports it. This is the one thing that settles a dropdown that will not
+#: populate: it shows whether the field is a selection field at all, and under
+#: which key its options are listed - which differs between builds, and an
+#: option list looked for under the wrong name reads as no options and sends
+#: the console's wording instead. Matched loosely, so "severity" catches
+#: Severity Dropdown and severity-dropdown alike. Empty to print nothing.
+DUMP_FIELD_DEFS = {"severity-dropdown", "alert-status"}
+
+#: Extra alert keys to trace alongside the dropdowns. Add the key of any field
+#: that is coming out empty: the trace separates the causes, which the empty
+#: field cannot. "" is accepted as a key so a whole-record trace is possible
+#: by listing FIELD_MAP's keys here.
+TRACE_FIELDS = {"assigneeEmail", "assigneeName", "_details"}
+
+_TRACED = []
 
 
 
@@ -3545,13 +3425,11 @@ def exists(app, alert_id):
 
 
 def place(app, flat, field_names):
-    """Create a record for this alert, refresh it, or leave it alone.
+    """Create a record for this alert, or leave the one it has alone.
 
-    A poll creates. The console does not revise an alert after it raises
-    it, so a second write could only put the original values back over
-    whatever has happened to the case - which is why a refresh happens
-    only when update_existing asks for one, and leaves the fields an
-    analyst owns untouched when it does.
+    The whole of what a poll does. No refresh: the console does not
+    revise an alert after it raises it, so a second write could only put
+    the original values back over whatever has happened to the case.
     """
     alert_id = flat.get("id")
     if not alert_id:
@@ -3600,46 +3478,23 @@ def main():
 
     mark = step("building the query", mark)
     global QUERY
-    blocks = list(EXTRA_QUERY_BLOCKS)
-    QUERY = build_query(STATIC_QUERY_FIELDS + blocks_text(blocks))
+    QUERY = build_query(STATIC_QUERY_FIELDS + STATIC_QUERY_SCOPE)
 
     mark = step("fetching alerts", mark)
-    # A field this console does not have fails the whole query, and the
-    # error names it. So the refused block is dropped and the rest are
-    # asked for again, rather than falling back to the bare minimum and
-    # leaving forty fields empty because one guess was wrong.
-    alerts, dropped_blocks = None, []
-    for _ in range(MAX_QUERY_PRUNES):
-        try:
-            alerts = fetch_alerts()
-            break
-        except RuntimeError as error:
-            if not any(word in str(error).lower() for word in UNDEFINED_FIELD):
-                raise
-            REFUSAL_TEXT.append(str(error)[:400])
-            blocks, dropped = prune_blocks(blocks, str(error))
-            if not dropped:
-                break
-            dropped_blocks.extend(dropped)
-            DROPPED_BLOCKS.extend(dropped)
-            print("this console does not have: {} ({}); asking without "
-                  "{}.".format(", ".join(dropped), str(error)[:100],
-                               "it" if len(dropped) == 1 else "them"))
-            QUERY = build_query(STATIC_QUERY_FIELDS + blocks_text(blocks))
-    if alerts is None:
-        print("narrowing the selection did not help; fetching the base "
-              "fields only. Most columns will be empty.")
-        dropped_blocks = [label for label, _ in EXTRA_QUERY_BLOCKS]
-        DROPPED_BLOCKS.extend(dropped_blocks)
+    try:
+        alerts = fetch_alerts()
+    except RuntimeError as error:
+        # The scope block is a guess at this console's schema. If it is
+        # refused the alerts still matter more than the group filter, so
+        # the query is rebuilt without it and the filter is told to stop
+        # claiming it works.
+        if not any(word in str(error).lower() for word in UNDEFINED_FIELD):
+            raise
+        print("this console does not have the scope fields ({}); fetching "
+              "without them. Group names will be empty, so no alert can be "
+              "excluded by group.".format(str(error)[:120]))
         QUERY = build_query(STATIC_QUERY_FIELDS)
         alerts = fetch_alerts()
-    # Asked of the selection that survived rather than of the dropped
-    # list, which now names fields as well as blocks: what matters is
-    # whether groupName is still being asked for, not how it went.
-    if not any("groupName" in text for _, text in blocks):
-        print("groupName is not among the fields this console will serve, "
-              "so group names will be empty and no alert can be excluded "
-              "by group.")
 
     mark = step("reading the field definitions", mark)
     global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS, LOOSE_NAMES
@@ -3662,7 +3517,7 @@ def main():
                 "message": refusal}
 
     counts = {"created": 0, "already stored": 0, "excluded": 0,
-              "skipped": 0, "failed": 0, "updated": 0, "already current": 0}
+              "skipped": 0, "failed": 0}
     failures, excluded_by = [], {}
     started = time.time()
     slowest, seen, stopped = 0.0, 0, None
@@ -3699,10 +3554,9 @@ def main():
         print("{} of {} alert(s) carried no group name, so the group "
               "exclusion could not apply to them"
               .format(NO_GROUP_NAME[0], len(alerts)))
-    print("{} alert(s): {} created, {} updated, {} already current, "
-          "{} already stored, {} excluded, {} skipped, {} failed".format(
-              len(alerts), counts["created"], counts["updated"],
-              counts["already current"], counts["already stored"],
+    print("{} alert(s): {} created, {} already stored, {} excluded, "
+          "{} skipped, {} failed".format(
+              len(alerts), counts["created"], counts["already stored"],
               counts["excluded"], counts["skipped"], counts["failed"]))
     print("where the time went: {}".format(
         ", ".join("{} {:.1f}s".format(label, secs) for label, secs in STAGES)))
@@ -3718,10 +3572,6 @@ def main():
               "excluded_by": excluded_by,
               "unknown_fields": sorted(UNKNOWN_FIELDS),
               "unresolved_fields": sorted(UNRESOLVED_FIELDS),
-              "query_blocks_dropped": sorted(set(DROPPED_BLOCKS)),
-              "query_refusals": REFUSAL_TEXT[:6],
-              "single_alert_id": ONLY_ALERT_ID or None,
-              "single_alert_filter_used": bool(ONLY_ALERT_ID and _id_filter_ok),
               "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},
               "write_refused": WRITE_REFUSED,
               "skipped_calculated": sorted(SKIPPED_CALCULATED),
