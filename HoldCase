@@ -212,6 +212,16 @@ HOLD_STATUS = "On Hold"
 #:   Claim Case       show again once it is "On Hold"
 #:
 #: Set to None to leave the field alone.
+#: Which build of this file the task is actually running.
+#:
+#: Printed before anything else. A task holds a COPY of this script, and
+#: a copy is only as new as the last paste - several rounds on the poll
+#: went into changes that could not have been running, because nothing
+#: in the output said which version produced it. A press that prints no
+#: build line at all is not running this file.
+SCRIPT_VERSION = "hold 2026-12-10-a"
+print("Swimlane Hold Case, build {}".format(SCRIPT_VERSION))
+
 HELD_FLAG = "On Hold"
 
 #: Which Claim Status values this button belongs to, and what to say when it
@@ -826,7 +836,8 @@ def stamp_action_error(result):
     record, names = PRESSED
     if record is None:
         print("no error field written: the press never got as far as a "
-              "record")
+              "record. If the case shows no status change and no note "
+              "either, this press did not reach the application at all.")
         return
     field = None
     for candidate in FIELDS["action_error"]:
@@ -834,8 +845,18 @@ def stamp_action_error(result):
             field = candidate
             break
     if field is None:
-        print("no error field written: this application has none of {}"
+        near = sorted(n for n in names
+                      if "error" in str(n).lower() or "action" in str(n).lower())
+        print("no error field written: this application has none of {}."
               .format(", ".join(repr(c) for c in FIELDS["action_error"])))
+        if near:
+            print("  it does have: {} - add the right one to "
+                  "FIELDS['action_error']".format(", ".join(repr(n)
+                                                            for n in near)))
+        else:
+            print("  and nothing on it is named like an error field, so a "
+                  "refusal has nowhere to be recorded and the press looks "
+                  "silent.")
         return
     if result.get("ok"):
         text = ""                       # cleared: this press worked
