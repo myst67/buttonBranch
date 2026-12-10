@@ -140,6 +140,13 @@ APP_NAME = "Olin Case Management"
 #: takes the value silently and keeps nothing, which is why every one of
 #: these carries both the key and the display name.
 FIELDS = {
+    # Put on the SentinelOne note so an analyst reading the alert in the
+    # console can find the case it belongs to. The tracking id is the
+    # case's own; the reference record id is the case it was filed
+    # against when this one is a duplicate, and is the one an analyst
+    # would actually open.
+    "reference":    ("reference-record-id", "Reference Record ID",
+                     "reference_record_id", "Reference Record Id"),
     "claimed_at":   ("claimed-at", "Claimed At", "claimed_at",
                      "Claimed Time", "claimed-time"),
     "closed_at":    ("closed_at", "Closed Time", "closed-time",
@@ -414,8 +421,16 @@ def note_text(who, verdict, when, minutes, target, met, over):
     return "\n".join(lines)
 
 
+#: Lines naming the Swimlane case, added to every note this script
+#: writes. Filled once the record is in hand; empty if it is not, and
+#: then the note simply does not carry them.
+NOTE_EXTRA = []
+
+
 def tell_console(text):
     """A note on the alert. Best effort - the record is already saved."""
+    if NOTE_EXTRA:
+        text = "{}\n{}".format(text, "\n".join(NOTE_EXTRA))
     token = clean(_input("sentinelone_api_token"))
     console = clean(_input("s1_console_url"))
     alert_id = clean(_input("alert_id"))
@@ -563,6 +578,19 @@ def main():
             if value not in (None, "", []):
                 return value
         return None
+
+    # Name the case on the note, before anything can return early.
+    del NOTE_EXTRA[:]
+    _tracking = None
+    for _attribute in ("tracking_id", "trackingId", "tracking_full"):
+        _tracking = getattr(record, _attribute, None)
+        if _tracking:
+            break
+    if _tracking:
+        NOTE_EXTRA.append("Swimlane case: {}".format(_tracking))
+    _reference = read("reference")
+    if _reference:
+        NOTE_EXTRA.append("Reference record: {}".format(_reference))
 
     now = datetime.now(timezone.utc)
 
