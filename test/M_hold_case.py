@@ -787,30 +787,31 @@ def main():
     # work, whatever else was written - and saying ok here is what put
     # a success toast on a case still sitting in its old status.
     status_field = field("status")
-    status_held = bool(status_field) and status_field not in lost
-    options = dropdown_options(app, status_field) if status_field else []
+    status_moved = bool(status_field) and status_field not in lost
+    status_options = (dropdown_options(app, status_field)
+                      if status_field else [])
 
     step("done")
-    if not status_held:
+    if not status_moved:
         message = ("the case was NOT put on hold: {} would not take {!r}"
                    .format(status_field or "no status field on this "
                            "application", HOLD_STATUS))
-        if options:
-            message += ". It accepts: {}".format(", ".join(options))
+        if status_options:
+            message += ". It accepts: {}".format(", ".join(status_options))
         print(message)
     else:
         message = "on hold, by {}{}".format(
             who or "unknown",
             " - {}".format(reason) if reason else " - no reason given")
 
-    return {"ok": status_held, "held": status_held,
+    return {"ok": status_moved, "held": status_moved,
             "record_updated": bool(written),
             "held_at": now.isoformat(), "held_by": who,
             "held_by_email": email, "hold_reason": reason,
             "console_noted": noted,
             "console_reason": CONSOLE_REASON[0] if CONSOLE_REASON else None,
             "status_field": status_field,
-            "status_options": options,
+            "status_options": status_options,
             "skipped": skipped, "not_kept": lost,
             "written": sorted(written),
             "message": message}
