@@ -1,0 +1,384 @@
+# -*- coding: utf-8 -*-
+"""
+Set status, analyst verdict and assignee on one SentinelOne alert.
+
+That is all it does. No Swimlane, no record, no field mapping, no
+window - those live in AlertUpdate, which is four thousand lines
+because it was forked from the poll and carries the whole sync to do
+this at the end of it.
+
+What took so long, and is settled here:
+
+  - Every entry in `actions` needs an `id`. It is ID! on
+    TriggerActionInput, so leaving it out fails validation before the
+    mutation runs - which is why notes always worked (addAlertNote is
+    its own mutation) and nothing else ever did.
+
+  - This tenant's schema is older than SentinelOne's documentation.
+    It declares the arguments as OrFilterSelectionInput and ViewType,
+    not UnifiedAlertsFilterInput and UnifiedAlertsViewType, and its
+    result type carries no totalAlertsUpdated. Both spellings are
+    tried, this console's first.
+
+  - Its AnalystVerdict has twenty members and every one names a
+    reason: TRUE_POSITIVE_MALWARE, TRUE_POSITIVE_RANSOMWARE,
+    FALSE_POSITIVE_USER_ERROR. A plain TRUE_POSITIVE is not one of
+    them, so it resolves to TRUE_POSITIVE_UNDEFINED - the same verdict
+    with the console's own "no further detail" reason.
+
+  - Nothing is checked against a list written here. The console's enum
+    is the authority; when it refuses a value it names the enum, and
+    this reads the real list and sends again.
+
+The assignee goes in a call of its own. Its action id is the one
+thing the schema will not give up - id is a free string, not an enum -
+so candidates are tried until one is accepted, and a wrong guess
+cannot cost the status and the verdict, which are proven.
+
+----------------------------------------------------------------------
+Inputs
+
+  sentinelone_api_token  required   credentials
+  s1_console_url         required   e.g. https://your-tenant.sentinelone.net
+  alert_id               required   the alert to set
+
+  s1_status              optional   NEW, IN_PROGRESS, RESOLVED
+  s1_verdict             optional   TRUE_POSITIVE_MALWARE, and the rest
+                                    of this console's list. A plain
+                                    TRUE_POSITIVE becomes
+                                    TRUE_POSITIVE_UNDEFINED.
+  s1_assignee            optional   the SentinelOne user id
+
+  task_seconds           optional   default 25
+----------------------------------------------------------------------
+"""
+
+import json
+import re
+import sys
+import threading
+import time
+
+import requests
+
+SCRIPT_VERSION = "set-fields 2026-12-11-a"
+print("SentinelOne set alert fields, build {}".format(SCRIPT_VERSION))
+
+#: Seconds the whole run may take. Swimlane kills a task at a limit of
+#: its own and keeps nothing when it does, so this has to fire first.
+TASK_DEADLINE = 25
+
+#: action id and payload key, from SentinelOne's own example.
+ACTIONS = {
+    "status": ("S1/alert/statusUpdate", "status"),
+    "verdict": ("S1/alert/analystVerdictUpdate", "analystVerdict"),
+}
+
+#: The assignee's action id is a free string with no enum behind it,
+#: so it is found by trying. The accepted one is reported.
+ASSIGN_IDS = ("S1/alert/assignUserUpdate", "S1/alert/assignUser",
+              "S1/alert/assigneeUpdate", "S1/alert/assignedToUpdate")
+
+#: Which field AssignUserInput wants the user under, in preference.
+ASSIGN_KEYS = ("id", "userId", "value", "email", "username", "name")
+
+#: (label, filter type, view type, selection). This console first.
+SHAPES = [
+    ("this console", "OrFilterSelectionInput", "ViewType", "__typename"),
+    ("sentinelone's docs", "UnifiedAlertsFilterInput",
+     "UnifiedAlertsViewType", "totalAlertsUpdated\n    __typename"),
+]
+
+
+def _input(name, default=None, required=False):
+    value = sw_context.inputs.get(name, default)
+    if value in (None, "", []):
+        if required:
+            raise ValueError(
+                "Input '{}' is required but was empty.".format(name))
+        return default
+    text = str(value).strip()
+    # A record-bound input with no record arrives as the control's own
+    # placeholder, which is a real string and passes every empty check.
+    if text.lower() in ("text value", "none", "null", ""):
+        return default
+    return value
+
+
+api_token = _input("sentinelone_api_token", required=True)
+console_url = str(_input("s1_console_url", required=True)).rstrip("/")
+alert_id = str(_input("alert_id", required=True)).strip()
+TASK_DEADLINE = int(_input("task_seconds", TASK_DEADLINE))
+HTTP_TIMEOUT = max(3, TASK_DEADLINE // 3)
+
+STATUS = str(_input("s1_status", "") or "").strip()
+VERDICT = str(_input("s1_verdict", "") or "").strip()
+ASSIGNEE = str(_input("s1_assignee", "") or "").strip()
+
+API_URL = "{}/web/api/v2.1/unifiedalerts/graphql".format(console_url)
+HEADERS = {"Content-Type": "application/json",
+           "Authorization": "ApiToken {}".format(api_token)}
+
+
+def post(query, variables):
+    """One call. Returns the body, or raises with the console's words.
+
+    A GraphQL refusal arrives inside a 200, so the status code alone
+    never says whether this worked.
+    """
+    response = requests.post(API_URL, headers=HEADERS, timeout=HTTP_TIMEOUT,
+                             data=json.dumps({"query": query,
+                                              "variables": variables}))
+    try:
+        body = response.json()
+    except ValueError:
+        raise RuntimeError("{} and the body was not JSON: {}".format(
+            response.status_code, str(response.text)[:200]))
+    if body.get("errors"):
+        raise RuntimeError("; ".join(str(e.get("message"))
+                                     for e in body["errors"])[:300])
+    if response.status_code >= 300:
+        raise RuntimeError("HTTP {}".format(response.status_code))
+    return body
+
+
+def mutation(filter_type, view_type, selection):
+    return ("mutation Set($actions: [TriggerActionInput!]!, "
+            "$filter: {}!, $viewType: {}!) {{ alertTriggerActions("
+            "actions: $actions, filter: $filter, viewType: $viewType) "
+            "{{ {} }} }}".format(filter_type, view_type, selection))
+
+
+def one_alert():
+    """A filter selecting exactly this alert."""
+    return {"or": [{"and": [{"fieldId": "id",
+                             "stringEqual": {"value": alert_id}}]}]}
+
+
+def normalise(value):
+    """IN PROGRESS, in-progress and In Progress are all IN_PROGRESS."""
+    return str(value).strip().upper().replace(" ", "_").replace("-", "_")
+
+
+def rejected_enum(text):
+    """(enum, the value refused), read from the console's own message."""
+    enum = re.search(r"enum '([A-Za-z0-9_]+)'", str(text))
+    value = re.search(r"No value found for name '([^']+)'", str(text))
+    if not enum:
+        return None, None
+    return enum.group(1), (value.group(1) if value else None)
+
+
+def enum_values(name):
+    """What this console's enum accepts, or []."""
+    try:
+        body = post("query E($name: String!) { __type(name: $name) "
+                    "{ enumValues { name } } }", {"name": name})
+    except Exception as error:
+        print("could not read {} ({})".format(name, str(error)[:120]))
+        return []
+    info = ((body or {}).get("data") or {}).get("__type") or {}
+    return [str(v.get("name")) for v in info.get("enumValues") or []]
+
+
+def closest(wanted, available):
+    """This console's spelling of a value, or None.
+
+    Three steps, narrowest first: the same letters ignoring case and
+    punctuation; then the value with the console's own UNDEFINED
+    suffix, because every verdict here names a reason and UNDEFINED is
+    the one that adds no claim; then a prefix, but only if exactly one
+    member starts with it. Eighteen members start with TRUE_POSITIVE,
+    so that step finds nothing there and is right not to - choosing
+    MALWARE over RANSOMWARE is a verdict, not a spelling correction.
+    """
+    bare = lambda text: re.sub(r"[^a-z0-9]", "", str(text).lower())
+    target = bare(wanted)
+    for value in available:
+        if bare(value) == target:
+            return value
+    for value in available:
+        if bare(value) == target + "undefined":
+            return value
+    starts = [v for v in available if bare(v).startswith(target)]
+    return starts[0] if len(starts) == 1 else None
+
+
+def unknown_type(text):
+    """True when the console refused the query's own type names."""
+    low = str(text).lower()
+    return ("unknowntype" in low or "unknown type" in low
+            or "fieldundefined" in low)
+
+
+def send(actions):
+    """Try the shapes until one is accepted. Returns (body, label).
+
+    An enum refusal is corrected once, from the console's own list,
+    before moving on - that is the whole of the TRUE_POSITIVE story.
+    """
+    last = None
+    for label, filter_type, view_type, selection in SHAPES:
+        query = mutation(filter_type, view_type, selection)
+        for attempt in (1, 2):
+            variables = {"viewType": "ALL", "filter": one_alert(),
+                         "actions": actions}
+            try:
+                return post(query, variables), label, last
+            except Exception as error:
+                last = str(error)[:300]
+                enum, refused = rejected_enum(last)
+                if not (enum and refused and attempt == 1):
+                    break
+                better = closest(refused, enum_values(enum))
+                if not better:
+                    print("{} does not accept {!r}. It accepts: {}".format(
+                        enum, refused,
+                        ", ".join(enum_values(enum)) or "nothing it would say"))
+                    break
+                print("{} spells {!r} as {!r} here".format(
+                    enum, refused, better))
+                for action in actions:
+                    for payload in action["payload"].values():
+                        if payload.get("value") == refused:
+                            payload["value"] = better
+        if not unknown_type(last):
+            break
+        print("not this console's schema ({}); trying the other spelling"
+              .format(label))
+    raise RuntimeError(last or "no shape was accepted")
+
+
+def set_fields():
+    """Status and verdict, together, in one call."""
+    actions, asked = [], {}
+    for name, value in (("status", STATUS), ("verdict", VERDICT)):
+        if not value:
+            continue
+        action_id, key = ACTIONS[name]
+        word = normalise(value)
+        actions.append({"id": action_id, "payload": {key: {"value": word}}})
+        asked[name] = word
+    if not actions:
+        return None
+    print("sending: {}".format(json.dumps(actions, sort_keys=True)))
+    try:
+        body, label, _ = send(actions)
+    except Exception as error:
+        print("refused: {}".format(str(error)[:300]))
+        return {"ok": False, "asked": asked, "error": str(error)[:300]}
+    # What was actually sent, after any correction.
+    for action in actions:
+        for key, payload in action["payload"].items():
+            for name, (action_id, payload_key) in ACTIONS.items():
+                if payload_key == key:
+                    asked[name] = payload.get("value")
+    updated = (((body or {}).get("data") or {})
+               .get("alertTriggerActions") or {}).get("totalAlertsUpdated")
+    if updated == 0:
+        print("the console matched no alert - check the alert id")
+    else:
+        print("the console accepted: {}".format(
+            ", ".join("{}={}".format(k, v) for k, v in sorted(asked.items()))))
+    return {"ok": updated != 0, "asked": asked, "updated": updated,
+            "shape": label, "error": None}
+
+
+def set_assignee():
+    """The assignee, in a call of its own.
+
+    Its own because the action id is not in the schema - id is a free
+    string - so it is found by trying, and a wrong guess must not cost
+    the status and the verdict.
+    """
+    if not ASSIGNEE:
+        return None
+    key = "id"
+    try:
+        body = post("query A { __type(name: \"AssignUserInput\") "
+                    "{ inputFields { name } } }", {})
+        names = {str(f.get("name")) for f in
+                 (((body.get("data") or {}).get("__type") or {})
+                  .get("inputFields") or [])}
+        key = next((k for k in ASSIGN_KEYS if k in names), "id")
+    except Exception as error:
+        print("could not read AssignUserInput ({}); assuming 'id'"
+              .format(str(error)[:120]))
+
+    last = None
+    for action_id in ASSIGN_IDS:
+        action = [{"id": action_id,
+                   "payload": {"assignUser": {key: ASSIGNEE}}}]
+        try:
+            send(action)
+        except Exception as error:
+            last = str(error)[:300]
+            print("{} was not it ({})".format(action_id, last[:120]))
+            continue
+        print("assigned, with {} and the user under {!r}"
+              .format(action_id, key))
+        return {"ok": True, "action_id": action_id, "key": key,
+                "who": ASSIGNEE, "error": None}
+    return {"ok": False, "action_id": None, "key": key, "who": ASSIGNEE,
+            "error": last}
+
+
+def main():
+    print("")
+    print("alert: {}".format(alert_id))
+    if not (STATUS or VERDICT or ASSIGNEE):
+        return {"ok": False, "alert_id": alert_id,
+                "message": "nothing to set - give s1_status, s1_verdict "
+                           "or s1_assignee"}
+
+    fields = set_fields()
+    assignee = set_assignee()
+    parts = [p for p in (fields, assignee) if p is not None]
+    ok = bool(parts) and all(p.get("ok") for p in parts)
+
+    print("")
+    print("This schema returns no count, so open the alert to confirm.")
+    return {"ok": ok, "alert_id": alert_id,
+            "fields": fields, "assignee": assignee,
+            "message": "set {}".format(", ".join(filter(None, [
+                "status" if STATUS else "", "verdict" if VERDICT else "",
+                "assignee" if ASSIGNEE else ""])))}
+
+
+def run_with_deadline():
+    """main(), but it always comes back."""
+    box = {}
+
+    def work():
+        try:
+            box["result"] = main()
+        except Exception as error:
+            import traceback
+            traceback.print_exc()
+            box["result"] = {"ok": False, "message": str(error)[:300]}
+
+    worker = threading.Thread(target=work)
+    worker.daemon = True
+    worker.start()
+    worker.join(TASK_DEADLINE)
+    if worker.is_alive():
+        message = "gave up after {}s".format(TASK_DEADLINE)
+        print(message)
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        return {"ok": False, "timed_out": True, "message": message}
+    return box.get("result") or {"ok": False, "message": "no result"}
+
+
+result = run_with_deadline()
+try:
+    sw_outputs
+except NameError:
+    print("RESULT: {}".format(json.dumps(result, default=str)))
+else:
+    if isinstance(sw_outputs, dict):
+        sw_outputs.update(result)
+    elif isinstance(sw_outputs, list):
+        sw_outputs.append(result)
