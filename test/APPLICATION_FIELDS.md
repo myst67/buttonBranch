@@ -63,14 +63,17 @@ option is a field that silently stays empty.
 | Field name | Type | Options |
 |---|---|---|
 | `ITAR Alert` | Single-select | Yes, No - set from the alert's site |
-| `Platform Breakup` | Single-select | `SentinelOne`, `SentinelOne - ITAR` |
+| `Platform Breakup` | Text | `SentinelOne` or `SentinelOne - ITAR` |
 
-`ITAR Alert` is the only field to ADD. `Platform Breakup` already
-exists; it needs the one extra option. Until that option is there the
-poll falls back to plain `SentinelOne` for an ITAR alert and says
-which option is missing - a dropdown holds back a value it does not
-offer, so without the fallback those alerts would have landed with no
-platform at all.
+`ITAR Alert` is the only field to add. `Platform Breakup` is a TEXT
+field on this application, so it takes the ITAR value as it stands -
+nothing to configure there.
+
+If it is ever changed to a single-select, add `SentinelOne - ITAR` as
+an option: a dropdown holds back a value it does not offer. The poll
+survives that either way, falling back to plain `SentinelOne` and
+naming the missing option on the run, so an ITAR alert is never left
+with no platform at all.
 
 An alert counts as ITAR when its site, group or account name contains
 "itar" - the console files them under the site `GOV-ITAR`, which the
