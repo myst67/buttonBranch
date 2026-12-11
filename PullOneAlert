@@ -108,7 +108,7 @@ def out(*args):
         pass
 
 
-SCRIPT_VERSION = "pull-alert 2026-12-11-f staged"
+SCRIPT_VERSION = "pull-alert 2026-12-11-g status-verdict-assignee"
 out("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
 
 #: Print the running commentary. Off: the summary and anything that
@@ -227,6 +227,11 @@ FIELD_MAP = {
     # Who the console has the alert assigned to. assignee is a nested object,
     # so these come from flatten rather than from the top level - the email is
     # under assignee.email, not an assigneeEmail field on the alert.
+    # assigneeId used to be mapped to "Offense Assigned To" as well,
+    # which is this key's own second candidate. Two keys writing one
+    # field meant whichever resolved last won, and a numeric user id
+    # beating an address is how this column ended up looking wrong.
+    # One key, one field.
     "assigneeEmail": ("na.offense-assigned-to", "Offense Assigned To",
                       "offense-assigned-to"),
     # Not mapped. usergroups is a Swimlane Users & Groups field and it
@@ -236,7 +241,6 @@ FIELD_MAP = {
     # only a name from SentinelOne and no way to turn it into a user.
     # The address still goes to na.offense-assigned-to below.
     # "assigneeName": ("usergroups",),
-    "assigneeId": ("Offense Assigned To",),
     "assetId": ("Asset ID",),
     "assetName": ("Asset Name",),
     "assetCategory": ("Asset Category",),
@@ -410,12 +414,25 @@ SELECTION_VALUES = {
         "closed": "Closed",
         "mitigated": "Closed",
     },
+    # This tenant's AnalystVerdict enum has twenty members and every one
+    # of them names a reason: TRUE_POSITIVE_MALWARE, FALSE_POSITIVE_
+    # UNDEFINED, TRUE_POSITIVE_BENIGN and so on. Only the five bare
+    # names were listed here, so a real verdict matched nothing, fell
+    # through to the dropdown, matched nothing there either, and the
+    # column stayed empty - which is exactly what the console showing
+    # True Positive and Swimlane showing blank looks like.
+    #
+    # verdict_word() below folds the reason off the end, so a member
+    # added to the console next month still lands. The three spelt out
+    # here are the ones whose suffix changes the answer.
     "analystVerdict": {
         "undefined": None,
-        "true_positive": "True Positive",
-        "false_positive": "False Positive",
+        "true_positive_benign": "Benign",
+        "true_positive_suspicious": "Suspicious",
         "suspicious": "Suspicious",
         "benign": "Benign",
+        "true_positive": "True Positive",
+        "false_positive": "False Positive",
     },
     "classification": {
         "unknown": None,
@@ -460,20 +477,30 @@ SELECTION_VALUES = {
 #:
 #: Only applied to a record that already exists; a new record simply has
 #: nothing to clear. Remove a key to have that field keep its last value.
-CLEAR_WHEN_EMPTY = {"assigneeEmail", "assigneeId"}
+CLEAR_WHEN_EMPTY = {"assigneeEmail"}
 
 #: Dropdown options that belong to the analyst, not to SentinelOne. A record
 #: already showing one of these keeps it: the console knows nothing about On
 #: Hold and would otherwise push the record back to New on the next sync,
 #: undoing the triage every ten minutes. Keyed by alert key -> options.
 ANALYST_OWNED = {
-    # Every state on record-status that Olin sets and SentinelOne cannot
-    # report. New and Closed are the only two the console also has an
-    # opinion about; everything else here would be pushed back to New on
-    # the next sync if it were not listed.
-    "status": {"on hold", "auto on hold", "investigate", "re-investigate",
-               "auto closed", "bulk closed"},
+    # Only the states SentinelOne cannot express at all. On Hold is a
+    # Swimlane-only decision: the console has no such status, so a sync
+    # that wrote over it would undo the triage every time.
+    #
+    # Investigate, Re-Investigate, Auto Closed and Bulk Closed used to be
+    # here too, and that was wrong for this script. Investigate IS the
+    # mapping of the console's IN_PROGRESS and Closed is RESOLVED, so
+    # protecting them meant a case sitting on Investigate could never be
+    # moved to Closed by a pull - somebody asks for this alert's current
+    # state and gets told, silently, that it already has one.
+    "status": {"on hold", "auto on hold"},
 }
+
+#: What keep_analyst_values held back, for the report. Held back is a
+#: decision; held back without saying so is a bug that looks like a
+#: working sync.
+HELD_BACK = {}
 
 #: Fields set to the same value on every record this sync creates,
 #: regardless of what the alert says. field -> value, where the field is a
@@ -578,6 +605,11 @@ FALLBACKS = {
     # tracks the workflow. status_id is the detection's own result -
     # Success on every alert we have seen - so it is the last resort.
     "statusCode": ("statusCode", "stateId", "statusId"),
+    # The console does not always carry an address on the assignee -
+    # a user created from SSO often has only a display name. An empty
+    # column reads as "nobody is on this", which is the opposite of
+    # what the console is saying, so the name stands in.
+    "assigneeEmail": ("assigneeEmail", "assigneeName"),
     "fileName": ("fileName", "processFileName"),
     "fileHash": ("fileHash", "processSha256", "processSha1", "processMd5"),
     "filePath": ("processFilePath",),
@@ -1675,6 +1707,34 @@ def resolve_field(field):
     # under the name the mapping asked for.
     return candidates[0] if candidates else None
 
+def verdict_word(value):
+    """A console verdict reduced to the part the dropdown has.
+
+    This tenant's AnalystVerdict has twenty members and every one names
+    a reason: TRUE_POSITIVE_MALWARE, FALSE_POSITIVE_INCONCLUSIVE and so
+    on. The verdict is the prefix; the reason is already in
+    Classification.
+
+    Matched by prefix rather than against a list of known reasons,
+    because the list is the part that goes stale - a reason added to
+    the console next month would otherwise be title-cased into "True
+    Positive Somethingnew" and stored by nothing.
+
+    The exact table is consulted first, so TRUE_POSITIVE_BENIGN keeps
+    its own answer: that is the one case where the suffix decides.
+    """
+    text = str(value or "").strip().lower()
+    table = SELECTION_VALUES.get("analystVerdict") or {}
+    if not text or text in table:
+        return value
+    # Longest first: true_positive_benign has to beat true_positive.
+    for known in sorted(table, key=len, reverse=True):
+        if text.startswith(known + "_"):
+            out("  analyst verdict {!r} read as {!r}".format(value, known))
+            return known
+    return value
+
+
 def for_selection(key, value, field=None):
     """A selection field's option for this value, or the value unchanged.
 
@@ -1682,6 +1742,8 @@ def for_selection(key, value, field=None):
     wording in the details field and the discovery listing, where it is the
     evidence, while the record gets the option its dropdown will accept.
     """
+    if key == "analystVerdict":
+        value = verdict_word(value)
     table = SELECTION_VALUES.get(key)
     if value is None:
         # An alert with no severity at all still belongs somewhere, if the
@@ -1888,7 +1950,13 @@ def keep_analyst_values(record, values):
             continue
         current = str(stored(record, FIELD_MAP.get(key)) or "").strip().lower()
         if current in owned:
-            kept.pop(field)
+            wanted = kept.pop(field)
+            HELD_BACK[field] = ("{!r} kept; SentinelOne says {!r}, but that "
+                                "state is set here and the console has no "
+                                "equivalent".format(current, wanted))
+            out("  keeping {} as {!r} rather than {!r} - that state is set "
+                "in Swimlane, not on the console".format(field, current,
+                                                         wanted))
     return kept
 
 def numeric_fields(app):
@@ -3013,6 +3081,7 @@ def main():
             "unknown_fields": sorted(UNKNOWN_FIELDS),
             "silent_fields": sorted(SILENT_FIELDS),
             "refused_fields": REFUSED_FIELDS,
+            "held_back": HELD_BACK,
             "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},
             "stages": {label: round(secs, 1) for label, secs in STAGES},
             "message": "{} the case for {}".format(outcome, ALERT_ID)}
