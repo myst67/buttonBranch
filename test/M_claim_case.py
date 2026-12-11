@@ -571,21 +571,46 @@ def s1_user_id(token, console, who):
     if "@" not in str(who):
         return None
     import requests
-    try:
+
+    def ask(params):
         response = requests.get(
             "{}/web/api/v2.1/users".format(console.rstrip("/")),
             headers={"Authorization": "ApiToken {}".format(token)},
-            timeout=NOTE_TIMEOUT, params={"email": who, "limit": 10})
-        found = (response.json() or {}).get("data") or []
-    except Exception as error:
-        print("console: could not look up {} ({})".format(who,
-                                                          str(error)[:120]))
-        return None
+            timeout=NOTE_TIMEOUT, params=params)
+        return (response.json() or {}).get("data") or []
+
+    # email= is the exact filter and the right one when it works. query=
+    # is the console's own search box and finds a user whose stored
+    # address differs in case or domain alias - which the exact filter
+    # misses, returning nobody and taking the whole assignee action with
+    # it, silently.
+    found = []
+    for params in ({"email": who, "limit": 10},
+                   {"query": who, "limit": 10}):
+        try:
+            found = ask(params)
+        except Exception as error:
+            print("console: could not look up {} by {} ({})"
+                  .format(who, list(params)[0], str(error)[:120]))
+            continue
+        if found:
+            break
+
     for user in found:
         if str(user.get("email", "")).lower() == str(who).lower():
             return int(user["id"]) if str(user.get("id", "")).isdigit() \
                 else user.get("id")
-    print("console: no user has the address {}".format(who))
+
+    if found:
+        print("console: {} user(s) came back for {} but none has that "
+              "address exactly - {}. The alert's assignee was left alone."
+              .format(len(found), who,
+                      ", ".join(str(u.get("email")) for u in found[:5])))
+    else:
+        print("console: no SentinelOne user has the address {}, so the "
+              "alert's assignee was left alone. The address on the case "
+              "has to be the one the console knows them by."
+              .format(who))
     return None
 
 
