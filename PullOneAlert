@@ -79,34 +79,35 @@ def out(*args):
         pass
 
 
-SCRIPT_VERSION = "pull-alert 2026-12-11-c unbuffered"
+SCRIPT_VERSION = "pull-alert 2026-12-11-d buttons-budget"
 out("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
 
 #: Print the running commentary. Off: the summary and anything that
 #: failed still print, and those are the two things worth having.
 VERBOSE = False
 
-#: What this tenant's platform allows, as measured. The number is not
-#: documented anywhere and has been wrong twice:
+#: What this tenant actually allows, taken from the scripts that work
+#: rather than from a theory.
 #:
-#:   task_seconds 30  bare "Timeout Error", no output
-#:   task_seconds 15  bare "Timeout Error", no output
-#:   task_seconds 12  bare "Timeout Error", no output
-#:   task_seconds  6  reports normally (this is what AlertUpdate uses)
+#: ClaimCase, CloseCase, HoldCase and ReInvestigate all run with a
+#: 60-second deadline and a 20-second per-call timeout, and all four
+#: report normally. So an on-demand task here is not killed at eight
+#: seconds, or at twelve.
 #:
-#: So the limit is somewhere above 6 and at or below 12, and a run that
-#: reaches it reports NOTHING - not the stage it was in, not the call
-#: that did not come back, not even the build line. Every number here
-#: is therefore set below 6 rather than near the limit: a run that
-#: finishes early and says what was slow is worth more than one that
-#: might have finished and cannot say anything.
-PLATFORM_LIMIT = 8
+#: The "the platform kills a task under 15s" figure this script was
+#: built on came from ProbeS1Writes, which was timing out for its own
+#: reasons. Carrying it over and squeezing the budget to five seconds
+#: made this script worse, not better: the OCSF read could never fit,
+#: and a run needing six seconds hit a deadline of its own making.
+#: Matching the buttons instead.
+PLATFORM_LIMIT = 60
 
 #: Seconds the whole run may take, and the only thing standing between
-#: a slow call and a silent task. Ours must fire first.
-TASK_DEADLINE = 5
-SWIMLANE_TIMEOUT = 3
-S1_TIMEOUT = 3
+#: a slow call and a silent task. Ours must fire first - but "first"
+#: means before the platform's, not before the work has a chance.
+TASK_DEADLINE = 45
+SWIMLANE_TIMEOUT = 20
+S1_TIMEOUT = 20
 
 def say(*args, **kwargs):
     """print(), unless the run is meant to be quiet."""
@@ -2425,13 +2426,11 @@ if TASK_DEADLINE >= PLATFORM_LIMIT:
     # platform's limit the task is killed and none of the output is
     # kept, so a run that would have told you what was slow tells you
     # nothing at all.
-    print("task_seconds of {} is at or above what this tenant allows "
-          "(about {}s), where the platform kills the task and keeps no "
-          "output. Using {}s instead, so the run can report. If the work "
-          "genuinely needs longer, split it: with_process=no pulls the "
-          "alert in one call, and the OCSF read can be a second task."
-          .format(TASK_DEADLINE, PLATFORM_LIMIT, PLATFORM_LIMIT - 3))
-    TASK_DEADLINE = PLATFORM_LIMIT - 3
+    print("task_seconds of {} is at or above the {}s the working tasks on "
+          "this tenant use. Using {}s instead, so the run reports rather "
+          "than being killed mid-call."
+          .format(TASK_DEADLINE, PLATFORM_LIMIT, PLATFORM_LIMIT - 15))
+    TASK_DEADLINE = PLATFORM_LIMIT - 15
 
 #: No single call may take a third of the whole run. One slow call
 #: could otherwise sit for longer than the task is allowed, which is
@@ -2464,15 +2463,13 @@ else:
 #: Threat Info columns and MITRE come from - none of them is on the
 #: unified alert.
 #:
-#: Off unless asked for, because it does not fit beside the alert
-#: fetch, the Swimlane connection and the write inside the few seconds
-#: this platform allows - and a run that is killed writes nothing at
-#: all, so insisting on the process block costs the whole record.
-#: with_process=yes asks for it; the gate below still skips it if the
-#: fetch has already spent the budget, and says so.
-WITH_PROCESS = str(
+#: On by default again. It was turned off when this script thought it
+#: had five seconds to work in; with the buttons' budget there is room
+#: for a second call, and the gate below still skips it - and says so -
+#: if the alert fetch has already spent the time.
+WITH_PROCESS = not str(
     _input("with_process", "") or "").strip().lower().startswith(
-        ("y", "t", "1"))
+        ("n", "f", "0"))
 if WITH_PROCESS:
     print("reading the OCSF record too. That is a second call: if the run "
           "times out, drop with_process and the alert still syncs.")
