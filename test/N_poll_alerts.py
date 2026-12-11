@@ -676,13 +676,22 @@ def is_itar(flat):
 
 
 def platform_for(flat):
-    """Which platform the case says it came from.
+    """Which platform the case says it came from, most precise first.
 
     SentinelOne for everything, and SentinelOne - ITAR for an alert
     from an ITAR site, so the two are told apart in a queue and in a
     report without opening the case.
+
+    Two candidates rather than one, because Platform Breakup is a
+    dropdown and a value it does not offer is held back: until
+    "SentinelOne - ITAR" is added as an option, an ITAR alert would
+    have landed with NO platform at all - worse than the plain one it
+    used to get. So the plain one stands behind it, and the run says
+    the option is missing.
     """
-    return "SentinelOne - ITAR" if is_itar(flat) else "SentinelOne"
+    if is_itar(flat):
+        return ("SentinelOne - ITAR", "SentinelOne")
+    return ("SentinelOne",)
 
 
 CONSTANT_FIELDS = {
@@ -2988,7 +2997,20 @@ def payload_for(flat, field_names):
             continue
         if callable(constant):
             constant = constant(flat)
-        settled = for_selection(None, constant, name)
+        # A tuple is candidates, most precise first: the first one the
+        # field will actually take is used, so a dropdown missing the
+        # precise option falls back instead of being left empty.
+        candidates = (constant if isinstance(constant, (tuple, list))
+                      else (constant,))
+        settled = None
+        for index, candidate in enumerate(candidates):
+            settled = for_selection(None, candidate, name)
+            if settled is not None:
+                if index:
+                    print("{!r} does not offer {!r}; using {!r}. Add the "
+                          "option to have it recorded properly."
+                          .format(name, candidates[0], candidate))
+                break
         if settled is not None:
             values[name] = settled
     return values

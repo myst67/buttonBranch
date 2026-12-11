@@ -65,6 +65,13 @@ option is a field that silently stays empty.
 | `ITAR Alert` | Single-select | Yes, No - set from the alert's site |
 | `Platform Breakup` | Single-select | `SentinelOne`, `SentinelOne - ITAR` |
 
+`ITAR Alert` is the only field to ADD. `Platform Breakup` already
+exists; it needs the one extra option. Until that option is there the
+poll falls back to plain `SentinelOne` for an ITAR alert and says
+which option is missing - a dropdown holds back a value it does not
+offer, so without the fallback those alerts would have landed with no
+platform at all.
+
 An alert counts as ITAR when its site, group or account name contains
 "itar" - the console files them under the site `GOV-ITAR`, which the
 raw record shows as `s1_detection_metadata.site_name` and the alert
