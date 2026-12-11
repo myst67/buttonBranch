@@ -54,29 +54,34 @@ import requests
 from swimlane import Swimlane
 from swimlane.core.search import EQ
 
-SCRIPT_VERSION = "pull-alert 2026-12-11-a"
+SCRIPT_VERSION = "pull-alert 2026-12-11-b five-second-budget"
 print("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
 
 #: Print the running commentary. Off: the summary and anything that
 #: failed still print, and those are the two things worth having.
 VERBOSE = False
 
-#: The platform's own limit on this tenant, measured rather than
-#: documented: a task carrying task_seconds of 15 and of 30 both came
-#: back as a bare "Timeout Error" with no output at all, while 6
-#: reported normally. The platform kills the task and throws stdout
-#: away, so a deadline at or above this one can never fire and the run
-#: reports nothing - not even which call did not come back.
-PLATFORM_LIMIT = 14
+#: What this tenant's platform allows, as measured. The number is not
+#: documented anywhere and has been wrong twice:
+#:
+#:   task_seconds 30  bare "Timeout Error", no output
+#:   task_seconds 15  bare "Timeout Error", no output
+#:   task_seconds 12  bare "Timeout Error", no output
+#:   task_seconds  6  reports normally (this is what AlertUpdate uses)
+#:
+#: So the limit is somewhere above 6 and at or below 12, and a run that
+#: reaches it reports NOTHING - not the stage it was in, not the call
+#: that did not come back, not even the build line. Every number here
+#: is therefore set below 6 rather than near the limit: a run that
+#: finishes early and says what was slow is worth more than one that
+#: might have finished and cannot say anything.
+PLATFORM_LIMIT = 8
 
-#: Seconds the whole run may take. Under PLATFORM_LIMIT, always: ours
-#: has to fire first or there is no report. This was 30 when the script
-#: was written, which is why the first run of it said only "Timeout
-#: Error" - the work may well have finished, but the thread was still
-#: inside main() when the platform pulled the task.
-TASK_DEADLINE = 12
-SWIMLANE_TIMEOUT = 5
-S1_TIMEOUT = 5
+#: Seconds the whole run may take, and the only thing standing between
+#: a slow call and a silent task. Ours must fire first.
+TASK_DEADLINE = 5
+SWIMLANE_TIMEOUT = 3
+S1_TIMEOUT = 3
 
 def say(*args, **kwargs):
     """print(), unless the run is meant to be quiet."""
@@ -2386,15 +2391,17 @@ app_name = _input("app_name", APP_NAME)
 
 TASK_DEADLINE = whole("task_seconds", TASK_DEADLINE)
 if TASK_DEADLINE >= PLATFORM_LIMIT:
-    # Raising this past the platform's limit does not buy time, it
-    # buys silence: the platform kills the task first and keeps none
-    # of the output, so a run that would have told you what was slow
-    # tells you nothing.
-    print("task_seconds of {} is at or above this tenant's own limit of "
-          "about {}s, where the platform kills the task and keeps no "
-          "output. Using {}s instead, so the run can report."
-          .format(TASK_DEADLINE, PLATFORM_LIMIT, PLATFORM_LIMIT - 2))
-    TASK_DEADLINE = PLATFORM_LIMIT - 2
+    # Raising this does not buy time, it buys silence: past the
+    # platform's limit the task is killed and none of the output is
+    # kept, so a run that would have told you what was slow tells you
+    # nothing at all.
+    print("task_seconds of {} is at or above what this tenant allows "
+          "(about {}s), where the platform kills the task and keeps no "
+          "output. Using {}s instead, so the run can report. If the work "
+          "genuinely needs longer, split it: with_process=no pulls the "
+          "alert in one call, and the OCSF read can be a second task."
+          .format(TASK_DEADLINE, PLATFORM_LIMIT, PLATFORM_LIMIT - 3))
+    TASK_DEADLINE = PLATFORM_LIMIT - 3
 
 #: No single call may take a third of the whole run. One slow call
 #: could otherwise sit for longer than the task is allowed, which is
@@ -2422,13 +2429,26 @@ else:
     print("update_existing is off, so an existing case is left alone. "
           "Remove that input to have it brought up to date.")
 
-#: The OCSF record is one extra call. It is where the process block,
-#: the Threat Info columns and MITRE come from - none of them is on
-#: the unified alert - so it is on by default for a single alert and
-#: can be turned off when time is short.
-WITH_PROCESS = not str(
+#: The OCSF record is a second SentinelOne call, and the largest
+#: document this integration moves. It is where the process block, the
+#: Threat Info columns and MITRE come from - none of them is on the
+#: unified alert.
+#:
+#: Off unless asked for, because it does not fit beside the alert
+#: fetch, the Swimlane connection and the write inside the few seconds
+#: this platform allows - and a run that is killed writes nothing at
+#: all, so insisting on the process block costs the whole record.
+#: with_process=yes asks for it; the gate below still skips it if the
+#: fetch has already spent the budget, and says so.
+WITH_PROCESS = str(
     _input("with_process", "") or "").strip().lower().startswith(
-        ("n", "f", "0"))
+        ("y", "t", "1"))
+if WITH_PROCESS:
+    print("reading the OCSF record too. That is a second call: if the run "
+          "times out, drop with_process and the alert still syncs.")
+else:
+    print("not reading the OCSF record, so no process block, Threat Info "
+          "or MITRE. Pass with_process=yes to include it.")
 
 check_inputs()
 
@@ -2586,8 +2606,12 @@ def process_detail(alert_id):
             "only {:.0f}s of the {}s deadline left; the raw record needs "
             "about {}s".format(left, TASK_DEADLINE, RAW_MAX_SECONDS))
         print("not reading the raw record: {}".format(RAW_SKIPPED[0]))
-        print("the alert still syncs - raise task_seconds to get the "
-              "process block as well.")
+        print("the alert still syncs, without the process block, Threat "
+              "Info or MITRE. To get them, set task_seconds to {} - the "
+              "fetch has to finish with {}s still unspent, and anything "
+              "above {} is clamped because the platform kills the task "
+              "there.".format(PLATFORM_LIMIT - 1, RAW_MIN_SECONDS_LEFT,
+                              PLATFORM_LIMIT - 1))
         return None
     try:
         body = post_graphql(RAW_PROCESS_QUERY, {"id": alert_id},
@@ -2684,12 +2708,17 @@ def fetch_with_pruning():
     because one name was wrong.
     """
     blocks = list(EXTRA_QUERY_BLOCKS)
-    for _ in range(MAX_QUERY_PRUNES):
+    for round_number in range(MAX_QUERY_PRUNES):
         # Each round is a whole call. Fourteen of them is fine against a
         # console that takes the query first time and ruinous against one
-        # that refuses a field per round, so the loop stops while there
-        # is still time to ask for the base fields and write the record.
-        if seconds_left() < S1_TIMEOUT + 2:
+        # that refuses a field per round, so after the first round the
+        # loop stops while there is still time to ask for the base
+        # fields and write the record.
+        #
+        # The first round is never skipped. Checked before it, with a
+        # five-second budget and a three-second call timeout, the test
+        # was true on entry and the narrowing never ran at all.
+        if round_number and seconds_left() < S1_TIMEOUT + 1:
             print("out of time to keep narrowing the query; asking for the "
                   "base fields so the alert still syncs")
             DROPPED_BLOCKS.extend(label for label, _ in EXTRA_QUERY_BLOCKS)
@@ -2798,7 +2827,8 @@ def main():
         message = ("no alert with id {!r} on this console. The id is the "
                    "unified alert's own uuid.".format(ALERT_ID))
         print(message)
-        return {"ok": False, "alert_id": ALERT_ID, "message": message}
+        return {"ok": False, "build": SCRIPT_VERSION,
+                "alert_id": ALERT_ID, "message": message}
 
     if WITH_PROCESS:
         mark = step("reading its OCSF record", mark)
@@ -2831,7 +2861,8 @@ def main():
         message = ("nothing to write: none of the mapped fields matched a "
                    "field on {!r}.".format(app_name))
         print(message)
-        return {"ok": False, "alert_id": ALERT_ID, "message": message,
+        return {"ok": False, "build": SCRIPT_VERSION,
+                "alert_id": ALERT_ID, "message": message,
                 "unresolved_fields": sorted(UNRESOLVED_FIELDS)}
 
     mark = step("placing it", mark)
@@ -2854,6 +2885,7 @@ def main():
     # found already current, or deliberately left alone. A failure
     # returns above, or through run_with_deadline.
     return {"ok": outcome != "nothing accepted",
+            "build": SCRIPT_VERSION,
             "alert_id": ALERT_ID,
             "outcome": outcome,
             "fields_written": sorted(changed),
@@ -2881,7 +2913,8 @@ def run_with_deadline():
         except Exception as error:
             import traceback
             traceback.print_exc()
-            box["result"] = {"ok": False, "alert_id": ALERT_ID,
+            box["result"] = {"ok": False, "build": SCRIPT_VERSION,
+                             "alert_id": ALERT_ID,
                              "failed_at": NOW_DOING[0],
                              "message": "{} while {}".format(
                                  str(error)[:200], NOW_DOING[0])}
@@ -2894,7 +2927,15 @@ def run_with_deadline():
         message = "gave up after {}s while {}".format(TASK_DEADLINE,
                                                       NOW_DOING[0])
         print(message)
-        return {"ok": False, "timed_out": True, "stuck_at": NOW_DOING[0],
+        print("stages that did finish: {}".format(", ".join(
+            "{} {:.1f}s".format(label, secs) for label, secs in STAGES)
+            or "none"))
+        if WITH_PROCESS:
+            print("with_process is on, which is a second SentinelOne call. "
+                  "Drop it and the alert still syncs, without the process "
+                  "block or MITRE.")
+        return {"ok": False, "timed_out": True, "build": SCRIPT_VERSION,
+                "stuck_at": NOW_DOING[0], "with_process": WITH_PROCESS,
                 "stages": {label: round(secs, 1) for label, secs in STAGES},
                 "message": message}
     return box.get("result") or {"ok": False, "message": "no result"}
