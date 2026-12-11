@@ -47,7 +47,9 @@ Inputs
                                     of this console's list. A plain
                                     TRUE_POSITIVE becomes
                                     TRUE_POSITIVE_UNDEFINED.
-  s1_assignee            optional   the SentinelOne user id
+  s1_assignee            optional   the SentinelOne user id, or an
+                                    email address - an address is
+                                    looked up and the id used
 
   task_seconds           optional   default 25
 ----------------------------------------------------------------------
@@ -61,7 +63,7 @@ import time
 
 import requests
 
-SCRIPT_VERSION = "set-fields 2026-12-11-a"
+SCRIPT_VERSION = "set-fields 2026-12-11-b user-lookup"
 print("SentinelOne set alert fields, build {}".format(SCRIPT_VERSION))
 
 #: Seconds the whole run may take. Swimlane kills a task at a limit of
@@ -284,6 +286,47 @@ def set_fields():
             "shape": label, "error": None}
 
 
+def user_id_for(who):
+    """A SentinelOne user id, from an id or an email address.
+
+    AssignUserInput takes an id and nothing else, and an address is
+    what anybody actually knows. The users endpoint is the classic
+    REST API rather than the GraphQL one - there is no user query on
+    the unified alerts schema - so this is its own call to its own
+    path.
+
+    An address that cannot be resolved is reported and sent as it
+    stands: the console's refusal then says so in its own words,
+    which is better than this inventing an id.
+    """
+    if "@" not in str(who):
+        return who, None
+    url = "{}/web/api/v2.1/users".format(console_url)
+    try:
+        response = requests.get(
+            url, headers=HEADERS, timeout=HTTP_TIMEOUT,
+            params={"email": who, "limit": 10})
+        body = response.json()
+    except Exception as error:
+        return who, "could not look up {}: {}".format(who, str(error)[:160])
+
+    if body.get("errors"):
+        return who, "the users endpoint refused: {}".format(
+            json.dumps(body["errors"])[:200])
+    found = body.get("data") or []
+    if not isinstance(found, list) or not found:
+        return who, ("no user on this console has the address {}. Settings "
+                     "> Users in the console lists them, and the id is in "
+                     "the URL when you open one.".format(who))
+    for user in found:
+        if str(user.get("email", "")).lower() == str(who).lower():
+            print("{} is user id {}".format(who, user.get("id")))
+            return str(user.get("id")), None
+    print("{} matched {} user(s); taking the first"
+          .format(who, len(found)))
+    return str(found[0].get("id")), None
+
+
 def set_assignee():
     """The assignee, in a call of its own.
 
@@ -293,6 +336,9 @@ def set_assignee():
     """
     if not ASSIGNEE:
         return None
+    who, lookup_problem = user_id_for(ASSIGNEE)
+    if lookup_problem:
+        print(lookup_problem)
     key = "id"
     try:
         body = post("query A { __type(name: \"AssignUserInput\") "
@@ -308,7 +354,7 @@ def set_assignee():
     last = None
     for action_id in ASSIGN_IDS:
         action = [{"id": action_id,
-                   "payload": {"assignUser": {key: ASSIGNEE}}}]
+                   "payload": {"assignUser": {key: who}}}]
         try:
             send(action)
         except Exception as error:
@@ -318,9 +364,9 @@ def set_assignee():
         print("assigned, with {} and the user under {!r}"
               .format(action_id, key))
         return {"ok": True, "action_id": action_id, "key": key,
-                "who": ASSIGNEE, "error": None}
-    return {"ok": False, "action_id": None, "key": key, "who": ASSIGNEE,
-            "error": last}
+                "who": who, "given": ASSIGNEE, "error": None}
+    return {"ok": False, "action_id": None, "key": key, "who": who,
+            "given": ASSIGNEE, "error": last or lookup_problem}
 
 
 def main():
