@@ -47,6 +47,7 @@ Inputs
 import json
 import numbers
 import re
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -54,8 +55,32 @@ import requests
 from swimlane import Swimlane
 from swimlane.core.search import EQ
 
-SCRIPT_VERSION = "pull-alert 2026-12-11-b five-second-budget"
-print("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
+#: Every line leaves the process as it is written, rather than sitting
+#: in a buffer until the script ends.
+#:
+#: This is why three runs of this script "reported nothing". A task the
+#: platform kills takes its buffer with it, so a buffered line is one
+#: that was never going to be read - the stage timings, the build line
+#: and the reason were all computed and all lost. TimingProbe has
+#: flushed after every line from the start, which is the only reason
+#: its output has ever been seen.
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+
+def out(*args):
+    """print(), and make sure it has actually left the process."""
+    print(*args)
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
+SCRIPT_VERSION = "pull-alert 2026-12-11-c unbuffered"
+out("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
 
 #: Print the running commentary. Off: the summary and anything that
 #: failed still print, and those are the two things worth having.
@@ -87,6 +112,10 @@ def say(*args, **kwargs):
     """print(), unless the run is meant to be quiet."""
     if VERBOSE:
         print(*args, **kwargs)
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
 
 #: The Swimlane application alerts are stored in. Pass app_name as an input to
 #: override it, so the same script can serve dev and prod without an edit.
@@ -470,10 +499,11 @@ def step(label, since=None):
     now = time.time()
     if since is not None and NOW_DOING[0]:
         STAGES.append((NOW_DOING[0], now - since))
-        print("... {} took {:.1f}s".format(NOW_DOING[0], now - since))
+        out("... {} took {:.1f}s".format(NOW_DOING[0], now - since))
     NOW_DOING[0] = label
     if label:
-        print("... {}".format(label))
+        out("... {} ({:.1f}s of {}s used)".format(
+            label, now - RUN_STARTED, TASK_DEADLINE))
     return now
 
 #: Fields this application stores as numbers, by name and by key. Filled
@@ -2375,10 +2405,10 @@ def check_inputs():
     if not unread:
         return
     import difflib
-    print("these inputs are bound on the task but nothing reads them:")
+    out("these inputs are bound on the task but nothing reads them:")
     for name in unread:
         near = difflib.get_close_matches(name, sorted(KNOWN_INPUTS), 1, 0.7)
-        print("  {}{}".format(
+        out("  {}{}".format(
             name, "   did you mean {}?".format(near[0]) if near else ""))
 
 
@@ -2605,8 +2635,8 @@ def process_detail(alert_id):
         RAW_SKIPPED.append(
             "only {:.0f}s of the {}s deadline left; the raw record needs "
             "about {}s".format(left, TASK_DEADLINE, RAW_MAX_SECONDS))
-        print("not reading the raw record: {}".format(RAW_SKIPPED[0]))
-        print("the alert still syncs, without the process block, Threat "
+        out("not reading the raw record: {}".format(RAW_SKIPPED[0]))
+        out("the alert still syncs, without the process block, Threat "
               "Info or MITRE. To get them, set task_seconds to {} - the "
               "fetch has to finish with {}s still unspent, and anything "
               "above {} is clamped because the platform kills the task "
@@ -2618,7 +2648,7 @@ def process_detail(alert_id):
                             timeout=min(S1_TIMEOUT, RAW_MAX_SECONDS),
                             attempts=1)
     except Exception as error:
-        print("could not read the raw record for {} ({}); the rest of the "
+        out("could not read the raw record for {} ({}); the rest of the "
               "sync is unaffected.".format(alert_id, str(error)[:160]))
         return None
     raw = ((body or {}).get("data") or {}).get("alert") or {}
@@ -2627,17 +2657,17 @@ def process_detail(alert_id):
         try:
             raw = json.loads(raw)
         except ValueError:
-            print("the raw record for {} is text that is not JSON."
+            out("the raw record for {} is text that is not JSON."
                   .format(alert_id))
             return None
     if not isinstance(raw, dict):
-        print("this console returned no raw record for {}.".format(alert_id))
+        out("this console returned no raw record for {}.".format(alert_id))
         return None
 
     blocks = [read_process(block) for block in processes_in(raw)]
     blocks = [values for values in blocks if values]
     if not blocks:
-        print("the raw record for {} carries no process block."
+        out("the raw record for {} carries no process block."
               .format(alert_id))
         return None
 
@@ -2668,7 +2698,7 @@ def process_detail(alert_id):
         if value:
             flat[key] = value
 
-    print("{}: read {} process block(s) from the raw record"
+    out("{}: read {} process block(s) from the raw record"
           .format(alert_id, len(blocks)))
     return {"flat": {k: v for k, v in flat.items() if v not in (None, "")},
             "text": process_text(blocks), "count": len(blocks)}
@@ -2719,7 +2749,7 @@ def fetch_with_pruning():
         # five-second budget and a three-second call timeout, the test
         # was true on entry and the narrowing never ran at all.
         if round_number and seconds_left() < S1_TIMEOUT + 1:
-            print("out of time to keep narrowing the query; asking for the "
+            out("out of time to keep narrowing the query; asking for the "
                   "base fields so the alert still syncs")
             DROPPED_BLOCKS.extend(label for label, _ in EXTRA_QUERY_BLOCKS)
             return fetch_alert(STATIC_QUERY_FIELDS)
@@ -2733,9 +2763,9 @@ def fetch_with_pruning():
             if not dropped:
                 break
             DROPPED_BLOCKS.extend(dropped)
-            print("this console does not have: {}; asking without it"
+            out("this console does not have: {}; asking without it"
                   .format(", ".join(dropped)))
-    print("narrowing did not help; asking for the base fields only")
+    out("narrowing did not help; asking for the base fields only")
     DROPPED_BLOCKS.extend(label for label, _ in EXTRA_QUERY_BLOCKS)
     return fetch_alert(STATIC_QUERY_FIELDS)
 
@@ -2796,7 +2826,7 @@ def refresh(record, flat, values, field_names):
         try:
             record[field] = value
         except Exception as error:
-            print("  {!r} refused {!r} ({})".format(field, value,
+            out("  {!r} refused {!r} ({})".format(field, value,
                                                     str(error)[:100]))
             refused[field] = str(error)[:100]
             changed.pop(field, None)
@@ -2810,7 +2840,7 @@ def refresh(record, flat, values, field_names):
     REFUSED_FIELDS.update(refused)
     record.save()
     verify_written(record, changed, ALERT_ID)
-    print("updated {} field(s): {}".format(
+    out("updated {} field(s): {}".format(
         len(changed), ", ".join(sorted(changed))[:300]))
     return "updated", changed
 
@@ -2826,7 +2856,7 @@ def main():
     if node is None:
         message = ("no alert with id {!r} on this console. The id is the "
                    "unified alert's own uuid.".format(ALERT_ID))
-        print(message)
+        out(message)
         return {"ok": False, "build": SCRIPT_VERSION,
                 "alert_id": ALERT_ID, "message": message}
 
@@ -2860,7 +2890,7 @@ def main():
     if not values:
         message = ("nothing to write: none of the mapped fields matched a "
                    "field on {!r}.".format(app_name))
-        print(message)
+        out(message)
         return {"ok": False, "build": SCRIPT_VERSION,
                 "alert_id": ALERT_ID, "message": message,
                 "unresolved_fields": sorted(UNRESOLVED_FIELDS)}
@@ -2871,15 +2901,15 @@ def main():
         created = app.records.create(**values)
         verify_written(created, values, ALERT_ID)
         outcome, changed = "created", values
-        print("created the case for {}".format(ALERT_ID))
+        out("created the case for {}".format(ALERT_ID))
     elif not UPDATE_EXISTING:
         outcome, changed = "already stored", {}
-        print("a case already exists and update_existing is off")
+        out("a case already exists and update_existing is off")
     else:
         outcome, changed = refresh(record, flat, values, field_names)
 
     step("", mark)
-    print("where the time went: {}".format(", ".join(
+    out("where the time went: {}".format(", ".join(
         "{} {:.1f}s".format(label, secs) for label, secs in STAGES)))
     # Every path that reaches here placed the alert: created, updated,
     # found already current, or deliberately left alone. A failure
@@ -2926,12 +2956,12 @@ def run_with_deadline():
     if worker.is_alive():
         message = "gave up after {}s while {}".format(TASK_DEADLINE,
                                                       NOW_DOING[0])
-        print(message)
-        print("stages that did finish: {}".format(", ".join(
+        out(message)
+        out("stages that did finish: {}".format(", ".join(
             "{} {:.1f}s".format(label, secs) for label, secs in STAGES)
             or "none"))
         if WITH_PROCESS:
-            print("with_process is on, which is a second SentinelOne call. "
+            out("with_process is on, which is a second SentinelOne call. "
                   "Drop it and the alert still syncs, without the process "
                   "block or MITRE.")
         return {"ok": False, "timed_out": True, "build": SCRIPT_VERSION,
