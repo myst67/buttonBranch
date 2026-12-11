@@ -61,12 +61,22 @@ print("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
 #: failed still print, and those are the two things worth having.
 VERBOSE = False
 
-#: Seconds the whole run may take. The platform kills a task at a
-#: limit of its own and keeps nothing when it does, so this has to
-#: fire first or nothing is reported at all.
-TASK_DEADLINE = 30
-SWIMLANE_TIMEOUT = 10
-S1_TIMEOUT = 10
+#: The platform's own limit on this tenant, measured rather than
+#: documented: a task carrying task_seconds of 15 and of 30 both came
+#: back as a bare "Timeout Error" with no output at all, while 6
+#: reported normally. The platform kills the task and throws stdout
+#: away, so a deadline at or above this one can never fire and the run
+#: reports nothing - not even which call did not come back.
+PLATFORM_LIMIT = 14
+
+#: Seconds the whole run may take. Under PLATFORM_LIMIT, always: ours
+#: has to fire first or there is no report. This was 30 when the script
+#: was written, which is why the first run of it said only "Timeout
+#: Error" - the work may well have finished, but the thread was still
+#: inside main() when the platform pulled the task.
+TASK_DEADLINE = 12
+SWIMLANE_TIMEOUT = 5
+S1_TIMEOUT = 5
 
 def say(*args, **kwargs):
     """print(), unless the run is meant to be quiet."""
@@ -779,7 +789,15 @@ def post_graphql(query, variables, timeout=None, attempts=None):
     body = {"query": query, "variables": variables}
     last_error = None
     call_timeout = S1_TIMEOUT if timeout is None else timeout
-    max_attempts = MAX_ATTEMPTS if attempts is None else max(1, attempts)
+    if attempts is not None:
+        max_attempts = max(1, attempts)
+    else:
+        # Four attempts of call_timeout each outlast a 12s run on their
+        # own, so the number of retries is whatever still fits in the
+        # time left. A retry the platform kills mid-flight is worse
+        # than no retry: it costs the report as well as the call.
+        max_attempts = max(1, min(MAX_ATTEMPTS,
+                                  int(seconds_left() // max(1, call_timeout))))
 
     for attempt in range(1, max_attempts + 1):
         try:
@@ -2367,6 +2385,16 @@ ALERT_ID = str(_input("alert_id", required=True)).strip()
 app_name = _input("app_name", APP_NAME)
 
 TASK_DEADLINE = whole("task_seconds", TASK_DEADLINE)
+if TASK_DEADLINE >= PLATFORM_LIMIT:
+    # Raising this past the platform's limit does not buy time, it
+    # buys silence: the platform kills the task first and keeps none
+    # of the output, so a run that would have told you what was slow
+    # tells you nothing.
+    print("task_seconds of {} is at or above this tenant's own limit of "
+          "about {}s, where the platform kills the task and keeps no "
+          "output. Using {}s instead, so the run can report."
+          .format(TASK_DEADLINE, PLATFORM_LIMIT, PLATFORM_LIMIT - 2))
+    TASK_DEADLINE = PLATFORM_LIMIT - 2
 
 #: No single call may take a third of the whole run. One slow call
 #: could otherwise sit for longer than the task is allowed, which is
@@ -2536,9 +2564,13 @@ RAW_PROCESS_QUERY = "query R($id: ID!) { alert(id: $id) { rawData } }"
 #: into one the platform kills - and a killed run reports nothing, so
 #: the alert gets no record update either. Bounded, the worst case is
 #: an alert that syncs without its process block and says so.
-RAW_MIN_SECONDS_LEFT = 8
+#: Both are a share of the budget rather than fixed seconds. Fixed at
+#: 8 and 6 they were tuned for a 30s deadline that this platform never
+#: allowed: inside a 12s run the gate never opened, and every single
+#: pull quietly came back without its process block.
+RAW_MIN_SECONDS_LEFT = max(4, TASK_DEADLINE // 2)
 
-RAW_MAX_SECONDS = 6
+RAW_MAX_SECONDS = max(3, TASK_DEADLINE // 3)
 
 def process_detail(alert_id):
     """The process blocks on one alert's raw record, or None.
@@ -2653,6 +2685,15 @@ def fetch_with_pruning():
     """
     blocks = list(EXTRA_QUERY_BLOCKS)
     for _ in range(MAX_QUERY_PRUNES):
+        # Each round is a whole call. Fourteen of them is fine against a
+        # console that takes the query first time and ruinous against one
+        # that refuses a field per round, so the loop stops while there
+        # is still time to ask for the base fields and write the record.
+        if seconds_left() < S1_TIMEOUT + 2:
+            print("out of time to keep narrowing the query; asking for the "
+                  "base fields so the alert still syncs")
+            DROPPED_BLOCKS.extend(label for label, _ in EXTRA_QUERY_BLOCKS)
+            return fetch_alert(STATIC_QUERY_FIELDS)
         try:
             return fetch_alert(STATIC_QUERY_FIELDS + blocks_text(blocks))
         except RuntimeError as error:
