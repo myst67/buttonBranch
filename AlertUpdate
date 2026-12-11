@@ -71,7 +71,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "alert-update 2026-12-11-a write-back"
+SCRIPT_VERSION = "alert-update 2026-12-11-b write-first"
 print("SentinelOne single-alert update, build {}"
       .format(SCRIPT_VERSION))
 
@@ -1192,7 +1192,7 @@ KNOWN_INPUTS = {
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "page_size", "max_pages", "task_seconds",
     "exclude_groups", "update_existing", "list_fields",
-    "s1_status", "s1_verdict",
+    "s1_status", "s1_verdict", "write_back_only",
 }
 
 
@@ -1320,6 +1320,15 @@ if not ONLY_ALERT_ID and not str(
         "The scheduled window poll is PollAlerts, and running this one "
         "without an alert id would be a second poll against the same "
         "application.")
+
+#: Write to SentinelOne and stop, without touching Swimlane.
+#:
+#: One call, a second or so. The sync around it is four or five and
+#: this tenant kills the task before our own deadline fires, so a run
+#: that does both can lose the write it was asked for. On its own it
+#: cannot.
+WRITE_BACK_ONLY = str(_input("write_back_only", "") or "").strip().lower(
+    ).startswith(("y", "t", "1"))
 
 S1_STATUS = str(_input("s1_status", "") or "").strip()
 S1_VERDICT = str(_input("s1_verdict", "") or "").strip()
@@ -4080,6 +4089,23 @@ def main():
         step("describing {}".format(LIST_FIELDS))
         return describe(LIST_FIELDS)
 
+    # First, and before Swimlane. The write is the thing that was
+    # asked for; the sync is what it was bundled with. A run the
+    # platform kills partway through should have done the write
+    # already rather than have been about to.
+    written_back = None
+    if (S1_STATUS or S1_VERDICT) and ONLY_ALERT_ID:
+        mark = step("setting status and verdict in SentinelOne")
+        written_back = write_back(ONLY_ALERT_ID, S1_STATUS, S1_VERDICT)
+        if WRITE_BACK_ONLY:
+            step("", mark)
+            return {"mode": "write-back", "ok": bool(
+                written_back and written_back.get("ok")),
+                "single_alert_id": ONLY_ALERT_ID,
+                "s1_write_back": written_back,
+                "stages": {label: round(secs, 1) for label, secs in STAGES},
+                "message": "wrote to SentinelOne only; Swimlane untouched"}
+
     mark = step("connecting to Swimlane")
     swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
                         swimlane_user, swimlane_pwd, verify_ssl=False,
@@ -4139,14 +4165,6 @@ def main():
         detail = process_detail(ONLY_ALERT_ID)
         if detail:
             RAW_PROCESS[str(ONLY_ALERT_ID)] = detail
-
-    # After the raw record and before Swimlane: a write-back that fails
-    # should not stop the record being updated, and one that succeeds
-    # should be visible in the same run that did the sync.
-    written_back = None
-    if (S1_STATUS or S1_VERDICT) and ONLY_ALERT_ID:
-        mark = step("setting status and verdict in SentinelOne", mark)
-        written_back = write_back(ONLY_ALERT_ID, S1_STATUS, S1_VERDICT)
 
     mark = step("reading the field definitions", mark)
     global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS, LOOSE_NAMES
