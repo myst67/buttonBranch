@@ -71,7 +71,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "alert-update 2026-12-11-e verdict-reasons"
+SCRIPT_VERSION = "alert-update 2026-12-11-f assignee"
 print("SentinelOne single-alert update, build {}"
       .format(SCRIPT_VERSION))
 
@@ -1063,6 +1063,7 @@ STATIC_QUERY_FIELDS = """
 #: that happens to be worth doing from the same press.
 S1_STATUS = ""
 S1_VERDICT = ""
+S1_ASSIGNEE = ""
 
 STATIC_QUERY_SCOPE = """
   detectionTime { scope { accountId accountName groupId groupName siteId siteName } }
@@ -1192,7 +1193,7 @@ KNOWN_INPUTS = {
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "page_size", "max_pages", "task_seconds",
     "exclude_groups", "update_existing", "list_fields",
-    "s1_status", "s1_verdict", "write_back_only",
+    "s1_status", "s1_verdict", "s1_assignee", "write_back_only",
 }
 
 
@@ -1330,6 +1331,7 @@ if not ONLY_ALERT_ID and not str(
 WRITE_BACK_ONLY = str(_input("write_back_only", "") or "").strip().lower(
     ).startswith(("y", "t", "1"))
 
+S1_ASSIGNEE = str(_input("s1_assignee", "") or "").strip()
 S1_STATUS = str(_input("s1_status", "") or "").strip()
 S1_VERDICT = str(_input("s1_verdict", "") or "").strip()
 if S1_STATUS or S1_VERDICT:
@@ -2523,6 +2525,79 @@ S1_ACTIONS = {
     "status": ("S1/alert/statusUpdate", "status"),
     "verdict": ("S1/alert/analystVerdictUpdate", "analystVerdict"),
 }
+
+#: The assignee goes the same way, but its action id is not something
+#: the schema will tell us: id is ID!, a free string, so there is no
+#: enum to read it off. statusUpdate and analystVerdictUpdate came from
+#: SentinelOne's own example; these are the shapes that example implies,
+#: tried in order until the console stops refusing.
+ASSIGN_ACTION_IDS = (
+    "S1/alert/assignUserUpdate",
+    "S1/alert/assignUser",
+    "S1/alert/assigneeUpdate",
+    "S1/alert/assignedToUpdate",
+)
+
+#: Which key AssignUserInput wants the user under. Read from the
+#: console rather than guessed, and only when an assignee is being set.
+ASSIGN_KEYS = ("id", "userId", "value", "email", "username", "name")
+
+
+def assign_key():
+    """The field AssignUserInput takes the user in, or 'id'."""
+    query = ("query A { __type(name: \"AssignUserInput\") "
+             "{ inputFields { name } } }")
+    try:
+        body = post_graphql(query, {},
+                            timeout=min(S1_TIMEOUT, RAW_MAX_SECONDS),
+                            attempts=1)
+    except Exception as error:
+        print("could not read AssignUserInput ({}); assuming 'id'"
+              .format(str(error)[:120]))
+        return "id"
+    info = ((body or {}).get("data") or {}).get("__type") or {}
+    names = {str(f.get("name")) for f in info.get("inputFields") or []}
+    for key in ASSIGN_KEYS:
+        if key in names:
+            return key
+    print("AssignUserInput has {}; using 'id'"
+          .format(", ".join(sorted(names)) or "nothing we recognise"))
+    return "id"
+
+
+def assign_user(alert_id, who, filter_type, view_type, selection):
+    """Set the assignee, in its own call.
+
+    Its own, so that an action id this console does not know cannot
+    take the status and the verdict down with it - those are proven
+    and this is not.
+    """
+    key = assign_key()
+    variables = {
+        "viewType": "ALL",
+        "filter": {"or": [{"and": [{"fieldId": "id",
+                                    "stringEqual": {"value": alert_id}}]}]},
+        "actions": [],
+    }
+    query = trigger_mutation(filter_type, view_type, selection)
+    last_error = None
+    for action_id in ASSIGN_ACTION_IDS:
+        variables["actions"] = [{"id": action_id,
+                                 "payload": {"assignUser": {key: who}}}]
+        try:
+            post_graphql(query, variables,
+                         timeout=min(S1_TIMEOUT, RAW_MAX_SECONDS),
+                         attempts=1)
+        except Exception as error:
+            last_error = str(error)[:300]
+            print("{} was not it ({})".format(action_id, last_error[:120]))
+            continue
+        print("the console took {} with the user under {!r}"
+              .format(action_id, key))
+        return {"ok": True, "action_id": action_id, "key": key,
+                "who": who, "error": None}
+    return {"ok": False, "action_id": None, "key": key, "who": who,
+            "error": last_error}
 
 #: The same mutation, in the spellings this tenant's schema uses.
 #:
@@ -4256,15 +4331,25 @@ def main():
     # platform kills partway through should have done the write
     # already rather than have been about to.
     written_back = None
-    if (S1_STATUS or S1_VERDICT) and ONLY_ALERT_ID:
+    assigned = None
+    if (S1_STATUS or S1_VERDICT or S1_ASSIGNEE) and ONLY_ALERT_ID:
         mark = step("setting status and verdict in SentinelOne")
         written_back = write_back(ONLY_ALERT_ID, S1_STATUS, S1_VERDICT)
+        if S1_ASSIGNEE:
+            # After, and separately: the shape of this one is still
+            # being established and must not cost the two that work.
+            shape = (written_back or {}).get("shape")
+            spelling = next((x for x in TRIGGER_SHAPES if x[0] == shape),
+                            TRIGGER_SHAPES[0])
+            assigned = assign_user(ONLY_ALERT_ID, S1_ASSIGNEE,
+                                   spelling[1], spelling[2], spelling[3])
         if WRITE_BACK_ONLY:
             step("", mark)
             return {"mode": "write-back", "ok": bool(
                 written_back and written_back.get("ok")),
                 "single_alert_id": ONLY_ALERT_ID,
                 "s1_write_back": written_back,
+                "s1_assignee_set": assigned,
                 "stages": {label: round(secs, 1) for label, secs in STAGES},
                 "message": "wrote to SentinelOne only; Swimlane untouched"}
 
@@ -4409,6 +4494,7 @@ def main():
               "query_refusals": REFUSAL_TEXT[:6],
               "single_alert_id": ONLY_ALERT_ID or None,
               "s1_write_back": written_back,
+              "s1_assignee_set": assigned,
               "process_blocks": sum(d.get("count", 0)
                                     for d in RAW_PROCESS.values()),
               "raw_record_skipped": RAW_SKIPPED[0] if RAW_SKIPPED else None,
