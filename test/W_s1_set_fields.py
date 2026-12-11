@@ -63,7 +63,7 @@ import time
 
 import requests
 
-SCRIPT_VERSION = "set-fields 2026-12-11-c proven"
+SCRIPT_VERSION = "set-fields 2026-12-11-d read-back"
 print("SentinelOne set alert fields, build {}".format(SCRIPT_VERSION))
 
 #: Seconds the whole run may take. Swimlane kills a task at a limit of
@@ -333,6 +333,49 @@ def user_id_for(who):
     return str(found[0].get("id")), None
 
 
+READ_BACK = """
+query listAlerts($filters: [FilterInput!], $sortBy: String!,
+                 $sortOrder: SortOrderType!, $first: Int) {
+  alerts(filters: $filters, sort: {by: $sortBy, order: $sortOrder},
+         first: $first) {
+    edges { node { id status analystVerdict
+                   assignee { userId fullName email } } }
+  }
+}
+"""
+
+
+def read_alert():
+    """The alert as it stands now, or None.
+
+    This exists because "accepted" is not "applied" on this console.
+    alertTriggerActions returns no count and does not refuse an action
+    id it has never heard of - it answers 200 with an empty result -
+    so a write that changed nothing looks exactly like one that
+    worked. The only way to know is to look at the alert.
+    """
+    variables = {"filters": [{"fieldId": "id",
+                              "stringEqual": {"value": alert_id}}],
+                 "sortBy": "createdAt", "sortOrder": "DESC", "first": 1}
+    try:
+        body = post(READ_BACK, variables)
+    except Exception as error:
+        print("could not read the alert back ({})".format(str(error)[:160]))
+        return None
+    edges = (((body.get("data") or {}).get("alerts") or {}).get("edges")
+             or [])
+    if not edges:
+        print("reading back found no alert with id {}".format(alert_id))
+        return None
+    node = edges[0].get("node") or {}
+    assignee = node.get("assignee") or {}
+    return {"status": node.get("status"),
+            "verdict": node.get("analystVerdict"),
+            "assignee_id": assignee.get("userId"),
+            "assignee_name": assignee.get("fullName"),
+            "assignee_email": assignee.get("email")}
+
+
 def set_assignee():
     """The assignee, in a call of its own.
 
@@ -347,22 +390,45 @@ def set_assignee():
         print(lookup_problem)
     key = ASSIGN_KEY
 
-    last = None
+    # Both the action id and what the user is identified by are
+    # unknown, and neither produces an error when wrong. So each
+    # combination is sent and then the alert is READ BACK: only a
+    # changed assignee counts as working.
+    candidates = [who]
+    if ASSIGNEE != who:
+        candidates.append(ASSIGNEE)      # the address, if an id was found
+
+    last, tried = None, []
     for action_id in ASSIGN_IDS:
-        action = [{"id": action_id,
-                   "payload": {"assignUser": {key: who}}}]
-        try:
-            send(action)
-        except Exception as error:
-            last = str(error)[:300]
-            print("{} was not it ({})".format(action_id, last[:120]))
-            continue
-        print("assigned, with {} and the user under {!r}"
-              .format(action_id, key))
-        return {"ok": True, "action_id": action_id, "key": key,
-                "who": who, "given": ASSIGNEE, "error": None}
+        for value in candidates:
+            action = [{"id": action_id,
+                       "payload": {"assignUser": {key: value}}}]
+            try:
+                send(action)
+            except Exception as error:
+                last = str(error)[:300]
+                tried.append("{} with {!r}: refused".format(action_id,
+                                                            value))
+                continue
+            now = read_alert()
+            if now and now.get("assignee_id"):
+                print("assigned: {} with the user under {!r} as {!r} - the "
+                      "alert now shows {}".format(
+                          action_id, key, value,
+                          now.get("assignee_name")
+                          or now.get("assignee_email")
+                          or now.get("assignee_id")))
+                return {"ok": True, "action_id": action_id, "key": key,
+                        "who": value, "given": ASSIGNEE,
+                        "now": now, "tried": tried, "error": None}
+            tried.append("{} with {!r}: accepted, alert still unassigned"
+                         .format(action_id, value))
+            print(tried[-1])
     return {"ok": False, "action_id": None, "key": key, "who": who,
-            "given": ASSIGNEE, "error": last or lookup_problem}
+            "given": ASSIGNEE, "now": read_alert(), "tried": tried,
+            "error": last or lookup_problem
+            or "every action id was accepted and none of them assigned "
+               "anybody. The alert is still unassigned."}
 
 
 def main():
@@ -376,12 +442,19 @@ def main():
     fields = set_fields()
     assignee = set_assignee()
     parts = [p for p in (fields, assignee) if p is not None]
-    ok = bool(parts) and all(p.get("ok") for p in parts)
 
-    print("")
-    print("This schema returns no count, so open the alert to confirm.")
+    # What the alert says now, which is the only answer that counts.
+    now = read_alert()
+    if now:
+        print("")
+        print("the alert now reads: status={}, verdict={}, assigned to {}"
+              .format(now.get("status"), now.get("verdict"),
+                      now.get("assignee_name") or now.get("assignee_email")
+                      or now.get("assignee_id") or "nobody"))
+
+    ok = bool(parts) and all(p.get("ok") for p in parts)
     return {"ok": ok, "alert_id": alert_id,
-            "fields": fields, "assignee": assignee,
+            "fields": fields, "assignee": assignee, "alert_now": now,
             "message": "set {}".format(", ".join(filter(None, [
                 "status" if STATUS else "", "verdict" if VERDICT else "",
                 "assignee" if ASSIGNEE else ""])))}
