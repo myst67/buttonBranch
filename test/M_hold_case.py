@@ -668,28 +668,38 @@ def console_outcome(alert_set, noted):
     """
     alert_set = alert_set or {}
     state = alert_set.get("ok")
-    missing = alert_set.get("missing") or []
+    notes = []
 
+    missing = alert_set.get("missing") or []
     if missing:
         # The commonest of all: the button's task never had the console
         # credentials bound, so nothing was sent and nothing could be.
-        return ("; nothing reached SentinelOne - {} not bound on this task"
-                .format(" and ".join(missing)))
-    if state is False and alert_set.get("console_now") is None:
-        return "; SentinelOne has no alert with that id"
-    if state is False and alert_set.get("not_applied"):
-        return ("; SentinelOne did not apply {}"
-                .format(", ".join(sorted(alert_set["not_applied"]))))
-    if state is False:
-        return "; the SentinelOne write failed"
-    if state is None and alert_set.get("unverified"):
-        return "; SentinelOne was written to but could not be read back"
-    # ok True, or a deliberate skip such as Hold, which changes no
-    # field on the alert by design. Either way the note is the part
-    # left to report.
+        notes.append("nothing reached SentinelOne - {} not bound on this "
+                     "task".format(" and ".join(missing)))
+    else:
+        # Accumulated, not first-match. The assignee failing to resolve
+        # and the console declining a status are different problems with
+        # different fixes, and a press can hit both at once; reporting
+        # only the first sends somebody after the wrong one.
+        if alert_set.get("assignee_not_found"):
+            notes.append(
+                "SentinelOne has no user with the address {} - the "
+                "assignee was not set. Use the address the console knows "
+                "them by, under Settings, Users."
+                .format(alert_set["assignee_not_found"]))
+        if state is False and alert_set.get("console_now") is None:
+            notes.append("SentinelOne has no alert with that id")
+        elif alert_set.get("not_applied"):
+            notes.append("SentinelOne did not apply {}".format(
+                ", ".join(sorted(alert_set["not_applied"]))))
+        elif state is False and not notes:
+            notes.append("the SentinelOne write failed")
+        if state is None and alert_set.get("unverified"):
+            notes.append("SentinelOne was written to but could not be "
+                         "read back")
     if not noted:
-        return "; no note reached SentinelOne"
-    return ""
+        notes.append("no note reached SentinelOne")
+    return "".join("; {}".format(note) for note in notes)
 
 
 def tell_s1_fields(status=None, verdict=None, assignee=None):
@@ -735,12 +745,22 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
             print("console: no SentinelOne verdict for {!r}; leaving it"
                   .format(verdict))
     user = s1_user_id(token, console, assignee) if assignee else None
+    unresolved = None
     if user is not None:
         actions.append({"id": S1_ASSIGN_ACTION,
                         "payload": {"assignUser": {"value": user}}})
         asked["assignee"] = user
+    elif assignee:
+        # The address did not resolve to a console user, so no assignee
+        # action was sent at all. Until now that only appeared on
+        # stdout, so a press that set the status and the verdict and
+        # quietly dropped the assignee looked like a console that had
+        # ignored one of three - which is a different problem with a
+        # different fix.
+        unresolved = str(assignee)
     if not actions:
-        return {"ok": None, "skipped": "nothing to set"}
+        return {"ok": None, "skipped": "nothing to set",
+                "assignee_not_found": unresolved}
 
     variables = {
         "viewType": "ALL",
@@ -754,6 +774,7 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
         print("console: the alert was not updated ({})"
               .format(str(error)[:200]))
         return {"ok": False, "alert_id": alert_id, "asked": asked,
+                "assignee_not_found": unresolved,
                 "error": str(error)[:200]}
 
     # Read it back. The mutation returns no count and rejects nothing,
@@ -768,6 +789,7 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
               .format(str(error)[:160]))
         return {"ok": None, "alert_id": alert_id, "asked": asked,
                 "applied": None, "error": None,
+                "assignee_not_found": unresolved,
                 "unverified": str(error)[:160]}
 
     if now is None:
@@ -782,7 +804,7 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
         print("console: {}".format(message))
         return {"ok": False, "alert_id": alert_id, "asked": asked,
                 "applied": {}, "not_applied": asked, "console_now": None,
-                "error": message}
+                "assignee_not_found": unresolved, "error": message}
 
     missed = [key for key, wanted in asked.items()
               if not landed(now, key, wanted)]
@@ -827,12 +849,14 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
                             if k not in missed},
                 "not_applied": {k: asked[k] for k in missed},
                 "console_now": now,
+                "assignee_not_found": unresolved,
                 "error": "the console accepted the write and did not "
                          "apply: {}".format(", ".join(sorted(missed)))}
     print("console: alert updated and read back ({})".format(
         ", ".join("{}={}".format(k, v) for k, v in sorted(asked.items()))))
-    return {"ok": True, "alert_id": alert_id, "asked": asked,
-            "applied": asked, "console_now": now, "error": None}
+    return {"ok": unresolved is None, "alert_id": alert_id,
+            "asked": asked, "applied": asked, "console_now": now,
+            "assignee_not_found": unresolved, "error": None}
 
 
 def tell_console(text):
