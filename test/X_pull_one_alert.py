@@ -39,8 +39,36 @@ Inputs
   app_name               optional   default "Olin Case Management"
   update_existing        optional   "no" to leave an existing case alone
   with_process           optional   "no" to skip the OCSF read
-  task_seconds           optional   default 30. It only helps if it
-                                    fires before the platform's own.
+
+  stage                  optional   1 to 5: do that much and stop, so a
+                                    run that reports nothing can be
+                                    narrowed down. See "Staged run".
+  task_seconds           optional   6 by default, which is what reports
+                                    in the task debugger. A real task
+                                    run can take up to 60.
+----------------------------------------------------------------------
+Staged run
+
+This script reported nothing but "Timeout Error" through five
+different budgets, while AlertUpdate reports at 6 and the poll pulls
+alerts on a schedule. The task debugger discards a script's output
+when it kills it, so there was no way to see which part was at fault.
+
+`stage` does part of the work and stops, so the first stage that shows
+"Timeout Error" instead of output is the part that cannot be done:
+
+  1  print and return, touching nothing at all - no import, no call
+  2  import requests and the Swimlane SDK
+  3  one SentinelOne call for this alert, four fields
+  4  connect to Swimlane and fetch the application
+  5  search the application for the case with this alert id
+
+No stage writes anything. Leave `stage` unbound for the real run.
+
+Silence at stage 1 means the script was never the problem: look at the
+task's own Timeout in the SETTINGS tab beside INPUT VALUES, and check
+the task holds this code - a task keeps its own copy and does not
+follow the file.
 ----------------------------------------------------------------------
 """
 
@@ -51,9 +79,10 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-import requests
-from swimlane import Swimlane
-from swimlane.core.search import EQ
+#: requests and the Swimlane SDK are imported where they are used, not
+#: here. A stage-1 probe run (see `stage` below) has to be able to
+#: print and return without touching anything, and an import that
+#: hangs at module level happens before any deadline of ours can fire.
 
 #: Every line leaves the process as it is written, rather than sitting
 #: in a buffer until the script ends.
@@ -79,7 +108,7 @@ def out(*args):
         pass
 
 
-SCRIPT_VERSION = "pull-alert 2026-12-11-e debugger-safe"
+SCRIPT_VERSION = "pull-alert 2026-12-11-f staged"
 out("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
 
 #: Print the running commentary. Off: the summary and anything that
@@ -839,10 +868,14 @@ def post_graphql(query, variables, timeout=None, attempts=None):
 
     for attempt in range(1, max_attempts + 1):
         try:
+            import requests
             response = requests.post(API_URL, headers=HEADERS,
                                      data=json.dumps(body),
                                      timeout=call_timeout)
-        except requests.RequestException as error:
+        except Exception as error:
+            # requests.RequestException, caught by its base class because
+            # requests is imported inside the try above rather than at
+            # module level.
             last_error = "transport: {}".format(error)
             status = 0
         else:
@@ -2394,7 +2427,7 @@ FELL_BACK = {}
 KNOWN_INPUTS = {
     "swimlane_user", "swimlane_pwd", "sentinelone_api_token",
     "s1_console_url", "alert_id", "app_name",
-    "update_existing", "with_process", "task_seconds",
+    "update_existing", "with_process", "task_seconds", "stage",
 }
 
 
@@ -2490,6 +2523,20 @@ if WITH_PROCESS:
 else:
     print("not reading the OCSF record, so no process block, Threat Info "
           "or MITRE. Pass with_process=yes to include it.")
+
+#: Do part of the work and stop. 0 or unset is the real run.
+try:
+    PROBE_STAGE = int(str(_input("stage", 0) or 0).strip())
+except (TypeError, ValueError):
+    PROBE_STAGE = 0
+if PROBE_STAGE:
+    # Each stage has to add exactly one thing to the one before it, or
+    # it narrows nothing. The OCSF read is a second console call, so it
+    # stays out of a staged run whatever with_process says.
+    WITH_PROCESS = False
+    print("STAGED RUN: stage {}. Nothing will be written and the OCSF "
+          "read is off. Leave `stage` unbound for the real thing."
+          .format(PROBE_STAGE))
 
 check_inputs()
 
@@ -2794,7 +2841,8 @@ def find_record(app):
     second case for an alert that already has one, by hand, with
     nothing to undo it - so the run stops and says so instead.
     """
-    found = list(app.records.search((KEY_FIELD, EQ, ALERT_ID), limit=1))
+    found = list(app.records.search((KEY_FIELD, "equals", ALERT_ID),
+                                    limit=1))
     return found[0] if found else None
 
 
@@ -2862,6 +2910,14 @@ def main():
     global BARE_KEYS, LOOSE_NAMES, NUMERIC_FIELDS, CALCULATED_FIELDS
     global DATE_FIELDS
 
+    if PROBE_STAGE >= 2:
+        mark = step("importing requests and the Swimlane SDK")
+        import requests                                   # noqa: F401
+        from swimlane import Swimlane                     # noqa: F401
+        step("", mark)
+        if PROBE_STAGE == 2:
+            return staged(2, "both imports are affordable in this task")
+
     mark = step("fetching the alert from SentinelOne")
     node = fetch_with_pruning()
     if node is None:
@@ -2871,6 +2927,12 @@ def main():
         return {"ok": False, "build": SCRIPT_VERSION,
                 "alert_id": ALERT_ID, "message": message}
 
+    if PROBE_STAGE == 3:
+        step("", mark)
+        return staged(3, "the console answered", alert={
+            key: node.get(key) for key in ("id", "name", "status", "severity")
+        })
+
     if WITH_PROCESS:
         mark = step("reading its OCSF record", mark)
         detail = process_detail(ALERT_ID)
@@ -2878,11 +2940,17 @@ def main():
             RAW_PROCESS[str(ALERT_ID)] = detail
 
     mark = step("connecting to Swimlane", mark)
+    from swimlane import Swimlane
     swimlane = Swimlane(sw_context.config["InternalSwimlaneUrl"],
                         swimlane_user, swimlane_pwd, verify_ssl=False,
                         default_timeout=SWIMLANE_TIMEOUT,
                         verify_server_version=False, retry=False)
     app = swimlane.apps.get(name=app_name)
+
+    if PROBE_STAGE == 4:
+        step("", mark)
+        return staged(4, "the SDK connection and the app fetch both fit",
+                      app=getattr(app, "name", None))
 
     mark = step("reading the field definitions", mark)
     KEY_NAMES = key_to_name(app)
@@ -2894,6 +2962,13 @@ def main():
     NUMERIC_FIELDS = numeric_fields(app)
     CALCULATED_FIELDS = calculated_fields(app)
     DATE_FIELDS = date_fields(app)
+
+    if PROBE_STAGE == 5:
+        mark = step("searching for the case", mark)
+        record = find_record(app)
+        step("", mark)
+        return staged(5, "the search answered",
+                      case_found=record is not None)
 
     mark = step("mapping the alert", mark)
     flat = flatten(node)
@@ -2943,6 +3018,43 @@ def main():
             "message": "{} the case for {}".format(outcome, ALERT_ID)}
 
 
+def staged(number, what, **extra):
+    """The result of a staged run that got this far and stopped."""
+    out("stage {} done: {}".format(number, what))
+    report = {"ok": True, "build": SCRIPT_VERSION, "staged_run": True,
+              "stage_reached": number, "stage_asked": PROBE_STAGE,
+              "alert_id": ALERT_ID,
+              "stages": {label: round(secs, 1) for label, secs in STAGES},
+              "message": "stage {} of {}: {}. Nothing was written. Raise "
+                         "`stage`, or unbind it for the real run."
+                         .format(number, PROBE_STAGE, what)}
+    report.update(extra)
+    return report
+
+
+def stage_one():
+    """Print and return. No import, no call, and no thread.
+
+    Deliberately outside run_with_deadline: a run that reports nothing
+    even from here has not been stopped by anything this script does,
+    and the thread is one of the few things left that could.
+    """
+    out("stage 1: this task runs a script and returns its output")
+    try:
+        bound = ", ".join(sorted(sw_context.inputs or {})) or "none"
+    except Exception as error:
+        bound = "could not be read ({})".format(str(error)[:80])
+    out("inputs bound on this task: {}".format(bound))
+    return {"ok": True, "build": SCRIPT_VERSION, "staged_run": True,
+            "stage_reached": 1, "stage_asked": 1, "inputs_bound": bound,
+            "message": ("The task runner is fine and this is the code it "
+                        "holds. If nothing printed before today, the "
+                        "script's budget was never the problem - check "
+                        "the task's own Timeout in SETTINGS, and that the "
+                        "task holds this build, since a task keeps its "
+                        "own copy of the code.")}
+
+
 def run_with_deadline():
     """main(), but it always comes back."""
     import threading
@@ -2982,4 +3094,5 @@ def run_with_deadline():
     return box.get("result") or {"ok": False, "message": "no result"}
 
 
-outputs = publish(run_with_deadline())
+outputs = publish(stage_one() if PROBE_STAGE == 1
+                  else run_with_deadline())
