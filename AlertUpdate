@@ -71,7 +71,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "alert-update 2026-12-11-d enum-from-console"
+SCRIPT_VERSION = "alert-update 2026-12-11-e verdict-reasons"
 print("SentinelOne single-alert update, build {}"
       .format(SCRIPT_VERSION))
 
@@ -2505,12 +2505,23 @@ def process_detail(alert_id):
 #:
 #: That is also why notes always worked: addAlertNote is a mutation of
 #: its own and never went near this input.
+#: action id and payload key per field. The values are NOT checked
+#: against a list here any more.
+#:
+#: This console's AnalystVerdict has twenty members, not four: every
+#: verdict carries a reason - TRUE_POSITIVE_MALWARE,
+#: TRUE_POSITIVE_RANSOMWARE, FALSE_POSITIVE_USER_ERROR - and a plain
+#: TRUE_POSITIVE is not one of them. A list written here was narrower
+#: than the console's and would have refused TRUE_POSITIVE_RANSOMWARE
+#: before sending it, which is a worse failure than the console's own
+#: refusal: it happens silently and on our side.
+#:
+#: So anything that looks like an enum member is sent, and the console
+#: decides. When it refuses, it names the enum, and the retry below
+#: reads the real list and corrects the value.
 S1_ACTIONS = {
-    "status": ("S1/alert/statusUpdate", "status",
-               ("NEW", "IN_PROGRESS", "RESOLVED")),
-    "verdict": ("S1/alert/analystVerdictUpdate", "analystVerdict",
-                ("TRUE_POSITIVE", "FALSE_POSITIVE", "SUSPICIOUS",
-                 "UNDEFINED")),
+    "status": ("S1/alert/statusUpdate", "status"),
+    "verdict": ("S1/alert/analystVerdictUpdate", "analystVerdict"),
 }
 
 #: The same mutation, in the spellings this tenant's schema uses.
@@ -2590,10 +2601,22 @@ def enum_values(name):
 def closest_enum(wanted, available):
     """The console's spelling of the value we asked for, or None.
 
-    Matched on the letters alone - case, underscores and hyphens are
-    exactly what differs between one console's enum and another's, and
-    they are the only thing allowed to differ here. TRUE_POSITIVE will
-    find TruePositive or true_positive; it will not find SUSPICIOUS.
+    Three steps, narrowest first:
+
+    1. The same letters. Case, underscores and hyphens are exactly what
+       differs between one console's enum and another's, so they are
+       ignored and nothing else is. TRUE_POSITIVE finds TruePositive.
+
+    2. The value with the console's own "no further detail" suffix.
+       This console's verdicts all carry a reason - TRUE_POSITIVE is
+       not a member, TRUE_POSITIVE_UNDEFINED is - and UNDEFINED is the
+       one that adds no claim we were not asked to make.
+
+    3. A prefix, but only when exactly one member starts with what was
+       asked for. TRUE_POSITIVE starts eighteen of them, so this step
+       finds nothing there and is right not to: choosing
+       TRUE_POSITIVE_MALWARE over TRUE_POSITIVE_RANSOMWARE is a verdict
+       about the alert and not a spelling correction.
     """
     def bare(text):
         return re.sub(r"[^a-z0-9]", "", str(text).lower())
@@ -2602,7 +2625,13 @@ def closest_enum(wanted, available):
     for value in available:
         if bare(value) == target:
             return value
-    return None
+
+    for value in available:
+        if bare(value) == target + "undefined":
+            return value
+
+    starts = [v for v in available if bare(v).startswith(target)]
+    return starts[0] if len(starts) == 1 else None
 
 
 def unknown_shape(text):
@@ -2628,12 +2657,8 @@ def write_back(alert_id, status, verdict):
     for name, value in (("status", status), ("verdict", verdict)):
         if not value:
             continue
-        action_id, key, allowed = S1_ACTIONS[name]
+        action_id, key = S1_ACTIONS[name]
         word = str(value).strip().upper().replace(" ", "_").replace("-", "_")
-        if word not in allowed:
-            print("not sending {}: {!r} is not one of {}"
-                  .format(name, value, ", ".join(allowed)))
-            continue
         actions.append({"id": action_id, "payload": {key: {"value": word}}})
         asked[name] = word
     if not actions:
