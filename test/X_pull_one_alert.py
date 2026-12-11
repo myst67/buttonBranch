@@ -79,33 +79,35 @@ def out(*args):
         pass
 
 
-SCRIPT_VERSION = "pull-alert 2026-12-11-d buttons-budget"
+SCRIPT_VERSION = "pull-alert 2026-12-11-e debugger-safe"
 out("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
 
 #: Print the running commentary. Off: the summary and anything that
 #: failed still print, and those are the two things worth having.
 VERBOSE = False
 
-#: What this tenant actually allows, taken from the scripts that work
-#: rather than from a theory.
+#: There are TWO limits here, and confusing them cost several runs.
 #:
-#: ClaimCase, CloseCase, HoldCase and ReInvestigate all run with a
-#: 60-second deadline and a 20-second per-call timeout, and all four
-#: report normally. So an on-demand task here is not killed at eight
-#: seconds, or at twelve.
+#: A real task run - a button on a record, a playbook step - gets the
+#: 60 seconds ClaimCase, CloseCase, HoldCase and ReInvestigate all run
+#: with, per-call timeout 20. All four report normally.
 #:
-#: The "the platform kills a task under 15s" figure this script was
-#: built on came from ProbeS1Writes, which was timing out for its own
-#: reasons. Carrying it over and squeezing the budget to five seconds
-#: made this script worse, not better: the OCSF read could never fit,
-#: and a run needing six seconds hit a deadline of its own making.
-#: Matching the buttons instead.
+#: The TASK DEBUGGER ("Run Task for Debugging") is far shorter, and
+#: when it runs out it prints "Timeout Error" into Results and throws
+#: the script's output away - every line of it, flushed or not. So in
+#: the debugger the script's own deadline is the only thing that can
+#: produce a report at all, and it has to fire well inside a window
+#: nobody has documented. AlertUpdate reports there at 6; ProbeS1Writes
+#: at 15 and at 30 showed nothing but "Timeout Error".
+#:
+#: So: the default suits the debugger, because that is where a script
+#: is tried first, and task_seconds raises it for a real run.
+DEBUGGER_SAFE = 6
 PLATFORM_LIMIT = 60
 
-#: Seconds the whole run may take, and the only thing standing between
-#: a slow call and a silent task. Ours must fire first - but "first"
-#: means before the platform's, not before the work has a chance.
-TASK_DEADLINE = 45
+#: Seconds the whole run may take. Ours must fire first, or there is
+#: no report - only "Timeout Error".
+TASK_DEADLINE = DEBUGGER_SAFE
 SWIMLANE_TIMEOUT = 20
 S1_TIMEOUT = 20
 
@@ -2426,11 +2428,23 @@ if TASK_DEADLINE >= PLATFORM_LIMIT:
     # platform's limit the task is killed and none of the output is
     # kept, so a run that would have told you what was slow tells you
     # nothing at all.
-    print("task_seconds of {} is at or above the {}s the working tasks on "
-          "this tenant use. Using {}s instead, so the run reports rather "
-          "than being killed mid-call."
+    print("task_seconds of {} is at or above the {}s even a real task run "
+          "gets here. Using {}s instead."
           .format(TASK_DEADLINE, PLATFORM_LIMIT, PLATFORM_LIMIT - 15))
     TASK_DEADLINE = PLATFORM_LIMIT - 15
+
+if TASK_DEADLINE > DEBUGGER_SAFE:
+    # Said rather than enforced: a real run genuinely wants the longer
+    # budget, and only the person running it knows which this is. But a
+    # debugger run that outlives its window reports nothing at all, and
+    # that silence has been read as "the script is broken" more than
+    # once today.
+    print("task_seconds is {}. That is right for a real task run, which "
+          "gets about {}s. In 'Run Task for Debugging' the window is much "
+          "shorter, and a run that outlives it shows only \"Timeout "
+          "Error\" with every line of output discarded - set task_seconds "
+          "to {} there and this script will report instead."
+          .format(TASK_DEADLINE, PLATFORM_LIMIT, DEBUGGER_SAFE))
 
 #: No single call may take a third of the whole run. One slow call
 #: could otherwise sit for longer than the task is allowed, which is
