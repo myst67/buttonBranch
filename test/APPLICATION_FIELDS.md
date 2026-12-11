@@ -62,9 +62,10 @@ option is a field that silently stays empty.
 
 | Field name | Type | Options |
 |---|---|---|
-| `na.offense-assigned-to` | Text |  |
-| `Assignee Name` | Text |  |
-| `Assignee Id` | Text |  |
+| `Assignee Email` | Text | the console assignee's address; what PullOneAlert writes |
+| `na.offense-assigned-to` | Text | the older name, still accepted as a fallback |
+| `Assignee Name` | Text | the console assignee's display name |
+| `Assignee Id` | Text | the console's numeric user id |
 
 ## The file
 
