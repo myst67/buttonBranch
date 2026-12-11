@@ -426,7 +426,7 @@ def note_text(who, verdict, when, minutes, target, met, over):
 #: Printed before anything else. A task holds a COPY of this script,
 #: and a copy is only as new as the last paste. A press that prints no
 #: build line at all is not running this file.
-SCRIPT_VERSION = "close 2026-12-10-a"
+SCRIPT_VERSION = "close 2026-12-11-a"
 print("Swimlane Close Case, build {}".format(SCRIPT_VERSION))
 
 #: Why the console was not told, when it was not. A note that never
@@ -479,6 +479,159 @@ def dropdown_options(app, name):
                     out.append(str(text))
             return out
     return []
+
+
+# ======================================================================
+# Writing the alert back to SentinelOne
+# ======================================================================
+#
+# Proven against this console on 2026-12-11, after a week of it
+# looking like a permissions problem. Three things had to be right at
+# once and none of them is in SentinelOne's published example:
+#
+#   - every entry in `actions` needs an `id`. It is ID! on
+#     TriggerActionInput, so leaving it out fails validation BEFORE the
+#     mutation runs. That is why notes always worked and nothing else
+#     did: addAlertNote is its own mutation.
+#
+#   - this tenant's schema is older than the documentation. It wants
+#     OrFilterSelectionInput and ViewType, not UnifiedAlertsFilterInput
+#     and UnifiedAlertsViewType, and returns no totalAlertsUpdated.
+#
+#   - assignUser.value is a Long. The user id is nineteen digits, above
+#     2**53, so it goes as a Python int and json writes every digit. An
+#     address sent here is refused with "Expected type 'Long' but was
+#     'String'"; the address is resolved to an id first.
+#
+# The full version, with the enum self-correction and the read-back, is
+# S1SetFields. This is the settled subset: no discovery, no retries,
+# three calls at most.
+S1_STATUS_ACTION = "S1/alert/statusUpdate"
+S1_VERDICT_ACTION = "S1/alert/analystVerdictUpdate"
+S1_ASSIGN_ACTION = "S1/alert/assignUserUpdate"
+
+S1_MUTATION = ("mutation Set($actions: [TriggerActionInput!]!, "
+               "$filter: OrFilterSelectionInput!, $viewType: ViewType!) "
+               "{ alertTriggerActions(actions: $actions, filter: $filter, "
+               "viewType: $viewType) { __typename } }")
+
+#: Swimlane's Threat Detection -> this console's AnalystVerdict.
+#:
+#: Every verdict here names a reason, so a plain TRUE_POSITIVE does not
+#: exist; UNDEFINED is the console's own "no further detail". Duplicate
+#: is a Swimlane idea with no SentinelOne equivalent, so no verdict is
+#: sent for it rather than one being invented.
+S1_VERDICTS = {
+    "true positive": "TRUE_POSITIVE_UNDEFINED",
+    "false positive": "FALSE_POSITIVE_UNDEFINED",
+    "benign positive": "TRUE_POSITIVE_BENIGN",
+    "benign": "TRUE_POSITIVE_BENIGN",
+}
+
+
+def s1_call(token, console, query, variables):
+    """One GraphQL call. Raises with the console's own words.
+
+    A refusal arrives inside a 200, so the status code never says on
+    its own whether this worked.
+    """
+    import requests
+    response = requests.post(
+        "{}/web/api/v2.1/unifiedalerts/graphql".format(console.rstrip("/")),
+        headers={"Content-Type": "application/json",
+                 "Authorization": "ApiToken {}".format(token)},
+        timeout=NOTE_TIMEOUT,
+        data=json.dumps({"query": query, "variables": variables}))
+    body = response.json()
+    if body.get("errors"):
+        raise RuntimeError("; ".join(str(e.get("message"))
+                                     for e in body["errors"])[:300])
+    return body
+
+
+def s1_user_id(token, console, who):
+    """A user id from an address, or None.
+
+    assignUser.value is a Long, so an address cannot be sent as it
+    stands. There is no user query on the GraphQL endpoint; this is
+    the classic REST one.
+    """
+    if not who:
+        return None
+    if str(who).strip().isdigit():
+        return int(str(who).strip())
+    if "@" not in str(who):
+        return None
+    import requests
+    try:
+        response = requests.get(
+            "{}/web/api/v2.1/users".format(console.rstrip("/")),
+            headers={"Authorization": "ApiToken {}".format(token)},
+            timeout=NOTE_TIMEOUT, params={"email": who, "limit": 10})
+        found = (response.json() or {}).get("data") or []
+    except Exception as error:
+        print("console: could not look up {} ({})".format(who,
+                                                          str(error)[:120]))
+        return None
+    for user in found:
+        if str(user.get("email", "")).lower() == str(who).lower():
+            return int(user["id"]) if str(user.get("id", "")).isdigit() \
+                else user.get("id")
+    print("console: no user has the address {}".format(who))
+    return None
+
+
+def tell_s1_fields(status=None, verdict=None, assignee=None):
+    """Set status, verdict and assignee on the alert. Best effort.
+
+    Best effort because the record is already saved by the time this
+    runs: a console that will not take the write must not turn a
+    completed press into a failed one.
+    """
+    token = clean(_input("sentinelone_api_token"))
+    console = clean(_input("s1_console_url"))
+    alert_id = clean(_input("alert_id"))
+    if not (token and console and alert_id):
+        return {"ok": None, "skipped": "needs sentinelone_api_token, "
+                                       "s1_console_url and alert_id"}
+
+    actions, asked = [], {}
+    if status:
+        actions.append({"id": S1_STATUS_ACTION,
+                        "payload": {"status": {"value": status}}})
+        asked["status"] = status
+    if verdict:
+        word = S1_VERDICTS.get(str(verdict).strip().lower())
+        if word:
+            actions.append({"id": S1_VERDICT_ACTION,
+                            "payload": {"analystVerdict": {"value": word}}})
+            asked["verdict"] = word
+        else:
+            print("console: no SentinelOne verdict for {!r}; leaving it"
+                  .format(verdict))
+    user = s1_user_id(token, console, assignee) if assignee else None
+    if user is not None:
+        actions.append({"id": S1_ASSIGN_ACTION,
+                        "payload": {"assignUser": {"value": user}}})
+        asked["assignee"] = user
+    if not actions:
+        return {"ok": None, "skipped": "nothing to set"}
+
+    variables = {
+        "viewType": "ALL",
+        "filter": {"or": [{"and": [{"fieldId": "id",
+                                    "stringEqual": {"value": alert_id}}]}]},
+        "actions": actions,
+    }
+    try:
+        s1_call(token, console, S1_MUTATION, variables)
+    except Exception as error:
+        print("console: the alert was not updated ({})"
+              .format(str(error)[:200]))
+        return {"ok": False, "asked": asked, "error": str(error)[:200]}
+    print("console: alert updated ({})".format(
+        ", ".join("{}={}".format(k, v) for k, v in sorted(asked.items()))))
+    return {"ok": True, "asked": asked, "error": None}
 
 
 def tell_console(text):
@@ -922,6 +1075,7 @@ def main():
     step("telling SentinelOne")
     noted = tell_console(note_text(email or who, verdict, now, minutes,
                                    target, met, over))
+    alert_set = tell_s1_fields(status='RESOLVED', verdict=verdict, assignee=email or who)
 
     # The status is the whole press. A selection field handed a value
     # that is not one of its options keeps nothing and raises nothing,
@@ -949,7 +1103,7 @@ def main():
             "closed_by": who, "closed_by_email": email,
             "severity": severity or None,
             "sla_target": target, "sla_met": met, "sla_over_by": over,
-            "console_noted": noted, "skipped": skipped, "not_kept": lost,
+            "console_noted": noted, "alert_set": alert_set, "skipped": skipped, "not_kept": lost,
             "written": sorted(written),
             "message": REFUSAL[0] if REFUSAL else "closed by {} as {}{}".format(
                 who or "unknown", verdict,
