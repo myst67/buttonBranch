@@ -108,7 +108,7 @@ def out(*args):
         pass
 
 
-SCRIPT_VERSION = "pull-alert 2026-12-11-g status-verdict-assignee"
+SCRIPT_VERSION = "pull-alert 2026-12-11-h three-fields"
 out("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
 
 #: Print the running commentary. Off: the summary and anything that
@@ -193,7 +193,9 @@ FIELD_MAP = {
     "id": ("alert-id", "Alert-ID", "Alert ID"),
     "name": "description",
     "description": "Alert Description",
-    "status": ("record-status",),
+    # The console's own status. Same pair the buttons write, so a pull
+    # and a press land in one place rather than two.
+    "status": ("record-status", "Record Status"),
     "severity": ("offense-severity-tag",),
     "classification": ("alert-classification", "Alert Classification"),
 
@@ -227,13 +229,14 @@ FIELD_MAP = {
     # Who the console has the alert assigned to. assignee is a nested object,
     # so these come from flatten rather than from the top level - the email is
     # under assignee.email, not an assigneeEmail field on the alert.
-    # assigneeId used to be mapped to "Offense Assigned To" as well,
-    # which is this key's own second candidate. Two keys writing one
-    # field meant whichever resolved last won, and a numeric user id
-    # beating an address is how this column ended up looking wrong.
-    # One key, one field.
+    # Three separate text fields on the application, so three keys, one
+    # each. They used to share "Offense Assigned To" between them, and
+    # whichever resolved last won - a numeric user id beating an
+    # address is how that column ended up looking wrong.
     "assigneeEmail": ("na.offense-assigned-to", "Offense Assigned To",
                       "offense-assigned-to"),
+    "assigneeName": ("Assignee Name",),
+    "assigneeId": ("Assignee Id",),
     # Not mapped. usergroups is a Swimlane Users & Groups field and it
     # takes a user record, not a name: handed the console's "Jane Smith"
     # it keeps nothing, with no error. The buttons write it properly,
@@ -301,7 +304,13 @@ FIELD_MAP = {
     # Verdict and outcome, which drive the tags above and are worth storing
     # in their own right.
     "result": ("Result", "result"),
-    "analystVerdict": ("threat-detections",),
+    # Threat Detection, singular and spelled out: a single-select whose
+    # options are True Positive, False Positive, Benign Positive and
+    # Duplicate. "threat-detections" was a guess at the key and the
+    # application has no such field, so every verdict was accepted by
+    # nothing.
+    "analystVerdict": ("Threat Detection", "threat-detection",
+                       "threat-detections"),
 
     # The Threat Info group. Every one of these is on the OCSF record
     # and none of them is on the unified alert, which is why the whole
@@ -425,12 +434,16 @@ SELECTION_VALUES = {
     # verdict_word() below folds the reason off the end, so a member
     # added to the console next month still lands. The three spelt out
     # here are the ones whose suffix changes the answer.
+    # Threat Detection offers exactly four: True Positive, False
+    # Positive, Benign Positive, Duplicate. There is no Suspicious, so
+    # TRUE_POSITIVE_SUSPICIOUS folds to True Positive by prefix like
+    # any other reason; benign is the one suffix that changes the
+    # answer, and Duplicate is a Swimlane decision the console cannot
+    # make.
     "analystVerdict": {
         "undefined": None,
-        "true_positive_benign": "Benign",
-        "true_positive_suspicious": "Suspicious",
-        "suspicious": "Suspicious",
-        "benign": "Benign",
+        "true_positive_benign": "Benign Positive",
+        "benign": "Benign Positive",
         "true_positive": "True Positive",
         "false_positive": "False Positive",
     },
@@ -477,7 +490,7 @@ SELECTION_VALUES = {
 #:
 #: Only applied to a record that already exists; a new record simply has
 #: nothing to clear. Remove a key to have that field keep its last value.
-CLEAR_WHEN_EMPTY = {"assigneeEmail"}
+CLEAR_WHEN_EMPTY = {"assigneeEmail", "assigneeName", "assigneeId"}
 
 #: Dropdown options that belong to the analyst, not to SentinelOne. A record
 #: already showing one of these keeps it: the console knows nothing about On
@@ -605,11 +618,9 @@ FALLBACKS = {
     # tracks the workflow. status_id is the detection's own result -
     # Success on every alert we have seen - so it is the last resort.
     "statusCode": ("statusCode", "stateId", "statusId"),
-    # The console does not always carry an address on the assignee -
-    # a user created from SSO often has only a display name. An empty
-    # column reads as "nobody is on this", which is the opposite of
-    # what the console is saying, so the name stands in.
-    "assigneeEmail": ("assigneeEmail", "assigneeName"),
+    # No fallback from the address to the name: Assignee Name has a
+    # column of its own now, so a console user with no address fills
+    # that one and leaves this one honestly empty.
     "fileName": ("fileName", "processFileName"),
     "fileHash": ("fileHash", "processSha256", "processSha1", "processMd5"),
     "filePath": ("processFilePath",),
@@ -2900,23 +2911,56 @@ def fetch_with_pruning():
 # Placing it
 # ======================================================================
 
-def find_record(app):
-    """The case for this alert, or None if there is none.
+#: Every spelling the alert id might be stored under. The first one
+#: the application answers to is the one used.
+#:
+#: Searching on "alert-id" alone found nothing on a case that existed,
+#: so the run went on to CREATE one - which is how "pull and update"
+#: turned into a failed insert. ClaimCase has tried all four from the
+#: start, which is why the buttons find cases this did not.
+ALERT_ID_FIELDS = ("alert-id", "Alert-ID", "Alert ID", "alert_id")
 
-    A failed search raises rather than answering None. The poll can
-    afford to treat "I could not look" as "there is nothing there",
-    because it runs again in two minutes. Here it would create a
-    second case for an alert that already has one, by hand, with
-    nothing to undo it - so the run stops and says so instead.
+
+def find_record(app):
+    """The case for this alert, or None if there is genuinely none.
+
+    A search that cannot run raises rather than answering None. The
+    poll can afford to treat "I could not look" as "there is nothing
+    there", because it runs again in two minutes. Here it would create
+    a second case for an alert that already has one, by hand, with
+    nothing to undo it.
+
+    Not found under any spelling is different from not being able to
+    look, and only the first means there is no case.
     """
-    found = list(app.records.search((KEY_FIELD, "equals", ALERT_ID),
-                                    limit=1))
-    return found[0] if found else None
+    refusals = []
+    for field in ALERT_ID_FIELDS:
+        try:
+            found = list(app.records.search((field, "equals", ALERT_ID),
+                                            limit=1))
+        except Exception as error:
+            refusals.append("{}: {}".format(field, str(error)[:90]))
+            continue
+        if found:
+            out("  found the case by {!r}".format(field))
+            FOUND_BY.append(field)
+            return found[0]
+        say("  {!r}: no match".format(field))
+    if len(refusals) == len(ALERT_ID_FIELDS):
+        raise RuntimeError(
+            "could not search on any of {}. The alert id field is "
+            "spelled differently on this application; add its name to "
+            "ALERT_ID_FIELDS. Refusals: {}"
+            .format(", ".join(ALERT_ID_FIELDS), "; ".join(refusals)))
+    return None
 
 
 #: Fields the application raised on, with its reason. Distinct from
 #: SILENT_FIELDS, which it accepted and then stored nothing in.
 REFUSED_FIELDS = {}
+
+#: Which spelling of the alert id the case was found under.
+FOUND_BY = []
 
 
 def same_value(current, wanted):
@@ -3052,7 +3096,10 @@ def main():
     mark = step("placing it", mark)
     record = find_record(app)
     if record is None:
-        created = app.records.create(**values)
+        try:
+            created = app.records.create(**values)
+        except Exception as error:
+            raise RuntimeError(create_refused(app, error))
         verify_written(created, values, ALERT_ID)
         outcome, changed = "created", values
         out("created the case for {}".format(ALERT_ID))
@@ -3082,9 +3129,49 @@ def main():
             "silent_fields": sorted(SILENT_FIELDS),
             "refused_fields": REFUSED_FIELDS,
             "held_back": HELD_BACK,
+            "found_by": FOUND_BY[0] if FOUND_BY else None,
             "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},
             "stages": {label: round(secs, 1) for label, secs in STAGES},
             "message": "{} the case for {}".format(outcome, ALERT_ID)}
+
+
+def field_named(app, key):
+    """The display name of the field with this key, or the key itself.
+
+    Swimlane reports a required field by its KEY - "Text field av8be
+    cannot be empty" - and a key means nothing to the person reading
+    the error. The definitions are already in hand, so the name is
+    one lookup away.
+    """
+    for attribute in ("_fields_by_name", "field_definitions", "fields"):
+        value = getattr(app, attribute, None)
+        items = (list(value.items()) if isinstance(value, dict)
+                 else [(None, body) for body in value]
+                 if isinstance(value, (list, tuple)) else [])
+        for name, body in items:
+            if isinstance(body, dict):
+                if body.get("key") == key or body.get("id") == key:
+                    return body.get("name") or name or key
+            elif getattr(body, "key", None) == key:
+                return getattr(body, "name", None) or name or key
+    return key
+
+
+def create_refused(app, error):
+    """Why the application would not take a new record, in words."""
+    text = str(error)
+    found = re.search(r"field ([A-Za-z0-9_-]+) cannot be empty", text)
+    if not found:
+        return "{} while creating the case".format(text[:300])
+    key = found.group(1)
+    name = field_named(app, key)
+    return (
+        "the application will not create a case without {!r} (field key "
+        "{}), and nothing on the alert fills it. Either give that field "
+        "a default on the application, or add it to CONSTANT_FIELDS in "
+        "this script with the value every pulled case should carry. "
+        "Nothing was written. Original error: {}"
+        .format(name, key, text[:200]))
 
 
 def staged(number, what, **extra):
