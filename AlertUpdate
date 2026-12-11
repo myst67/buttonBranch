@@ -71,7 +71,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "alert-update 2026-12-10-a"
+SCRIPT_VERSION = "alert-update 2026-12-11-a write-back"
 print("SentinelOne single-alert update, build {}"
       .format(SCRIPT_VERSION))
 
@@ -1057,6 +1057,13 @@ STATIC_QUERY_FIELDS = """
 #: query fail. Tried once; if the console refuses it the query is rebuilt
 #: without it and the group filter below simply has nothing to match on,
 #: which it says rather than silently passing everything.
+#: What to set on the alert in SentinelOne, if anything. Both are
+#: optional and nothing is written unless one is given - this script
+#: syncs an alert into Swimlane, and writing back is a separate thing
+#: that happens to be worth doing from the same press.
+S1_STATUS = ""
+S1_VERDICT = ""
+
 STATIC_QUERY_SCOPE = """
   detectionTime { scope { accountId accountName groupId groupName siteId siteName } }
 """
@@ -1185,6 +1192,7 @@ KNOWN_INPUTS = {
     "lookback_minutes", "lookback_hours", "start_time", "end_time",
     "page_size", "max_pages", "task_seconds",
     "exclude_groups", "update_existing", "list_fields",
+    "s1_status", "s1_verdict",
 }
 
 
@@ -1312,6 +1320,14 @@ if not ONLY_ALERT_ID and not str(
         "The scheduled window poll is PollAlerts, and running this one "
         "without an alert id would be a second poll against the same "
         "application.")
+
+S1_STATUS = str(_input("s1_status", "") or "").strip()
+S1_VERDICT = str(_input("s1_verdict", "") or "").strip()
+if S1_STATUS or S1_VERDICT:
+    print("will set {} on the alert in SentinelOne after the sync"
+          .format(", ".join(filter(None, [
+              "status={}".format(S1_STATUS) if S1_STATUS else "",
+              "verdict={}".format(S1_VERDICT) if S1_VERDICT else ""]))))
 
 # Refresh what is already in Swimlane, rather than leaving it alone.
 #
@@ -2460,6 +2476,104 @@ def process_detail(alert_id):
           .format(alert_id, len(blocks)))
     return {"flat": {k: v for k, v in flat.items() if v not in (None, "")},
             "text": process_text(blocks), "count": len(blocks)}
+
+
+#: Setting a status or a verdict on the alert, back in SentinelOne.
+#:
+#: This is the shape SentinelOne's own team gave us, and it is not what
+#: we were sending. Two things were wrong and both are fatal before the
+#: mutation runs:
+#:
+#:   1. Every entry in `actions` needs an `id` - "S1/alert/statusUpdate"
+#:      or "S1/alert/analystVerdictUpdate". It is ID! on
+#:      TriggerActionInput, so omitting it fails validation with
+#:      "Field 'id' has coerced Null value for NonNull type 'ID!'".
+#:      We sent only the payload, so the engine rejected the whole
+#:      mutation before touching the alert.
+#:
+#:   2. The values are uppercase enums. "In Progress" is not a status;
+#:      IN_PROGRESS is.
+#:
+#: That is also why notes always worked: addAlertNote is a mutation of
+#: its own and never went near this input.
+S1_ACTIONS = {
+    "status": ("S1/alert/statusUpdate", "status",
+               ("NEW", "IN_PROGRESS", "RESOLVED")),
+    "verdict": ("S1/alert/analystVerdictUpdate", "analystVerdict",
+                ("TRUE_POSITIVE", "FALSE_POSITIVE", "SUSPICIOUS",
+                 "UNDEFINED")),
+}
+
+TRIGGER_MUTATION = """
+mutation UpdateAlertStatusAndVerdict(
+  $actions: [TriggerActionInput!]!
+  $filter: UnifiedAlertsFilterInput!
+  $viewType: UnifiedAlertsViewType!
+) {
+  alertTriggerActions(
+    actions: $actions
+    filter: $filter
+    viewType: $viewType
+  ) {
+    totalAlertsUpdated
+    __typename
+  }
+}
+"""
+
+
+def write_back(alert_id, status, verdict):
+    """Set the status and the analyst verdict on one alert.
+
+    Both go in a single call: actions is a list, and SentinelOne
+    applies each entry in turn. The answer carries totalAlertsUpdated,
+    which is the only thing that says the alert actually moved - a
+    mutation that matches nothing returns 0 and no error at all.
+    """
+    actions, asked = [], {}
+    for name, value in (("status", status), ("verdict", verdict)):
+        if not value:
+            continue
+        action_id, key, allowed = S1_ACTIONS[name]
+        word = str(value).strip().upper().replace(" ", "_").replace("-", "_")
+        if word not in allowed:
+            print("not sending {}: {!r} is not one of {}"
+                  .format(name, value, ", ".join(allowed)))
+            continue
+        actions.append({"id": action_id, "payload": {key: {"value": word}}})
+        asked[name] = word
+    if not actions:
+        return None
+
+    variables = {
+        "viewType": "ALL",
+        "filter": {"or": [{"and": [{"fieldId": "id",
+                                    "stringEqual": {"value": alert_id}}]}]},
+        "actions": actions,
+    }
+    print("sending to SentinelOne: {}".format(
+        json.dumps(variables["actions"], sort_keys=True)))
+    try:
+        body = post_graphql(TRIGGER_MUTATION, variables,
+                            timeout=min(S1_TIMEOUT, RAW_MAX_SECONDS),
+                            attempts=1)
+    except Exception as error:
+        print("the write was refused: {}".format(str(error)[:300]))
+        return {"ok": False, "asked": asked, "updated": None,
+                "error": str(error)[:300]}
+
+    updated = (((body or {}).get("data") or {})
+               .get("alertTriggerActions") or {}).get("totalAlertsUpdated")
+    if updated in (None, 0):
+        print("the console accepted the call and updated {} alert(s). A "
+              "zero means the filter matched nothing - check the alert id."
+              .format(0 if updated == 0 else "an unreported number of"))
+    else:
+        print("the console updated {} alert(s): {}".format(
+            updated, ", ".join("{}={}".format(k, v)
+                               for k, v in sorted(asked.items()))))
+    return {"ok": bool(updated), "asked": asked, "updated": updated,
+            "error": None}
 
 
 def flatten(node):
@@ -4026,6 +4140,14 @@ def main():
         if detail:
             RAW_PROCESS[str(ONLY_ALERT_ID)] = detail
 
+    # After the raw record and before Swimlane: a write-back that fails
+    # should not stop the record being updated, and one that succeeds
+    # should be visible in the same run that did the sync.
+    written_back = None
+    if (S1_STATUS or S1_VERDICT) and ONLY_ALERT_ID:
+        mark = step("setting status and verdict in SentinelOne", mark)
+        written_back = write_back(ONLY_ALERT_ID, S1_STATUS, S1_VERDICT)
+
     mark = step("reading the field definitions", mark)
     global KEY_NAMES, KNOWN_NAMES, SELECTION_OPTIONS, BARE_KEYS, LOOSE_NAMES
     KEY_NAMES = key_to_name(app)
@@ -4106,6 +4228,7 @@ def main():
               "query_blocks_dropped": sorted(set(DROPPED_BLOCKS)),
               "query_refusals": REFUSAL_TEXT[:6],
               "single_alert_id": ONLY_ALERT_ID or None,
+              "s1_write_back": written_back,
               "process_blocks": sum(d.get("count", 0)
                                     for d in RAW_PROCESS.values()),
               "raw_record_skipped": RAW_SKIPPED[0] if RAW_SKIPPED else None,
