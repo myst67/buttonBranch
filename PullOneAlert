@@ -108,7 +108,7 @@ def out(*args):
         pass
 
 
-SCRIPT_VERSION = "pull-alert 2026-12-11-h three-fields"
+SCRIPT_VERSION = "pull-alert 2026-12-11-i assignee-email"
 out("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
 
 #: Print the running commentary. Off: the summary and anything that
@@ -233,8 +233,12 @@ FIELD_MAP = {
     # each. They used to share "Offense Assigned To" between them, and
     # whichever resolved last won - a numeric user id beating an
     # address is how that column ended up looking wrong.
-    "assigneeEmail": ("na.offense-assigned-to", "Offense Assigned To",
-                      "offense-assigned-to"),
+    # "Assignee Email" is the text field on this application and comes
+    # first. The na.offense-assigned-to spellings stay behind it as
+    # fallbacks so the same script still works against an application
+    # that does not have the newer field.
+    "assigneeEmail": ("Assignee Email", "na.offense-assigned-to",
+                      "Offense Assigned To", "offense-assigned-to"),
     "assigneeName": ("Assignee Name",),
     "assigneeId": ("Assignee Id",),
     # Not mapped. usergroups is a Swimlane Users & Groups field and it
