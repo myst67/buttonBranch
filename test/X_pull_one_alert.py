@@ -2377,9 +2377,22 @@ S1_TIMEOUT = max(3, min(S1_TIMEOUT, TASK_DEADLINE // 3))
 
 #: An existing case is brought up to date unless this says otherwise.
 #: Analyst-owned fields are left as they are either way.
+#:
+#: True without being asked, because that is the whole point of naming
+#: one alert: somebody is looking at that case and waiting for it to be
+#: right. The poll cannot afford this - a search returning the whole
+#: record and a save, per alert, is what times a window run out - but
+#: one alert costs one search and one save.
 UPDATE_EXISTING = not str(
     _input("update_existing", "") or "").strip().lower().startswith(
         ("n", "f", "0"))
+
+if UPDATE_EXISTING:
+    print("pulling {} and updating its case if it already has one. "
+          "Analyst-owned fields are left as they are.".format(ALERT_ID))
+else:
+    print("update_existing is off, so an existing case is left alone. "
+          "Remove that input to have it brought up to date.")
 
 #: The OCSF record is one extra call. It is where the process block,
 #: the Threat Info columns and MITRE come from - none of them is on
