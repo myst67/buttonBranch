@@ -665,6 +665,40 @@ def alert_id_now():
     return ""
 
 
+def console_outcome(alert_set, noted):
+    """A few words on what reached SentinelOne, for the press message.
+
+    The console write is best effort and reports itself honestly in
+    alert_set - but nobody reads alert_set when the toast is green.
+    A press that wrote to Swimlane and never reached the console has
+    to say so where it is actually seen.
+    """
+    alert_set = alert_set or {}
+    state = alert_set.get("ok")
+    missing = alert_set.get("missing") or []
+
+    if missing:
+        # The commonest of all: the button's task never had the console
+        # credentials bound, so nothing was sent and nothing could be.
+        return ("; nothing reached SentinelOne - {} not bound on this task"
+                .format(" and ".join(missing)))
+    if state is False and alert_set.get("console_now") is None:
+        return "; SentinelOne has no alert with that id"
+    if state is False and alert_set.get("not_applied"):
+        return ("; SentinelOne did not apply {}"
+                .format(", ".join(sorted(alert_set["not_applied"]))))
+    if state is False:
+        return "; the SentinelOne write failed"
+    if state is None and alert_set.get("unverified"):
+        return "; SentinelOne was written to but could not be read back"
+    # ok True, or a deliberate skip such as Hold, which changes no
+    # field on the alert by design. Either way the note is the part
+    # left to report.
+    if not noted:
+        return "; no note reached SentinelOne"
+    return ""
+
+
 def tell_s1_fields(status=None, verdict=None, assignee=None):
     """Set status, verdict and assignee on the alert. Best effort.
 
@@ -1201,7 +1235,7 @@ def main():
             "written": sorted(written),
             "message": REFUSAL[0] if REFUSAL else "reopened by {} (reopen {}){}".format(
                 who or "unknown", count,
-                " - {}".format(reason) if reason else "")}
+                " - {}".format(reason) if reason else "") + console_outcome(alert_set, noted)}
 
 
 #: The record this press is about, and its field names, once main() has
