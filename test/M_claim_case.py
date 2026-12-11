@@ -585,6 +585,41 @@ def s1_user_id(token, console, who):
     return None
 
 
+#: The alert id this press is working with. Bound as an input when
+#: there is one, otherwise read off the record itself.
+#:
+#: tell_s1_fields and tell_console used to read _input("alert_id")
+#: directly. Press a button against a specific record without that
+#: input bound - which is how a button is normally used - and the
+#: console write was skipped for want of an id that was sitting on the
+#: record all along, while the press still reported success.
+ALERT_ID_NOW = [""]
+
+
+def alert_id_now():
+    """The alert id, from the input or from the record under the press."""
+    if ALERT_ID_NOW[0]:
+        return ALERT_ID_NOW[0]
+    given = clean(_input("alert_id"))
+    if given:
+        ALERT_ID_NOW[0] = given
+        return given
+    record = PRESSED[0]
+    if record is None:
+        return ""
+    for name in ALERT_ID_FIELDS:
+        try:
+            value = clean(record[name])
+        except Exception:
+            continue
+        if value:
+            ALERT_ID_NOW[0] = value
+            print("alert id {} read off the case (field {!r}) - it was not "
+                  "bound as an input".format(value, name))
+            return value
+    return ""
+
+
 def tell_s1_fields(status=None, verdict=None, assignee=None):
     """Set status, verdict and assignee on the alert. Best effort.
 
@@ -594,10 +629,24 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
     """
     token = clean(_input("sentinelone_api_token"))
     console = clean(_input("s1_console_url"))
-    alert_id = clean(_input("alert_id"))
+    alert_id = alert_id_now()
     if not (token and console and alert_id):
-        return {"ok": None, "skipped": "needs sentinelone_api_token, "
-                                       "s1_console_url and alert_id"}
+        missing = [name for name, value in
+                   (("sentinelone_api_token", token),
+                    ("s1_console_url", console),
+                    ("alert_id", alert_id)) if not value]
+        reason = ("nothing was sent to the console: {} {} empty. alert_id "
+                  "is read off the case when it is not bound, so an empty "
+                  "one here means the case carries no alert id under any "
+                  "of {}.".format(", ".join(missing),
+                                  "is" if len(missing) == 1 else "are",
+                                  ", ".join(ALERT_ID_FIELDS))
+                  if "alert_id" in missing else
+                  "nothing was sent to the console: {} {} empty."
+                  .format(", ".join(missing),
+                          "is" if len(missing) == 1 else "are"))
+        print(reason)
+        return {"ok": None, "skipped": reason, "missing": missing}
 
     actions, asked = [], {}
     if status:
@@ -632,10 +681,12 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
     except Exception as error:
         print("console: the alert was not updated ({})"
               .format(str(error)[:200]))
-        return {"ok": False, "asked": asked, "error": str(error)[:200]}
+        return {"ok": False, "alert_id": alert_id, "asked": asked,
+                "error": str(error)[:200]}
     print("console: alert updated ({})".format(
         ", ".join("{}={}".format(k, v) for k, v in sorted(asked.items()))))
-    return {"ok": True, "asked": asked, "error": None}
+    return {"ok": True, "alert_id": alert_id, "asked": asked,
+            "error": None}
 
 
 def tell_console(text):
@@ -644,7 +695,7 @@ def tell_console(text):
         text = "{}\n{}".format(text, "\n".join(NOTE_EXTRA))
     token = clean(_input("sentinelone_api_token"))
     console = clean(_input("s1_console_url"))
-    alert_id = clean(_input("alert_id"))
+    alert_id = alert_id_now()
     if not (token and console and alert_id):
         missing = [name for name, value in
                    (("sentinelone_api_token", token),
