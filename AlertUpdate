@@ -71,7 +71,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "alert-update 2026-12-11-c this-schema"
+SCRIPT_VERSION = "alert-update 2026-12-11-d enum-from-console"
 print("SentinelOne single-alert update, build {}"
       .format(SCRIPT_VERSION))
 
@@ -2558,6 +2558,53 @@ mutation UpdateAlertStatusAndVerdict(
            selection=selection))
 
 
+def rejected_enum(text):
+    """(enum type, the value it refused), from the console's own words.
+
+    "Invalid input for enum 'AnalystVerdict'. No value found for name
+    'TRUE_POSITIVE'" says both halves of what is needed to fix it, so
+    there is no reason to guess the spelling a fourth time.
+    """
+    enum = re.search(r"enum '([A-Za-z0-9_]+)'", str(text))
+    value = re.search(r"No value found for name '([^']+)'", str(text))
+    if not enum:
+        return None, None
+    return enum.group(1), (value.group(1) if value else None)
+
+
+def enum_values(name):
+    """What this console's enum actually accepts, or []."""
+    query = ("query E($name: String!) { __type(name: $name) "
+             "{ enumValues { name } } }")
+    try:
+        body = post_graphql(query, {"name": name},
+                            timeout=min(S1_TIMEOUT, RAW_MAX_SECONDS),
+                            attempts=1)
+    except Exception as error:
+        print("could not read {} ({})".format(name, str(error)[:120]))
+        return []
+    info = ((body or {}).get("data") or {}).get("__type") or {}
+    return [str(v.get("name")) for v in info.get("enumValues") or []]
+
+
+def closest_enum(wanted, available):
+    """The console's spelling of the value we asked for, or None.
+
+    Matched on the letters alone - case, underscores and hyphens are
+    exactly what differs between one console's enum and another's, and
+    they are the only thing allowed to differ here. TRUE_POSITIVE will
+    find TruePositive or true_positive; it will not find SUSPICIOUS.
+    """
+    def bare(text):
+        return re.sub(r"[^a-z0-9]", "", str(text).lower())
+
+    target = bare(wanted)
+    for value in available:
+        if bare(value) == target:
+            return value
+    return None
+
+
 def unknown_shape(text):
     """True when the console refused the query's own type names.
 
@@ -2602,26 +2649,52 @@ def write_back(alert_id, status, verdict):
         json.dumps(variables["actions"], sort_keys=True)))
 
     body, used, last_error = None, None, None
+    corrected = {}
     for label, filter_type, view_type, selection in TRIGGER_SHAPES:
-        try:
-            body = post_graphql(
-                trigger_mutation(filter_type, view_type, selection),
-                variables, timeout=min(S1_TIMEOUT, RAW_MAX_SECONDS),
-                attempts=1)
-            used = label
+        query = trigger_mutation(filter_type, view_type, selection)
+        for attempt in (1, 2):
+            try:
+                body = post_graphql(
+                    query, variables,
+                    timeout=min(S1_TIMEOUT, RAW_MAX_SECONDS), attempts=1)
+                used = label
+                break
+            except Exception as error:
+                last_error = str(error)[:300]
+                enum, refused = rejected_enum(last_error)
+                if enum and refused and attempt == 1:
+                    # The console named the enum and the value it would
+                    # not take. Ask it what it does take, and send that.
+                    available = enum_values(enum)
+                    better = closest_enum(refused, available)
+                    if better:
+                        print("{} does not accept {!r}; this console spells "
+                              "it {!r}".format(enum, refused, better))
+                        for action in variables["actions"]:
+                            for key, payload in action["payload"].items():
+                                if payload.get("value") == refused:
+                                    payload["value"] = better
+                                    corrected[key] = better
+                                    asked[key] = better
+                        continue
+                    print("{} does not accept {!r}. It accepts: {}"
+                          .format(enum, refused,
+                                  ", ".join(available) or "nothing it would "
+                                  "tell us"))
+                break
+        if body is not None:
             break
-        except Exception as error:
-            last_error = str(error)[:300]
-            if not unknown_shape(last_error):
-                print("the write was refused: {}".format(last_error))
-                return {"ok": False, "asked": asked, "updated": None,
-                        "shape": label, "error": last_error}
-            print("not this console's schema ({}); trying the other spelling"
-                  .format(label))
+        if not unknown_shape(last_error):
+            print("the write was refused: {}".format(last_error))
+            return {"ok": False, "asked": asked, "updated": None,
+                    "shape": label, "corrected": corrected,
+                    "error": last_error}
+        print("not this console's schema ({}); trying the other spelling"
+              .format(label))
     if body is None:
         print("the write was refused: {}".format(last_error))
         return {"ok": False, "asked": asked, "updated": None,
-                "shape": None, "error": last_error}
+                "shape": None, "corrected": corrected, "error": last_error}
 
     print("the console took the {} shape".format(used))
     updated = (((body or {}).get("data") or {})
@@ -2641,8 +2714,12 @@ def write_back(alert_id, status, verdict):
     else:
         print("the console updated {} alert(s): {}".format(updated,
                                                            asked_text))
+    if corrected:
+        print("values this console spells differently: {}".format(
+            ", ".join("{}={}".format(k, v)
+                      for k, v in sorted(corrected.items()))))
     return {"ok": updated != 0, "asked": asked, "updated": updated,
-            "shape": used, "error": None}
+            "shape": used, "corrected": corrected, "error": None}
 
 
 def flatten(node):
