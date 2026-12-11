@@ -58,6 +58,24 @@ option is a field that silently stays empty.
 | `SLA Time Respond` | Numeric |  |
 | `SLA Time Resolve` | Numeric |  |
 
+## ITAR
+
+| Field name | Type | Options |
+|---|---|---|
+| `ITAR Alert` | Single-select | Yes, No - set from the alert's site |
+| `Platform Breakup` | Single-select | `SentinelOne`, `SentinelOne - ITAR` |
+
+An alert counts as ITAR when its site, group or account name contains
+"itar" - the console files them under the site `GOV-ITAR`, which the
+raw record shows as `s1_detection_metadata.site_name` and the alert
+itself carries as `detectionTime.scope.siteName`. The poll already
+fetches that, so this costs no extra call.
+
+Matched as a substring rather than against the exact `GOV-ITAR`, so a
+second ITAR site, or that one renamed around the word, still reads as
+ITAR. `ITAR_MARKERS` in the poll is the list to add to if a site means
+ITAR without saying so in its name.
+
 ## Who has it
 
 | Field name | Type | Options |

@@ -157,6 +157,12 @@ FIELD_MAP = {
     # which is the result of the detection rather than the workflow - so
     # that one is last.
     "statusCode": ("status-code", "status_code", "Status Code"),
+    # Yes or No, from the site the alert came from. Several spellings
+    # because the field is being added on the application side; the
+    # run names this key under unresolved_fields until one of them
+    # exists, rather than failing or writing nowhere.
+    "itar": ("ITAR Alert", "itar-alert", "ITAR", "Itar Alert",
+             "itar", "Itar"),
     "attackSurfaces": "Attack Surfaces",
     "dataSources": "Data Sources",
     "detectedAt": "Detected At",
@@ -640,9 +646,51 @@ BACKFILL_PAGE_SIZE = 1000
 #: platform-breakup says which platform the record came from, and every
 #: record this script creates came from SentinelOne. Nothing in the alert
 #: carries it, because the console has no reason to name itself.
+#: What marks an alert as ITAR.
+#:
+#: The console puts it in the site: an ITAR alert arrives under the
+#: site named GOV-ITAR, which the raw record shows as
+#: s1_detection_metadata.site_name and the alert itself carries as
+#: detectionTime.scope.siteName - already fetched, already flattened,
+#: so this costs no extra call.
+#:
+#: Matched as a substring, case-insensitively, rather than against the
+#: exact "GOV-ITAR": a second ITAR site added later, or the same one
+#: renamed around the word, still reads as ITAR. Add a marker here if
+#: a site means ITAR without saying so in its name.
+ITAR_MARKERS = ("itar",)
+
+#: Where to look for the marker, in order. The site is the one that
+#: decides; the group and the account are here because a tenant that
+#: separates ITAR another way can be served by this list alone.
+ITAR_FROM = ("siteName", "groupName", "accountName")
+
+
+def is_itar(flat):
+    """True when this alert belongs to an ITAR site."""
+    for key in ITAR_FROM:
+        text = str(flat.get(key) or "").lower()
+        if any(marker in text for marker in ITAR_MARKERS):
+            return True
+    return False
+
+
+def platform_for(flat):
+    """Which platform the case says it came from.
+
+    SentinelOne for everything, and SentinelOne - ITAR for an alert
+    from an ITAR site, so the two are told apart in a queue and in a
+    report without opening the case.
+    """
+    return "SentinelOne - ITAR" if is_itar(flat) else "SentinelOne"
+
+
 CONSTANT_FIELDS = {
+    # A callable is given the flat record and answers per alert; a
+    # plain value is used as it stands. The platform has to vary now:
+    # an ITAR alert says so here rather than in a field of its own.
     ("platform-breakup", "Platform Breakup", "Platform-Breakup"):
-        "SentinelOne",
+        platform_for,
 }
 
 #: Fill a constant on a record that already exists and has none.
@@ -2214,6 +2262,10 @@ def flatten(node):
                 (flat.get(s) for s in sources if flat.get(s) not in (None, "", [])),
                 flat.get(target))
 
+    # After the aliases and the fallbacks, so the site name is settled
+    # whichever of them filled it in.
+    flat["itar"] = "Yes" if is_itar(flat) else "No"
+
     flat.update(timings(node, flat))
 
     if DETAILS_FIELD:
@@ -2934,6 +2986,8 @@ def payload_for(flat, field_names):
         if field_names and name not in field_names:
             UNRESOLVED_FIELDS["constant {!r}".format(wanted)] = wanted
             continue
+        if callable(constant):
+            constant = constant(flat)
         settled = for_selection(None, constant, name)
         if settled is not None:
             values[name] = settled
