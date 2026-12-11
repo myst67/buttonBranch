@@ -179,6 +179,15 @@ FIELDS = {
                       "Assigned To - User/Groups", "User/Groups",
                       "Usergroups", "User Groups"),
     "assigned_to":  ("na.offense-assigned-to", "Offense Assigned To"),
+    # Read, never written. "Assignee Email" is the text field holding
+    # the CONSOLE assignee's address - what PullOneAlert writes there
+    # and what an analyst edits to say who should own the alert.
+    #
+    # Deliberately a key of its own rather than another candidate on
+    # assigned_to: that key is what this press WRITES the presser into,
+    # so putting Assignee Email in front of it would overwrite the very
+    # address being read, with the presser's, every time.
+    "assignee_email": ("Assignee Email",),
     # The s1- fields only, and deliberately no fallbacks.
     #
     # Olin already runs a mail-and-manual workflow with its own status
@@ -561,23 +570,52 @@ def s1_user_id(token, console, who):
     if str(who).strip().isdigit():
         return int(str(who).strip())
     if "@" not in str(who):
+        print("console: {!r} is not an address and not a numeric user id, "
+              "so the alert's assignee was left alone. assignUser.value is "
+              "a Long and the only way to a user id here is their email."
+              .format(who))
         return None
     import requests
-    try:
+
+    def ask(params):
         response = requests.get(
             "{}/web/api/v2.1/users".format(console.rstrip("/")),
             headers={"Authorization": "ApiToken {}".format(token)},
-            timeout=NOTE_TIMEOUT, params={"email": who, "limit": 10})
-        found = (response.json() or {}).get("data") or []
-    except Exception as error:
-        print("console: could not look up {} ({})".format(who,
-                                                          str(error)[:120]))
-        return None
+            timeout=NOTE_TIMEOUT, params=params)
+        return (response.json() or {}).get("data") or []
+
+    # email= is the exact filter and the right one when it works. query=
+    # is the console's own search box and finds a user whose stored
+    # address differs in case or domain alias - which the exact filter
+    # misses, returning nobody and taking the whole assignee action with
+    # it, silently.
+    found = []
+    for params in ({"email": who, "limit": 10},
+                   {"query": who, "limit": 10}):
+        try:
+            found = ask(params)
+        except Exception as error:
+            print("console: could not look up {} by {} ({})"
+                  .format(who, list(params)[0], str(error)[:120]))
+            continue
+        if found:
+            break
+
     for user in found:
         if str(user.get("email", "")).lower() == str(who).lower():
             return int(user["id"]) if str(user.get("id", "")).isdigit() \
                 else user.get("id")
-    print("console: no user has the address {}".format(who))
+
+    if found:
+        print("console: {} user(s) came back for {} but none has that "
+              "address exactly - {}. The alert's assignee was left alone."
+              .format(len(found), who,
+                      ", ".join(str(u.get("email")) for u in found[:5])))
+    else:
+        print("console: no SentinelOne user has the address {}, so the "
+              "alert's assignee was left alone. The address on the case "
+              "has to be the one the console knows them by."
+              .format(who))
     return None
 
 
@@ -1203,8 +1241,23 @@ def main():
     else:
         print("the case carries no Threat Detection, so the console's "
               "Analyst Verdict is left as it is")
+    # Who the alert should be assigned to on the console.
+    #
+    # The case first. This used to send the PRESSER's address, so an
+    # Assignee Email filled in on the case went nowhere and the console
+    # kept whoever it already had. The presser stands in only when the
+    # case names nobody - reopening something unassigned makes it
+    # yours.
+    case_assignee = clean(read("assignee_email"))
+    to_assign = case_assignee or email or who
+    if case_assignee:
+        print("assigning the alert to {} - the case's Assignee Email"
+              .format(case_assignee))
+    elif to_assign:
+        print("the case names no assignee, so the alert goes to {}, who "
+              "pressed this".format(to_assign))
     alert_set = tell_s1_fields(status='IN_PROGRESS', verdict=case_verdict,
-                               assignee=email or who)
+                               assignee=to_assign)
 
     # The status is the whole press. A selection field handed a value
     # that is not one of its options keeps nothing and raises nothing,
