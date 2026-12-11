@@ -63,7 +63,7 @@ import time
 
 import requests
 
-SCRIPT_VERSION = "set-fields 2026-12-11-d read-back"
+SCRIPT_VERSION = "set-fields 2026-12-11-e long-user-id"
 print("SentinelOne set alert fields, build {}".format(SCRIPT_VERSION))
 
 #: Seconds the whole run may take. Swimlane kills a task at a limit of
@@ -390,11 +390,20 @@ def set_assignee():
         print(lookup_problem)
     key = ASSIGN_KEY
 
-    # Both the action id and what the user is identified by are
-    # unknown, and neither produces an error when wrong. So each
-    # combination is sent and then the alert is READ BACK: only a
-    # changed assignee counts as working.
-    candidates = [who]
+    # The console said what it wants: "Expected type 'Long' but was
+    # 'String'". assignUser.value is a number, and every attempt so far
+    # has sent it as a JSON string - which the numeric id survives by
+    # coercion and an address does not, which is exactly the pattern in
+    # the refusals.
+    #
+    # So the number goes first, as a number. 2619185915263413622 is
+    # above 2**53, so it is also the kind of value that would come back
+    # wrong from anything that routed it through a float - sending it
+    # as a Python int and letting json write it keeps every digit.
+    candidates = []
+    if str(who).strip().isdigit():
+        candidates.append(int(str(who).strip()))
+    candidates.append(who)
     if ASSIGNEE != who:
         candidates.append(ASSIGNEE)      # the address, if an id was found
 
@@ -421,8 +430,9 @@ def set_assignee():
                 return {"ok": True, "action_id": action_id, "key": key,
                         "who": value, "given": ASSIGNEE,
                         "now": now, "tried": tried, "error": None}
-            tried.append("{} with {!r}: accepted, alert still unassigned"
-                         .format(action_id, value))
+            tried.append("{} with {!r} ({}): accepted, alert still "
+                         "unassigned".format(action_id, value,
+                                             type(value).__name__))
             print(tried[-1])
     return {"ok": False, "action_id": None, "key": key, "who": who,
             "given": ASSIGNEE, "now": read_alert(), "tried": tried,
