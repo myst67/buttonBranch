@@ -71,7 +71,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "alert-update 2026-12-11-b write-first"
+SCRIPT_VERSION = "alert-update 2026-12-11-c this-schema"
 print("SentinelOne single-alert update, build {}"
       .format(SCRIPT_VERSION))
 
@@ -2513,22 +2513,60 @@ S1_ACTIONS = {
                  "UNDEFINED")),
 }
 
-TRIGGER_MUTATION = """
+#: The same mutation, in the spellings this tenant's schema uses.
+#:
+#: SentinelOne's team wrote their example against a newer schema than
+#: this console runs. Their action ids were the fix and they are kept
+#: exactly - but UnifiedAlertsFilterInput, UnifiedAlertsViewType and
+#: totalAlertsUpdated are all unknown here:
+#:
+#:   Unknown type 'UnifiedAlertsFilterInput'
+#:   Unknown type 'UnifiedAlertsViewType'
+#:   Field 'totalAlertsUpdated' in type 'TriggerActionsResult' is
+#:   undefined
+#:
+#: This console declares the argument types as OrFilterSelectionInput
+#: and ViewType - read from its own schema when we introspected
+#: alertTriggerActions - and its result type carries no count.
+#:
+#: Both shapes are tried, this one first. A validation error costs a
+#: tenth of a second and the second attempt settles which schema the
+#: tenant is on, rather than needing another round here.
+TRIGGER_SHAPES = [
+    ("this console", "OrFilterSelectionInput", "ViewType", "__typename"),
+    ("sentinelone's docs", "UnifiedAlertsFilterInput",
+     "UnifiedAlertsViewType", "totalAlertsUpdated\n    __typename"),
+]
+
+
+def trigger_mutation(filter_type, view_type, selection):
+    return ("""
 mutation UpdateAlertStatusAndVerdict(
   $actions: [TriggerActionInput!]!
-  $filter: UnifiedAlertsFilterInput!
-  $viewType: UnifiedAlertsViewType!
-) {
+  $filter: {filter_type}!
+  $viewType: {view_type}!
+) {{
   alertTriggerActions(
     actions: $actions
     filter: $filter
     viewType: $viewType
-  ) {
-    totalAlertsUpdated
-    __typename
-  }
-}
-"""
+  ) {{
+    {selection}
+  }}
+}}
+""".format(filter_type=filter_type, view_type=view_type,
+           selection=selection))
+
+
+def unknown_shape(text):
+    """True when the console refused the query's own type names.
+
+    Not the actions, not the values - the declaration. That is worth
+    retrying under another spelling; anything else is not.
+    """
+    lowered = str(text).lower()
+    return ("unknowntype" in lowered or "unknown type" in lowered
+            or "fieldundefined" in lowered)
 
 
 def write_back(alert_id, status, verdict):
@@ -2562,27 +2600,49 @@ def write_back(alert_id, status, verdict):
     }
     print("sending to SentinelOne: {}".format(
         json.dumps(variables["actions"], sort_keys=True)))
-    try:
-        body = post_graphql(TRIGGER_MUTATION, variables,
-                            timeout=min(S1_TIMEOUT, RAW_MAX_SECONDS),
-                            attempts=1)
-    except Exception as error:
-        print("the write was refused: {}".format(str(error)[:300]))
-        return {"ok": False, "asked": asked, "updated": None,
-                "error": str(error)[:300]}
 
+    body, used, last_error = None, None, None
+    for label, filter_type, view_type, selection in TRIGGER_SHAPES:
+        try:
+            body = post_graphql(
+                trigger_mutation(filter_type, view_type, selection),
+                variables, timeout=min(S1_TIMEOUT, RAW_MAX_SECONDS),
+                attempts=1)
+            used = label
+            break
+        except Exception as error:
+            last_error = str(error)[:300]
+            if not unknown_shape(last_error):
+                print("the write was refused: {}".format(last_error))
+                return {"ok": False, "asked": asked, "updated": None,
+                        "shape": label, "error": last_error}
+            print("not this console's schema ({}); trying the other spelling"
+                  .format(label))
+    if body is None:
+        print("the write was refused: {}".format(last_error))
+        return {"ok": False, "asked": asked, "updated": None,
+                "shape": None, "error": last_error}
+
+    print("the console took the {} shape".format(used))
     updated = (((body or {}).get("data") or {})
                .get("alertTriggerActions") or {}).get("totalAlertsUpdated")
-    if updated in (None, 0):
-        print("the console accepted the call and updated {} alert(s). A "
-              "zero means the filter matched nothing - check the alert id."
-              .format(0 if updated == 0 else "an unreported number of"))
+    asked_text = ", ".join("{}={}".format(k, v)
+                           for k, v in sorted(asked.items()))
+    if updated == 0:
+        print("the console accepted the call and updated 0 alerts, so the "
+              "filter matched nothing - check the alert id.")
+    elif updated is None:
+        # This console's TriggerActionsResult carries no count, so an
+        # accepted call is all there is to go on. Say that plainly
+        # rather than reporting a number nobody returned.
+        print("the console accepted the write ({}). This schema returns no "
+              "count, so open the alert to confirm it moved."
+              .format(asked_text))
     else:
-        print("the console updated {} alert(s): {}".format(
-            updated, ", ".join("{}={}".format(k, v)
-                               for k, v in sorted(asked.items()))))
-    return {"ok": bool(updated), "asked": asked, "updated": updated,
-            "error": None}
+        print("the console updated {} alert(s): {}".format(updated,
+                                                           asked_text))
+    return {"ok": updated != 0, "asked": asked, "updated": updated,
+            "shape": used, "error": None}
 
 
 def flatten(node):
