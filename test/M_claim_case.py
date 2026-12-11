@@ -610,7 +610,13 @@ def read_alert(token, console, alert_id):
                     "first": 1})
     edges = (((body.get("data") or {}).get("alerts") or {})
              .get("edges") or [])
-    node = (edges[0].get("node") if edges else None) or {}
+    if not edges:
+        # No alert carries this id. The mutation filters on the same id
+        # and will have matched nothing either - and said so with a 200
+        # and an empty result, exactly like a write it declined. These
+        # are completely different problems and have to read that way.
+        return None
+    node = edges[0].get("node") or {}
     assignee = node.get("assignee") or {}
     return {"status": node.get("status"),
             "verdict": node.get("analystVerdict"),
@@ -745,6 +751,20 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
                 "applied": None, "error": None,
                 "unverified": str(error)[:160]}
 
+    if now is None:
+        where = ("the alert id came from the case" if not clean(
+            _input("alert_id")) else "the alert id was bound as an input")
+        message = (
+            "no alert on this console has id {!r}, so the write matched "
+            "nothing - which the console reports the same way as a write "
+            "it applied. {}; it has to be the unified alert's own uuid, "
+            "not the threat id and not the asset's alert handle."
+            .format(alert_id, where))
+        print("console: {}".format(message))
+        return {"ok": False, "alert_id": alert_id, "asked": asked,
+                "applied": {}, "not_applied": asked, "console_now": None,
+                "error": message}
+
     missed = [key for key, wanted in asked.items()
               if not landed(now, key, wanted)]
     if missed and len(actions) > 1:
@@ -765,9 +785,11 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
                 print("console: {} was refused on its own ({})"
                       .format(key, str(error)[:160]))
         try:
-            now = read_alert(token, console, alert_id)
-            missed = [key for key, wanted in asked.items()
-                      if not landed(now, key, wanted)]
+            again = read_alert(token, console, alert_id)
+            if again is not None:
+                now = again
+                missed = [key for key, wanted in asked.items()
+                          if not landed(now, key, wanted)]
         except Exception:
             pass
 

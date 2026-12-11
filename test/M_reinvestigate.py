@@ -195,6 +195,12 @@ FIELDS = {
     # else, for the reason above: these two spellings are the key and the
     # display name of one field, not two fields.
     "status":       ("record-status", "Record Status"),
+    # Read, never written by this press: re-investigating does not
+    # decide a verdict, it reopens the case that carries one. It is
+    # sent to the console so the alert keeps showing what the case
+    # says rather than drifting apart from it.
+    "verdict":      ("Threat Detection", "threat-detections",
+                     "threat_detection", "threat-detection"),
     "resolve":      ("time-to-resolve", "time_to_resolve", "Time To Resolve"),
     "sla_target":   ("sla-time-resolve", "SLA Time Resolve"),
     "sla_met":      ("sla-response-rate", "SLA Response Rate",
@@ -596,7 +602,13 @@ def read_alert(token, console, alert_id):
                     "first": 1})
     edges = (((body.get("data") or {}).get("alerts") or {})
              .get("edges") or [])
-    node = (edges[0].get("node") if edges else None) or {}
+    if not edges:
+        # No alert carries this id. The mutation filters on the same id
+        # and will have matched nothing either - and said so with a 200
+        # and an empty result, exactly like a write it declined. These
+        # are completely different problems and have to read that way.
+        return None
+    node = edges[0].get("node") or {}
     assignee = node.get("assignee") or {}
     return {"status": node.get("status"),
             "verdict": node.get("analystVerdict"),
@@ -731,6 +743,20 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
                 "applied": None, "error": None,
                 "unverified": str(error)[:160]}
 
+    if now is None:
+        where = ("the alert id came from the case" if not clean(
+            _input("alert_id")) else "the alert id was bound as an input")
+        message = (
+            "no alert on this console has id {!r}, so the write matched "
+            "nothing - which the console reports the same way as a write "
+            "it applied. {}; it has to be the unified alert's own uuid, "
+            "not the threat id and not the asset's alert handle."
+            .format(alert_id, where))
+        print("console: {}".format(message))
+        return {"ok": False, "alert_id": alert_id, "asked": asked,
+                "applied": {}, "not_applied": asked, "console_now": None,
+                "error": message}
+
     missed = [key for key, wanted in asked.items()
               if not landed(now, key, wanted)]
     if missed and len(actions) > 1:
@@ -751,9 +777,11 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
                 print("console: {} was refused on its own ({})"
                       .format(key, str(error)[:160]))
         try:
-            now = read_alert(token, console, alert_id)
-            missed = [key for key, wanted in asked.items()
-                      if not landed(now, key, wanted)]
+            again = read_alert(token, console, alert_id)
+            if again is not None:
+                now = again
+                missed = [key for key, wanted in asked.items()
+                          if not landed(now, key, wanted)]
         except Exception:
             pass
 
@@ -1130,7 +1158,19 @@ def main():
     step("telling SentinelOne")
     noted = tell_console(note_text(email or who, now, reason,
                                    was_closed, count))
-    alert_set = tell_s1_fields(status='IN_PROGRESS', verdict=None, assignee=email or who)
+    # The verdict comes off the case rather than being invented here.
+    # verdict=None meant the console's Analyst Verdict could never be
+    # moved by this press, however the case was marked - which is one
+    # of the three fields that was reported as not updating.
+    case_verdict = clean(_input("verdict")) or clean(read("verdict"))
+    if case_verdict:
+        print("sending the case's verdict {!r} to the console as well"
+              .format(case_verdict))
+    else:
+        print("the case carries no Threat Detection, so the console's "
+              "Analyst Verdict is left as it is")
+    alert_set = tell_s1_fields(status='IN_PROGRESS', verdict=case_verdict,
+                               assignee=email or who)
 
     # The status is the whole press. A selection field handed a value
     # that is not one of its options keeps nothing and raises nothing,
