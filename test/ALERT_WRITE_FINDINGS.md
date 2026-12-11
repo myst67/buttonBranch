@@ -15,10 +15,70 @@ alert behaved identically.
 | `alerts` query on `/web/api/v2.1/unifiedalerts/graphql` | reads fine |
 | `alert(id:) { rawData }` | returns the OCSF record |
 | `addAlertNote` | **writes** — notes appear on the alert |
+| `alertTriggerActions` | **writes** — status, analyst verdict and assignee, see below |
 
-So the token can read the alert and can write a note to it.
+## SOLVED, 2026-12-11
 
-## What does not
+`alertTriggerActions` does work. Everything below under "What does not"
+was written before three things were known, and all three were in the
+request rather than in the permissions:
+
+**1. Every entry in `actions` needs an `id`.** It is `ID!` on
+`TriggerActionInput`, so omitting it fails validation *before* the
+mutation runs — "Field 'id' has coerced Null value for NonNull type
+'ID!'". This is why notes always worked and nothing else did:
+`addAlertNote` is its own mutation and never goes near this input. The
+ids came from SentinelOne's support team.
+
+**2. This tenant's schema is older than SentinelOne's documentation.**
+Their example declares `UnifiedAlertsFilterInput` and
+`UnifiedAlertsViewType` and selects `totalAlertsUpdated`. This console
+has none of the three. It wants `OrFilterSelectionInput` and
+`ViewType`, and its `TriggerActionsResult` returns no count at all — so
+an accepted write is all the confirmation there is.
+
+**3. `AnalystVerdict` has twenty members and every one names a
+reason.** There is no plain `TRUE_POSITIVE`. `TRUE_POSITIVE_MALWARE`,
+`TRUE_POSITIVE_RANSOMWARE`, `FALSE_POSITIVE_USER_ERROR`, and
+`TRUE_POSITIVE_UNDEFINED` for "no further detail". `AlertStatus` is the
+plain `NEW` / `IN_PROGRESS` / `RESOLVED`.
+
+### The shape that works
+
+```
+mutation Set($actions: [TriggerActionInput!]!,
+             $filter: OrFilterSelectionInput!,
+             $viewType: ViewType!) {
+  alertTriggerActions(actions: $actions, filter: $filter,
+                      viewType: $viewType) { __typename }
+}
+```
+
+```json
+{
+  "viewType": "ALL",
+  "filter": {"or": [{"and": [{"fieldId": "id",
+                              "stringEqual": {"value": "<uuid>"}}]}]},
+  "actions": [
+    {"id": "S1/alert/statusUpdate",
+     "payload": {"status": {"value": "IN_PROGRESS"}}},
+    {"id": "S1/alert/analystVerdictUpdate",
+     "payload": {"analystVerdict": {"value": "TRUE_POSITIVE_MALWARE"}}},
+    {"id": "S1/alert/assignUserUpdate",
+     "payload": {"assignUser": {"value": "<user id>"}}}
+  ]
+}
+```
+
+Note `assignUser` takes the user under **`value`**, not `id` — the one
+input on this schema that does. The user id is a number;
+`GET /web/api/v2.1/users?email=<address>` resolves an address to it,
+since there is no user query on the GraphQL endpoint.
+
+`test/W_s1_set_fields.py` (`S1SetFields`) is the working implementation,
+384 lines, no Swimlane dependency.
+
+## What did not work, and why — kept for the record
 
 ### 1. `alertTriggerActions` (GraphQL)
 

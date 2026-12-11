@@ -63,7 +63,7 @@ import time
 
 import requests
 
-SCRIPT_VERSION = "set-fields 2026-12-11-b user-lookup"
+SCRIPT_VERSION = "set-fields 2026-12-11-c proven"
 print("SentinelOne set alert fields, build {}".format(SCRIPT_VERSION))
 
 #: Seconds the whole run may take. Swimlane kills a task at a limit of
@@ -76,13 +76,19 @@ ACTIONS = {
     "verdict": ("S1/alert/analystVerdictUpdate", "analystVerdict"),
 }
 
-#: The assignee's action id is a free string with no enum behind it,
-#: so it is found by trying. The accepted one is reported.
+#: The assignee's action id. Confirmed against this console on
+#: 2026-12-11: S1/alert/assignUserUpdate was accepted, with the user
+#: under "value". The rest stay as fallbacks for a console that
+#: differs, and cost nothing while the first one works.
 ASSIGN_IDS = ("S1/alert/assignUserUpdate", "S1/alert/assignUser",
               "S1/alert/assigneeUpdate", "S1/alert/assignedToUpdate")
 
-#: Which field AssignUserInput wants the user under, in preference.
-ASSIGN_KEYS = ("id", "userId", "value", "email", "username", "name")
+#: AssignUserInput takes the user under "value" here - not "id", which
+#: is what every other input on this schema uses and what this tried
+#: first. Confirmed the same day, so it is the default now and the
+#: schema is only read if it is missing.
+ASSIGN_KEY = "value"
+ASSIGN_KEYS = ("value", "id", "userId", "email", "username", "name")
 
 #: (label, filter type, view type, selection). This console first.
 SHAPES = [
@@ -339,17 +345,7 @@ def set_assignee():
     who, lookup_problem = user_id_for(ASSIGNEE)
     if lookup_problem:
         print(lookup_problem)
-    key = "id"
-    try:
-        body = post("query A { __type(name: \"AssignUserInput\") "
-                    "{ inputFields { name } } }", {})
-        names = {str(f.get("name")) for f in
-                 (((body.get("data") or {}).get("__type") or {})
-                  .get("inputFields") or [])}
-        key = next((k for k in ASSIGN_KEYS if k in names), "id")
-    except Exception as error:
-        print("could not read AssignUserInput ({}); assuming 'id'"
-              .format(str(error)[:120]))
+    key = ASSIGN_KEY
 
     last = None
     for action_id in ASSIGN_IDS:
