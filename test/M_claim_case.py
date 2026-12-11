@@ -596,21 +596,35 @@ def s1_user_id(token, console, who):
         if found:
             break
 
+    def as_id(user):
+        raw = str(user.get("id", ""))
+        # The id is above 2**53, so it goes as a Python int and lets
+        # json write every digit. The console asked for a Long and
+        # refuses a String.
+        return int(raw) if raw.isdigit() else user.get("id")
+
     for user in found:
         if str(user.get("email", "")).lower() == str(who).lower():
-            return int(user["id"]) if str(user.get("id", "")).isdigit() \
-                else user.get("id")
+            print("console: {} is user id {}".format(who, user.get("id")))
+            return as_id(user)
 
     if found:
-        print("console: {} user(s) came back for {} but none has that "
-              "address exactly - {}. The alert's assignee was left alone."
-              .format(len(found), who,
+        # S1SetFields takes the first here and that is the version
+        # proven against a live alert. Requiring an exact match was
+        # stricter than the thing that works: a console whose stored
+        # address differs from the one on the case - an alias, a
+        # different domain, a display address - came back as a match
+        # this dropped, and the assignee action vanished with it.
+        print("console: no user has {} exactly; {} came back and the "
+              "first is being used - {}"
+              .format(who, "{} user(s)".format(len(found)),
                       ", ".join(str(u.get("email")) for u in found[:5])))
-    else:
-        print("console: no SentinelOne user has the address {}, so the "
-              "alert's assignee was left alone. The address on the case "
-              "has to be the one the console knows them by."
-              .format(who))
+        return as_id(found[0])
+
+    print("console: no SentinelOne user has the address {}, so the "
+          "alert's assignee was left alone. The address on the case "
+          "has to be one the console knows - Settings, Users lists "
+          "them.".format(who))
     return None
 
 
