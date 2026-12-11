@@ -500,6 +500,10 @@ S1_STATUS_ACTION = "S1/alert/statusUpdate"
 S1_VERDICT_ACTION = "S1/alert/analystVerdictUpdate"
 S1_ASSIGN_ACTION = "S1/alert/assignUserUpdate"
 
+ACTION_FOR = {"status": "S1/alert/statusUpdate",
+              "verdict": "S1/alert/analystVerdictUpdate",
+              "assignee": "S1/alert/assignUserUpdate"}
+
 S1_MUTATION = ("mutation Set($actions: [TriggerActionInput!]!, "
                "$filter: OrFilterSelectionInput!, $viewType: ViewType!) "
                "{ alertTriggerActions(actions: $actions, filter: $filter, "
@@ -569,6 +573,49 @@ def s1_user_id(token, console, who):
                 else user.get("id")
     print("console: no user has the address {}".format(who))
     return None
+
+
+
+#: What the alert looks like now, for checking a write actually landed.
+S1_READ_QUERY = (
+    "query one($filters: [FilterInput!], $first: Int) "
+    "{ alerts(filters: $filters, first: $first) { edges { node "
+    "{ id status analystVerdict assignee { email fullName } } } } }")
+
+
+def read_alert(token, console, alert_id):
+    """status, analystVerdict and assignee as the console has them now.
+
+    alertTriggerActions answers 200 and an empty result whatever it
+    did, including nothing. Accepted is not applied here, and reading
+    the alert back is the only thing that tells them apart.
+    """
+    body = s1_call(token, console, S1_READ_QUERY,
+                   {"filters": [{"fieldId": "id",
+                                 "stringEqual": {"value": alert_id}}],
+                    "first": 1})
+    edges = (((body.get("data") or {}).get("alerts") or {})
+             .get("edges") or [])
+    node = (edges[0].get("node") if edges else None) or {}
+    assignee = node.get("assignee") or {}
+    return {"status": node.get("status"),
+            "verdict": node.get("analystVerdict"),
+            "assignee": assignee.get("email") or assignee.get("fullName")}
+
+
+def landed(now, field, wanted):
+    """True when the console is showing what was asked for."""
+    if wanted in (None, ""):
+        return True
+    here = now.get(field)
+    if here in (None, ""):
+        return False
+    if field == "assignee":
+        # The write sends a numeric user id and the read gives back an
+        # address, so these are never equal. Anything non-empty where
+        # the write asked for somebody is the console agreeing.
+        return True
+    return str(here).strip().upper() == str(wanted).strip().upper()
 
 
 #: The alert id this press is working with. Bound as an input when
@@ -669,10 +716,68 @@ def tell_s1_fields(status=None, verdict=None, assignee=None):
               .format(str(error)[:200]))
         return {"ok": False, "alert_id": alert_id, "asked": asked,
                 "error": str(error)[:200]}
-    print("console: alert updated ({})".format(
+
+    # Read it back. The mutation returns no count and rejects nothing,
+    # so without this a status the console quietly declined to change -
+    # Resolved staying Resolved through a Re-Investigate - reads as a
+    # successful press.
+    try:
+        now = read_alert(token, console, alert_id)
+    except Exception as error:
+        print("console: the write was accepted but it could not be read "
+              "back ({}), so whether it applied is unknown"
+              .format(str(error)[:160]))
+        return {"ok": None, "alert_id": alert_id, "asked": asked,
+                "applied": None, "error": None,
+                "unverified": str(error)[:160]}
+
+    missed = [key for key, wanted in asked.items()
+              if not landed(now, key, wanted)]
+    if missed and len(actions) > 1:
+        # One call carrying three actions can apply some and drop
+        # others. Each missing one gets a call of its own before this
+        # gives up on it.
+        print("console: {} did not take on the first call; sending {} "
+              "separately".format(", ".join(sorted(missed)),
+                                  "it" if len(missed) == 1 else "them"))
+        for key in list(missed):
+            one = [a for a in actions if ACTION_FOR.get(key) == a["id"]]
+            if not one:
+                continue
+            try:
+                s1_call(token, console, S1_MUTATION,
+                        dict(variables, actions=one))
+            except Exception as error:
+                print("console: {} was refused on its own ({})"
+                      .format(key, str(error)[:160]))
+        try:
+            now = read_alert(token, console, alert_id)
+            missed = [key for key, wanted in asked.items()
+                      if not landed(now, key, wanted)]
+        except Exception:
+            pass
+
+    if missed:
+        print("console: the alert still shows {}. Asked for {}. The "
+              "console accepted the call and did not apply {} - a status "
+              "it will not move to from where the alert is now is the "
+              "usual reason."
+              .format(", ".join("{}={}".format(k, now.get(k))
+                                for k in sorted(missed)),
+                      ", ".join("{}={}".format(k, asked[k])
+                                for k in sorted(missed)),
+                      "it" if len(missed) == 1 else "them"))
+        return {"ok": False, "alert_id": alert_id, "asked": asked,
+                "applied": {k: v for k, v in asked.items()
+                            if k not in missed},
+                "not_applied": {k: asked[k] for k in missed},
+                "console_now": now,
+                "error": "the console accepted the write and did not "
+                         "apply: {}".format(", ".join(sorted(missed)))}
+    print("console: alert updated and read back ({})".format(
         ", ".join("{}={}".format(k, v) for k, v in sorted(asked.items()))))
     return {"ok": True, "alert_id": alert_id, "asked": asked,
-            "error": None}
+            "applied": asked, "console_now": now, "error": None}
 
 
 def tell_console(text):
