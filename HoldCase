@@ -8,16 +8,26 @@ One press: stamp it, mark it, say why, and tell SentinelOne.
   Hold Reason     whatever was given, where the application has a field
                   for it
 
-Then a note on the alert saying who put it on hold, when, and why.
+Then SentinelOne is told, in one call, read back afterwards:
+
+  Status          IN_PROGRESS (HOLD_S1_STATUS) - the console has no On
+                  Hold, and a held case is open and owned
+  Analyst Verdict the case's Threat Detection: True Positive ->
+                  TRUE_POSITIVE_UNDEFINED, False Positive ->
+                  FALSE_POSITIVE_UNDEFINED, Benign Positive ->
+                  TRUE_POSITIVE_BENIGN; Duplicate and blank send none
+  Assignee        the case's Assignee Email, or whoever pressed if the
+                  case names nobody - looked up as a console user id
+
+and a note on the alert saying who put it on hold, when, and why.
 
 No SLA is touched. A hold is not a resolution and not a response - the
 clock the case is judged on keeps running, and recording a figure here
 would say it had stopped. Time To Respond, if the case was claimed first,
 stays as the claim measured it.
 
-SentinelOne has no On Hold either, so nothing is pushed to the console's
-status. The note carries it, which is the whole of what the console can be
-told.
+SentinelOne has no On Hold, so the pause itself is carried by the note;
+the alert's status says what is true of it - open and being worked.
 
 Built like the claim, and for the same reasons: every HTTP call carries a
 deadline because the SDK sets none; the whole press is run on a thread with
@@ -26,7 +36,8 @@ returns, so a press that hangs shows nothing at all; every field is read
 back after the save, because a selection field given a value it does not
 have keeps nothing and says nothing; and a case already on hold is left
 alone, because a save fires the application's update triggers and a task
-wired to those re-enters itself.
+wired to those re-enters itself. "On hold" means Record Status says so now,
+not that Hold Time was ever set - see main().
 
 ----------------------------------------------------------------------
 Inputs
@@ -37,12 +48,16 @@ Inputs
   record_id              optional   record : Record ID, if you prefer it
   hold_reason            optional   why it is being held
   held_by                optional   record : Assigned To - User/Groups
-  alert_id               optional   record : Alert ID - for the note, and
-                                    enough on its own to find the case
-  sentinelone_api_token  optional   credentials - for the note
-  s1_console_url         optional   credentials - for the note
+  alert_id               optional   record : Alert ID - read off the case
+                                    when not bound, and enough on its
+                                    own to find the case
+  sentinelone_api_token  needed     credentials - without these two
+  s1_console_url         needed     nothing reaches SentinelOne: no
+                                    status, verdict, assignee or note
+  verdict                optional   overrides the case's Threat Detection
   app_name               optional   overrides APP_NAME
-  rehold                 optional   yes, to re-hold a case already held
+  rehold                 optional   yes, to hold again a case whose
+                                    Record Status is already On Hold
 ----------------------------------------------------------------------
 """
 
@@ -226,7 +241,7 @@ HOLD_STATUS = "On Hold"
 #: went into changes that could not have been running, because nothing
 #: in the output said which version produced it. A press that prints no
 #: build line at all is not running this file.
-SCRIPT_VERSION = "hold 2026-12-11-a"
+SCRIPT_VERSION = "hold 2026-12-14-a s1-status-verdict-assignee"
 print("Swimlane Hold Case, build {}".format(SCRIPT_VERSION))
 
 HELD_FLAG = "On Hold"
@@ -1085,7 +1100,16 @@ def main():
     # save, for as long as anything is watching. Nothing here needs to run
     # twice on the same case, so the second pass stops at this line and the
     # loop cannot start.
-    already = read("held_at")
+    #
+    # Only when it is on hold NOW, which is what Record Status says. Hold
+    # Time on its own is not that: nothing clears it, so a case held once,
+    # claimed back and held again carries the first hold's time - and
+    # stopping on that refused every second hold for the life of the case,
+    # before SentinelOne heard anything. Claim had the same bug with its
+    # own timestamp and the same fix.
+    now_status = str(read("status") or "").strip().lower()
+    already = (read("held_at") if now_status == HOLD_STATUS.lower()
+               else None)
     if already and not str(_input("rehold", "")).lower().startswith(("y", "t")):
         message = ("already on hold since {} - nothing written. Pass "
                    "rehold=yes to hold it again.".format(already))

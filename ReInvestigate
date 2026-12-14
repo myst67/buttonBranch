@@ -12,7 +12,19 @@ resolution figures that are no longer true.
   Time To Resolve     cleared
   SLA Resolve *       cleared
 
-Then a note on the alert saying who reopened it and why.
+Then SentinelOne is told, in one call, read back afterwards:
+
+  Status          IN_PROGRESS
+  Analyst Verdict the case's Threat Detection: True Positive ->
+                  TRUE_POSITIVE_UNDEFINED, False Positive ->
+                  FALSE_POSITIVE_UNDEFINED, Benign Positive ->
+                  TRUE_POSITIVE_BENIGN; Duplicate and blank send none
+  Assignee        the case's Assignee Email, or whoever pressed if the
+                  case names nobody - looked up as a console user id
+
+and a note on the alert saying who reopened it and why. Without
+sentinelone_api_token and s1_console_url bound on the task none of that
+is sent, and the press message says so.
 
 Time To Respond is left exactly as it was. The case was responded to once,
 and that happened; reopening it does not unhappen it, and a second figure
@@ -431,7 +443,7 @@ def note_text(who, when, reason, was_closed, count):
 #: Printed before anything else. A task holds a COPY of this script,
 #: and a copy is only as new as the last paste. A press that prints no
 #: build line at all is not running this file.
-SCRIPT_VERSION = "reinvestigate 2026-12-11-a"
+SCRIPT_VERSION = "reinvestigate 2026-12-14-a s1-status-verdict-assignee"
 print("Swimlane Re-Investigate, build {}".format(SCRIPT_VERSION))
 
 #: Why the console was not told, when it was not. A note that never
