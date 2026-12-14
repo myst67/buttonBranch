@@ -12,8 +12,18 @@ One press: record the verdict, stamp it, measure it, and tell SentinelOne.
   SLA Resolve Met       Yes / No
   SLA Resolve Over By   minutes past the target, when missed
 
-Then a note on the alert in SentinelOne saying who closed it, with what
-verdict, and how long the case took.
+Then SentinelOne is told, in one call, read back afterwards:
+
+  Status          RESOLVED
+  Analyst Verdict the case's Threat Detection: True Positive ->
+                  TRUE_POSITIVE_UNDEFINED, False Positive ->
+                  FALSE_POSITIVE_UNDEFINED, Benign Positive ->
+                  TRUE_POSITIVE_BENIGN; Duplicate and blank send none
+  Assignee        the case's Assignee Email, or whoever pressed if the
+                  case names nobody - looked up as a console user id
+
+and a note on the alert saying who closed it, with what verdict, and how
+long the case took.
 
 Built like the claim, and for the same reasons: every HTTP call carries a
 deadline because the SDK sets none; the whole press is run on a thread with
@@ -33,10 +43,12 @@ Inputs
   record_id              optional   record : Record ID, if you prefer it
   verdict                required   record : Threat Detection
   closed_by              optional   record : Assigned To - User/Groups
-  alert_id               optional   record : Alert ID - for the note, and
-                                    enough on its own to find the case
-  sentinelone_api_token  optional   credentials - for the note
-  s1_console_url         optional   credentials - for the note
+  alert_id               optional   record : Alert ID - read off the case
+                                    when not bound, and enough on its
+                                    own to find the case
+  sentinelone_api_token  needed     credentials - without these two
+  s1_console_url         needed     nothing reaches SentinelOne: no
+                                    status, verdict, assignee or note
   app_name               optional   overrides APP_NAME
   reclose                optional   yes, to close an already closed case
 ----------------------------------------------------------------------
@@ -168,6 +180,12 @@ FIELDS = {
                       "Assigned To - User/Groups", "User/Groups",
                       "Usergroups", "User Groups"),
     "assigned_to":  ("na.offense-assigned-to", "Offense Assigned To"),
+    # Read, never written. The console assignee's address - what
+    # PullOneAlert writes there, what Claim sets to the claimer, and what
+    # an analyst edits to say who should own the alert. A key of its own
+    # rather than a candidate on assigned_to, which this press WRITES
+    # the presser into.
+    "assignee_email": ("Assignee Email",),
     # The s1- fields only, and deliberately no fallbacks.
     #
     # Olin already runs a mail-and-manual workflow with its own status
@@ -426,7 +444,7 @@ def note_text(who, verdict, when, minutes, target, met, over):
 #: Printed before anything else. A task holds a COPY of this script,
 #: and a copy is only as new as the last paste. A press that prints no
 #: build line at all is not running this file.
-SCRIPT_VERSION = "close 2026-12-11-a"
+SCRIPT_VERSION = "close 2026-12-14-a s1-status-verdict-assignee"
 print("Swimlane Close Case, build {}".format(SCRIPT_VERSION))
 
 #: Why the console was not told, when it was not. A note that never
@@ -1350,7 +1368,21 @@ def main():
     step("telling SentinelOne")
     noted = tell_console(note_text(email or who, verdict, now, minutes,
                                    target, met, over))
-    alert_set = tell_s1_fields(status='RESOLVED', verdict=verdict, assignee=email or who)
+    # Who the alert should belong to on the console: the case's Assignee
+    # Email, as Hold and Re-Investigate do. It used to be whoever pressed,
+    # so closing somebody else's case took the alert off them in the
+    # console, and an owner typed into Assignee Email went nowhere. The
+    # presser stands in only when the case names nobody.
+    case_assignee = clean(read("assignee_email"))
+    to_assign = case_assignee or email or who
+    if case_assignee:
+        print("assigning the alert to {} - the case's Assignee Email"
+              .format(case_assignee))
+    elif to_assign:
+        print("the case names no assignee, so the alert goes to {}, who "
+              "pressed this".format(to_assign))
+    alert_set = tell_s1_fields(status='RESOLVED', verdict=verdict,
+                               assignee=to_assign)
 
     # The status is the whole press. A selection field handed a value
     # that is not one of its options keeps nothing and raises nothing,
