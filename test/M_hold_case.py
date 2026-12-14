@@ -187,6 +187,13 @@ FIELDS = {
     # from one and Closed from the other. Still no fallback onto anything
     # else, for the reason above: these two spellings are the key and the
     # display name of one field, not two fields.
+    # Read, never written. The verdict is the analyst's decision on the
+    # case and the address says who should own the alert; a hold does
+    # not change either, it just has to carry them to the console so
+    # the alert keeps saying what the case says.
+    "verdict":      ("Threat Detection", "threat-detections",
+                     "threat_detection", "threat-detection"),
+    "assignee_email": ("Assignee Email",),
     "status":       ("record-status", "Record Status"),
     "severity":     ("alert-severity", "Alert Severity", "sev-tag", "Sev Tag"),
     # What the buttons key off. A task cannot enable or disable a button -
@@ -473,6 +480,15 @@ def dropdown_options(app, name):
 S1_STATUS_ACTION = "S1/alert/statusUpdate"
 S1_VERDICT_ACTION = "S1/alert/analystVerdictUpdate"
 S1_ASSIGN_ACTION = "S1/alert/assignUserUpdate"
+
+#: The status a hold asks the console for, or None to leave the
+#: alert's status exactly as it is and send only the verdict and the
+#: assignee.
+#:
+#: IN_PROGRESS because a held case is open and owned - the pause
+#: itself is a Swimlane state with no console equivalent, and the note
+#: carries it.
+HOLD_S1_STATUS = "IN_PROGRESS"
 
 ACTION_FOR = {"status": "S1/alert/statusUpdate",
               "verdict": "S1/alert/analystVerdictUpdate",
@@ -1210,9 +1226,35 @@ def main():
 
     step("telling SentinelOne")
     noted = tell_console(note_text(email or who, now, reason))
-    # Hold has no SentinelOne equivalent - the alert stays as it is,
-    # and the note says a person has paused the case.
-    alert_set = {"ok": None, "skipped": "hold does not change the alert"}
+
+    # The console has no On Hold, and that was read for years as "a
+    # hold tells SentinelOne nothing". It is only true of the STATUS.
+    # The verdict and the assignee are facts about the case that the
+    # alert should carry whatever state the case is in, and a hold was
+    # the one press that left them behind.
+    #
+    # IN_PROGRESS is the honest status for a held case: the alert is
+    # open and somebody owns it; they have paused, which is a Swimlane
+    # idea the console cannot hold. The note says a person paused it.
+    case_verdict = clean(_input("verdict")) or clean(read("verdict"))
+    if case_verdict:
+        print("sending the case's verdict {!r} to the console as well"
+              .format(case_verdict))
+    else:
+        print("the case carries no Threat Detection, so the console's "
+              "Analyst Verdict is left as it is")
+
+    case_assignee = clean(read("assignee_email"))
+    to_assign = case_assignee or email or who
+    if case_assignee:
+        print("assigning the alert to {} - the case's Assignee Email"
+              .format(case_assignee))
+    elif to_assign:
+        print("the case names no assignee, so the alert goes to {}, who "
+              "pressed this".format(to_assign))
+
+    alert_set = tell_s1_fields(status=HOLD_S1_STATUS, verdict=case_verdict,
+                               assignee=to_assign)
 
     # The status is the whole press. If it did not stick, this did not
     # work, whatever else was written - and saying ok here is what put
