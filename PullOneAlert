@@ -108,7 +108,7 @@ def out(*args):
         pass
 
 
-SCRIPT_VERSION = "pull-alert 2026-12-11-i assignee-email"
+SCRIPT_VERSION = "pull-alert 2026-12-14-a hold-follows-console"
 out("Pull one alert into OCM, build {}".format(SCRIPT_VERSION))
 
 #: Print the running commentary. Off: the summary and anything that
@@ -514,10 +514,37 @@ ANALYST_OWNED = {
     "status": {"on hold", "auto on hold"},
 }
 
+#: The only console answers an analyst-owned option is kept against, as the
+#: option they would be written as. Anything else the console says wins.
+#:
+#: Hold Case tells SentinelOne IN_PROGRESS (its HOLD_S1_STATUS), which
+#: lands here as Investigate. So a held case whose alert still says
+#: IN_PROGRESS is in step with its hold, and writing Investigate over On
+#: Hold would undo the pause for nothing - that is kept.
+#:
+#: NEW or RESOLVED is the console saying something the hold never told it:
+#: somebody reopened or closed the alert there, or the case was held before
+#: Hold spoke to the console at all. Protecting On Hold against those is
+#: how a case sat on On Hold while SentinelOne said New, through every pull,
+#: with nothing but a "held_back" line to show for it. A pull is somebody
+#: asking for this alert's state right now, so the console's answer goes in.
+#:
+#: Remove a key to protect its options against every console value again.
+#: If HOLD_S1_STATUS in Hold Case is ever set to None, a held alert keeps
+#: whatever status it had - usually NEW - and a pull will then move the
+#: case off hold; add "new" here if that is what you want instead.
+OWNED_ONLY_WHILE = {
+    "status": {"investigate"},
+}
+
 #: What keep_analyst_values held back, for the report. Held back is a
 #: decision; held back without saying so is a bug that looks like a
 #: working sync.
 HELD_BACK = {}
+
+#: What keep_analyst_values let through over an analyst-owned option,
+#: because the console had moved on. Reported for the same reason.
+OVERRULED = {}
 
 #: Fields set to the same value on every record this sync creates,
 #: regardless of what the alert says. field -> value, where the field is a
@@ -1957,6 +1984,10 @@ def keep_analyst_values(record, values):
     On Hold is the case this exists for: it is an option on the Swimlane
     dropdown and not a SentinelOne status, so every sync would push the record
     from On Hold back to New and the triage would not survive ten minutes.
+
+    Only while the console agrees with the hold, though - see
+    OWNED_ONLY_WHILE. A console that has moved the alert somewhere the
+    hold did not put it is reporting a real change, and it is written.
     """
     kept = dict(values)
     for key, owned in ANALYST_OWNED.items():
@@ -1965,7 +1996,17 @@ def keep_analyst_values(record, values):
             continue
         current = str(stored(record, FIELD_MAP.get(key)) or "").strip().lower()
         if current in owned:
-            wanted = kept.pop(field)
+            agrees = OWNED_ONLY_WHILE.get(key)
+            wanted = kept[field]
+            said = str(wanted or "").strip().lower()
+            if agrees is not None and said and said not in agrees:
+                OVERRULED[field] = ("{!r} replaced by {!r}: the console no "
+                                    "longer says what a hold sends it"
+                                    .format(current, wanted))
+                out("  {} was {!r}, but SentinelOne now says {!r} - writing "
+                    "the console's state".format(field, current, wanted))
+                continue
+            kept.pop(field)
             HELD_BACK[field] = ("{!r} kept; SentinelOne says {!r}, but that "
                                 "state is set here and the console has no "
                                 "equivalent".format(current, wanted))
@@ -2570,7 +2611,8 @@ SWIMLANE_TIMEOUT = max(3, min(SWIMLANE_TIMEOUT, TASK_DEADLINE // 3))
 S1_TIMEOUT = max(3, min(S1_TIMEOUT, TASK_DEADLINE // 3))
 
 #: An existing case is brought up to date unless this says otherwise.
-#: Analyst-owned fields are left as they are either way.
+#: On Hold is left as it is while the console still says IN_PROGRESS,
+#: which is what Hold Case sends; see OWNED_ONLY_WHILE.
 #:
 #: True without being asked, because that is the whole point of naming
 #: one alert: somebody is looking at that case and waiting for it to be
@@ -2583,7 +2625,8 @@ UPDATE_EXISTING = not str(
 
 if UPDATE_EXISTING:
     print("pulling {} and updating its case if it already has one. "
-          "Analyst-owned fields are left as they are.".format(ALERT_ID))
+          "On Hold stays only while the console says IN_PROGRESS."
+          .format(ALERT_ID))
 else:
     print("update_existing is off, so an existing case is left alone. "
           "Remove that input to have it brought up to date.")
@@ -3133,6 +3176,7 @@ def main():
             "silent_fields": sorted(SILENT_FIELDS),
             "refused_fields": REFUSED_FIELDS,
             "held_back": HELD_BACK,
+            "hold_overruled": OVERRULED,
             "found_by": FOUND_BY[0] if FOUND_BY else None,
             "bad_options": {f: sorted(v) for f, v in BAD_OPTIONS.items()},
             "stages": {label: round(secs, 1) for label, secs in STAGES},
