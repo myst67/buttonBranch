@@ -8,9 +8,11 @@ Two modes, set by DISCOVERY below.
                      the alert's keys so the mapping can be filled in from
                      evidence rather than guessed.
 
-  DISCOVERY = False  Normal run: creates a record for a new alert, updates the
-                     record for one already stored, and reports a count of
-                     each at the end.
+  DISCOVERY = False  Normal run: creates a record for a new alert, leaves a
+                     record already stored exactly as it is, and reports a
+                     count of each at the end. place() never updates; a
+                     change made on the console after the case exists
+                     reaches it through PullOneAlert, not through this.
 
 Fields are mapped as PullOneAlert maps them, so a case this poll creates
 and one pulled by hand carry the same columns:
