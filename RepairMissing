@@ -8,9 +8,14 @@ Two modes, set by DISCOVERY below.
                      the alert's keys so the mapping can be filled in from
                      evidence rather than guessed.
 
-  DISCOVERY = False  Normal run: creates a record for a new alert, updates the
-                     record for one already stored, and reports a count of
-                     each at the end.
+  DISCOVERY = False  Normal run: creates a record for each alert in the
+                     window that has none, leaves a record already stored
+                     exactly as it is, and reports a count of each.
+
+Fields are mapped exactly as PollAlerts and PullOneAlert map them -
+Record Status, Threat Detection, Assignee Email / Name / Id, Asset ID as
+the agent UUID, the Threat Info and Agent Info columns, ITAR Alert and
+Platform Breakup - so a repaired case looks like one the poll created.
 
 Inputs expected on the task
 ---------------------------
@@ -66,7 +71,7 @@ from swimlane.core.search import EQ
 #: BUMP THIS ON EVERY CHANGE. It sat unchanged across four pushes
 #: and said "timeout-clamp" for all of them, so the one thing it
 #: exists to answer - is this the new code? - it could not answer.
-SCRIPT_VERSION = "repair 2026-12-10-c id-filter-fix"
+SCRIPT_VERSION = "repair 2026-12-15-a pull-mapping"
 print("SentinelOne repair, build {}".format(SCRIPT_VERSION))
 
 VERBOSE = False
@@ -143,7 +148,9 @@ FIELD_MAP = {
     "id": ("alert-id", "Alert-ID", "Alert ID"),
     "name": "description",
     "description": "Alert Description",
-    "status": ("record-status",),
+    # The console's own status. Same pair the buttons write, so a poll,
+    # a pull and a press land in one place.
+    "status": ("record-status", "Record Status"),
     "severity": ("offense-severity-tag",),
     "classification": ("alert-classification", "Alert Classification"),
 
@@ -157,6 +164,12 @@ FIELD_MAP = {
     # which is the result of the detection rather than the workflow - so
     # that one is last.
     "statusCode": ("status-code", "status_code", "Status Code"),
+    # Yes or No, from the site the alert came from. Several spellings
+    # because the field is being added on the application side; the
+    # run names this key under unresolved_fields until one of them
+    # exists, rather than failing or writing nowhere.
+    "itar": ("ITAR Alert", "itar-alert", "ITAR", "Itar Alert",
+             "itar", "Itar"),
     "attackSurfaces": "Attack Surfaces",
     "dataSources": "Data Sources",
     "detectedAt": "Detected At",
@@ -177,16 +190,23 @@ FIELD_MAP = {
     # Who the console has the alert assigned to. assignee is a nested object,
     # so these come from flatten rather than from the top level - the email is
     # under assignee.email, not an assigneeEmail field on the alert.
-    "assigneeEmail": ("na.offense-assigned-to", "Offense Assigned To",
-                      "offense-assigned-to"),
+    # Three text fields, three keys, one each - as PullOneAlert maps them.
+    # The address and the user id used to share Offense Assigned To, and
+    # whichever resolved last won: the nineteen-digit id, every time.
+    # Assignee Email comes first because it is what Hold, Close and
+    # Re-Investigate read to tell SentinelOne who owns the alert; the
+    # na.offense-assigned-to spellings stay behind it for an application
+    # that does not have the newer field.
+    "assigneeEmail": ("Assignee Email", "na.offense-assigned-to",
+                      "Offense Assigned To", "offense-assigned-to"),
+    "assigneeName": ("Assignee Name",),
+    "assigneeId": ("Assignee Id",),
     # Not mapped. usergroups is a Swimlane Users & Groups field and it
     # takes a user record, not a name: handed the console's "Jane Smith"
     # it keeps nothing, with no error. The buttons write it properly,
     # because a press knows which Swimlane user pressed it; a sync has
     # only a name from SentinelOne and no way to turn it into a user.
-    # The address still goes to na.offense-assigned-to below.
     # "assigneeName": ("usergroups",),
-    "assigneeId": ("Offense Assigned To",),
     "assetId": ("Asset ID",),
     "assetName": ("Asset Name",),
     "assetCategory": ("Asset Category",),
@@ -247,7 +267,71 @@ FIELD_MAP = {
     # Verdict and outcome, which drive the tags above and are worth storing
     # in their own right.
     "result": ("Result", "result"),
-    "analystVerdict": ("threat-detections",),
+    # Threat Detection, singular and spelled out: a single-select whose
+    # options are True Positive, False Positive, Benign Positive and
+    # Duplicate. "threat-detections" alone was a guess at the key, and
+    # no verdict ever landed through it.
+    "analystVerdict": ("Threat Detection", "threat-detection",
+                       "threat-detections"),
+
+    # The Threat Info group. Every one of these is on the OCSF record
+    # and none of them is on the unified alert, which is why the whole
+    # block sat empty while the asset columns beside it filled. They
+    # are populated only for a named alert, because that is the only
+    # run that fetches the raw record.
+    "threatSha1": ("Threat Info SHA1", "threat-info-sha1"),
+    "threatSha256": ("Threat Info SHA256", "threat-info-sha256"),
+    "threatFilePath": ("Threat Info File Path",),
+    "threatProcessUser": ("Threat Info Process User",),
+    "threatFileSize": ("Threat Info File Size",),
+    "threatFileVerification": ("Threat Info File Verification Type",),
+    "threatFileExtension": ("Threat Info File Extension",),
+    "threatFileExtensionType": ("Threat Info File Extension Type",),
+    "threatPublisher": ("Threat Info Publisher Name",),
+    "threatMitigationStatus": ("Threat Info Mitigation Status",),
+    "threatConfidenceLevel": ("Threat Info Confidence Level",),
+    "agentComputerName": ("Agent Realtime Info Agent Computer Name",),
+
+    # The rest of the Threat Info group. Every one of these is a fact
+    # the sync already has under the unified alert's own name; they are
+    # listed again here because the application keeps a second copy of
+    # it under the old threats API's naming, and a column nobody fills
+    # reads as a broken integration rather than as a duplicate.
+    "threatThreatName": ("Threat Info Threat Name",),
+    "threatThreatId": ("Threat Info Threat ID",),
+    "threatClassification": ("Threat Info Classification",),
+    "threatStoryline": ("Threat Info Storyline",),
+    "threatAnalystVerdict": ("Threat Info Analyst Verdict",),
+    "threatIncidentStatus": ("Threat Info Incident Status",),
+    "threatIncidentStatusDesc": ("Threat Info Incident Status Description",),
+    "threatCreatedAt": ("Threat Info Created At",),
+    "threatUpdatedAt": ("Threat Info Updated At",),
+    "threatIdentifiedAt": ("Threat Info Identified At",),
+    "threatDetectionType": ("Threat Info Detection Type",),
+    "threatEngines": ("Threat Info Engines",),
+    "threatDetectionEnginesKey": ("Threat Info Detection Engines Key",),
+    "threatDetectionEnginesTitle": ("Threat Info Detection Engines Title",),
+    "threatOriginatorProcess": ("Threat Info Originator Process",),
+    "threatInitiatingUserId": ("Threat Info Initiating User ID",),
+    "threatMd5": ("Threat Info MD5",),
+    "threatValidCertificate": ("Threat Info Is Valid Certificate",),
+    "threatCertificateId": ("Threat Info Certificate ID",),
+    "threatCollectionId": ("Threat Info Collection ID",),
+    "threatMitigationStatusDesc": ("Threat Info Mitigation Status Description",),
+    "threatMitigatedPreemptively": ("Threat Info Mitigated Preemptively",),
+    "customDetectionRuleName": ("Custom Detection Rules Rule Name",),
+
+    # The agent, under both names the application gives it.
+    "agentRealtimeComputerName": ("Agent Realtime Info Agent Computer Name",),
+    "agentRealtimeOsName": ("Agent Realtime Info Agent OS Name",),
+    "agentRealtimeUuid": ("Agent Realtime Info Agent UUID",),
+    "agentRealtimeSiteName": ("Agent Realtime Info Site Name",),
+    "agentRealtimeNetworkStatus": ("Agent Realtime Info Agent Network Status",),
+    "agentRealtimeInterfacesInet": ("Agent Realtime Info Network Interfaces Inet",),
+    "agentRealtimeMitigationMode": ("Agent Realtime Info Agent Mitigation Mode",),
+    "agentDetectionUuid": ("Agent Detection Info Agent UUID",),
+    "agentDetectionOsName": ("Agent Detection Info Agent OS Name",),
+    "agentDetectionMitigationMode": ("Agent Detection Info Agent Mitigation Mode",),
 }
 
 if DETAILS_FIELD:
@@ -444,12 +528,29 @@ SELECTION_VALUES = {
         "closed": "Closed",
         "mitigated": "Closed",
     },
+    # This tenant's AnalystVerdict enum has twenty members and every one
+    # of them names a reason: TRUE_POSITIVE_MALWARE, FALSE_POSITIVE_
+    # UNDEFINED, TRUE_POSITIVE_BENIGN and so on. Only the five bare
+    # names were listed here, so a real verdict matched nothing, fell
+    # through to the dropdown, matched nothing there either, and the
+    # column stayed empty - which is exactly what the console showing
+    # True Positive and Swimlane showing blank looks like.
+    #
+    # verdict_word() below folds the reason off the end, so a member
+    # added to the console next month still lands. The three spelt out
+    # here are the ones whose suffix changes the answer.
+    # Threat Detection offers exactly four: True Positive, False
+    # Positive, Benign Positive, Duplicate. There is no Suspicious, so
+    # TRUE_POSITIVE_SUSPICIOUS folds to True Positive by prefix like
+    # any other reason; benign is the one suffix that changes the
+    # answer, and Duplicate is a Swimlane decision the console cannot
+    # make.
     "analystVerdict": {
         "undefined": None,
+        "true_positive_benign": "Benign Positive",
+        "benign": "Benign Positive",
         "true_positive": "True Positive",
         "false_positive": "False Positive",
-        "suspicious": "Suspicious",
-        "benign": "Benign",
     },
     "classification": {
         "unknown": None,
@@ -530,7 +631,7 @@ FELL_BACK = {}
 #:
 #: Only applied to a record that already exists; a new record simply has
 #: nothing to clear. Remove a key to have that field keep its last value.
-CLEAR_WHEN_EMPTY = {"assigneeEmail", "assigneeId"}
+CLEAR_WHEN_EMPTY = {"assigneeEmail", "assigneeName", "assigneeId"}
 
 #: Dropdown options that belong to the analyst, not to SentinelOne. A record
 #: already showing one of these keeps it: the console knows nothing about On
@@ -640,9 +741,60 @@ BACKFILL_PAGE_SIZE = 1000
 #: platform-breakup says which platform the record came from, and every
 #: record this script creates came from SentinelOne. Nothing in the alert
 #: carries it, because the console has no reason to name itself.
+#: What marks an alert as ITAR.
+#:
+#: The console puts it in the site: an ITAR alert arrives under the
+#: site named GOV-ITAR, which the raw record shows as
+#: s1_detection_metadata.site_name and the alert itself carries as
+#: detectionTime.scope.siteName - already fetched, already flattened,
+#: so this costs no extra call.
+#:
+#: Matched as a substring, case-insensitively, rather than against the
+#: exact "GOV-ITAR": a second ITAR site added later, or the same one
+#: renamed around the word, still reads as ITAR. Add a marker here if
+#: a site means ITAR without saying so in its name.
+ITAR_MARKERS = ("itar",)
+
+#: Where to look for the marker, in order. The site is the one that
+#: decides; the group and the account are here because a tenant that
+#: separates ITAR another way can be served by this list alone.
+ITAR_FROM = ("siteName", "groupName", "accountName")
+
+
+def is_itar(flat):
+    """True when this alert belongs to an ITAR site."""
+    for key in ITAR_FROM:
+        text = str(flat.get(key) or "").lower()
+        if any(marker in text for marker in ITAR_MARKERS):
+            return True
+    return False
+
+
+def platform_for(flat):
+    """Which platform the case says it came from, most precise first.
+
+    SentinelOne for everything, and SentinelOne - ITAR for an alert
+    from an ITAR site, so the two are told apart in a queue and in a
+    report without opening the case.
+
+    Two candidates rather than one, because Platform Breakup is a
+    dropdown and a value it does not offer is held back: until
+    "SentinelOne - ITAR" is added as an option, an ITAR alert would
+    have landed with NO platform at all - worse than the plain one it
+    used to get. So the plain one stands behind it, and the run says
+    the option is missing.
+    """
+    if is_itar(flat):
+        return ("SentinelOne - ITAR", "SentinelOne")
+    return ("SentinelOne",)
+
+
 CONSTANT_FIELDS = {
+    # A callable is given the flat record and answers per alert; a
+    # plain value is used as it stands. The platform has to vary now:
+    # an ITAR alert says so here rather than in a field of its own.
     ("platform-breakup", "Platform Breakup", "Platform-Breakup"):
-        "SentinelOne",
+        platform_for,
 }
 
 #: Fill a constant on a record that already exists and has none.
@@ -1047,7 +1199,57 @@ SOURCES_ONLY = {"uid", "rawUid", "findingUid", "analyticsUid",
 
 #: Keys whose value is an ISO timestamp and must reach Swimlane as a datetime.
 DATE_KEYS = {"detectedAt", "createdAt", "updatedAt", "firstSeenAt", "lastSeenAt",
-             "detectionTime", "openedTime", "resolvedTime"}
+             "detectionTime", "openedTime", "resolvedTime",
+             "threatCreatedAt", "threatUpdatedAt", "threatIdentifiedAt"}
+
+#: new key -> the key it copies. The application keeps the same fact
+#: under more than one name - the agent's UUID appears under both
+#: Agent Detection Info and Agent Realtime Info, and the alert's own
+#: name, status and timestamps appear again under Threat Info - and
+#: FIELD_MAP is keyed by the alert's key, so one key cannot fill two
+#: columns. An alias is a second key holding the same value.
+#:
+#: Nothing here fetches anything. Every source is already on the flat
+#: record by the time these are resolved.
+FIELD_ALIASES = {
+    # The Threat Info group, which is the old threats API's shape. The
+    # unified alert carries the same facts under its own names.
+    "threatThreatName": "name",
+    "threatThreatId": "id",
+    "threatClassification": "classification",
+    "threatStoryline": "storylineId",
+    "threatAnalystVerdict": "analystVerdict",
+    "threatIncidentStatus": "status",
+    "threatCreatedAt": "createdAt",
+    "threatUpdatedAt": "updatedAt",
+    "threatIdentifiedAt": "detectedAt",
+    "threatDetectionType": "analyticsType",
+    "threatEngines": "detectionEngine",
+    "threatDetectionEnginesTitle": "analyticsCategory",
+    "threatOriginatorProcess": "processParentName",
+    # From the alert's own process block, which the wider selection
+    # now asks for. The rest of the Threat Info group needs the OCSF
+    # record and stays empty here - AlertUpdate fills those.
+    "threatSha1": "processSha1",
+    "threatSha256": "processSha256",
+    "threatFilePath": "processFilePath",
+    "threatMd5": "processMd5",
+    "customDetectionRuleName": "analyticsName",
+    # The agent, under both of the names the application gives it.
+    "agentRealtimeComputerName": "assetName",
+    "agentRealtimeOsName": "assetOsName",
+    "agentRealtimeUuid": "agentUuid",
+    "agentRealtimeSiteName": "siteName",
+    "agentRealtimeNetworkStatus": "assetConnectivity",
+    "agentRealtimeInterfacesInet": "assetIpV4",
+    "agentRealtimeMitigationMode": "assetPolicy",
+    "agentDetectionUuid": "agentUuid",
+    # These two copy their Realtime twin rather than the asset block:
+    # the OS name and the mitigation mode come off the raw record, and
+    # the asset block has neither on this console.
+    "agentDetectionOsName": "agentRealtimeOsName",
+    "agentDetectionMitigationMode": "agentRealtimeMitigationMode",
+}
 
 #: Build the query from the schema the console actually exposes, rather than
 #: from a fixed list. GraphQL rejects the whole query when one field is
@@ -1531,9 +1733,20 @@ def refused_names(error_text):
     for pattern in (r"[Cc]annot query field [\"']([A-Za-z0-9_]+)[\"']",
                     r"[Uu]ndefined field [\"']?([A-Za-z0-9_]+)",
                     r"[Ff]ield [\"']([A-Za-z0-9_]+)[\"'] is not defined",
+                    # The wording this console actually uses:
+                    #   Validation error of type FieldUndefined: Field 'uid'
+                    #   in type 'UnifiedAlert' is undefined @ '...'
+                    # Without this pattern the loop recognised the error as
+                    # a missing field, found no name to drop, and fell all
+                    # the way back to the base selection - losing every
+                    # wide column to one bad name.
+                    r"[Ff]ield [\"']([A-Za-z0-9_]+)[\"']"
+                    r"(?: in type [\"'][A-Za-z0-9_!\[\]]+[\"'])?"
+                    r" is undefined",
                     r"[Uu]nknown field [\"']?([A-Za-z0-9_]+)"):
         names.update(re.findall(pattern, error_text))
     return names
+
 
 
 def drop_field(text, name):
@@ -2271,7 +2484,12 @@ def flatten(node):
     flat.update(mitre_values(node))
 
     flat.update({
-        "assetId": asset.get("id"),
+        # The console's Target Asset panel shows the agent UUID; assets[].id
+        # is the alert's own handle for the asset, which appears nowhere an
+        # analyst can look it up. Asset ID carries what the console shows,
+        # as PullOneAlert does; the handle stays under assetAlertId.
+        "assetId": first_present(asset, "agentUuid", "uuid", "id"),
+        "assetAlertId": asset.get("id"),
         "assetName": asset.get("name"),
         "assetOsType": asset.get("osType"),
         "assetStatus": asset.get("status"),
@@ -2359,11 +2577,20 @@ def flatten(node):
     # Resolve the fallbacks last, so they can draw on every key above. The
     # target is always set, even to None: a key that exists only when it has a
     # value is invisible to the discovery listing and raises on direct access.
+    # The aliases, before the fallbacks so a fallback can draw on one.
+    for target, source in FIELD_ALIASES.items():
+        if flat.get(target) in (None, "", []):
+            flat[target] = flat.get(source)
+
     for target, sources in FALLBACKS.items():
         if flat.get(target) in (None, "", []):
             flat[target] = next(
                 (flat.get(s) for s in sources if flat.get(s) not in (None, "", [])),
                 flat.get(target))
+
+    # After the aliases and the fallbacks, so the site name is settled
+    # whichever of them filled it in.
+    flat["itar"] = "Yes" if is_itar(flat) else "No"
 
     flat.update(timings(node, flat))
 
@@ -2967,6 +3194,36 @@ def fallback_for(key, field, original):
     return wanted
 
 
+def verdict_word(value):
+    """A console verdict reduced to the part the dropdown has.
+
+    This tenant's AnalystVerdict has twenty members and every one names
+    a reason: TRUE_POSITIVE_MALWARE, FALSE_POSITIVE_INCONCLUSIVE and so
+    on. The verdict is the prefix; the reason is already in
+    Classification.
+
+    Matched by prefix rather than against a list of known reasons,
+    because the list is the part that goes stale - a reason added to
+    the console next month would otherwise be title-cased into "True
+    Positive Somethingnew" and stored by nothing.
+
+    The exact table is consulted first, so TRUE_POSITIVE_BENIGN keeps
+    its own answer: that is the one case where the suffix decides.
+    """
+    text = str(value or "").strip().lower()
+    table = SELECTION_VALUES.get("analystVerdict") or {}
+    if not text or text in table:
+        return value
+    # Longest first: true_positive_benign has to beat true_positive.
+    for known in sorted(table, key=len, reverse=True):
+        if text.startswith(known + "_"):
+            # say(), not print(): this runs once per alert, and a scheduled
+            # poll that narrates every verdict buries the one line that matters.
+            say("  analyst verdict {!r} read as {!r}".format(value, known))
+            return known
+    return value
+
+
 def for_selection(key, value, field=None):
     """A selection field's option for this value, or the value unchanged.
 
@@ -2974,6 +3231,8 @@ def for_selection(key, value, field=None):
     wording in the details field and the discovery listing, where it is the
     evidence, while the record gets the option its dropdown will accept.
     """
+    if key == "analystVerdict":
+        value = verdict_word(value)
     table = SELECTION_VALUES.get(key)
     if value is None:
         # An alert with no severity at all still belongs somewhere, if the
@@ -3088,7 +3347,22 @@ def payload_for(flat, field_names):
         if field_names and name not in field_names:
             UNRESOLVED_FIELDS["constant {!r}".format(wanted)] = wanted
             continue
-        settled = for_selection(None, constant, name)
+        if callable(constant):
+            constant = constant(flat)
+        # A tuple is candidates, most precise first: the first one the
+        # field will actually take is used, so a dropdown missing the
+        # precise option falls back instead of being left empty.
+        candidates = (constant if isinstance(constant, (tuple, list))
+                      else (constant,))
+        settled = None
+        for index, candidate in enumerate(candidates):
+            settled = for_selection(None, candidate, name)
+            if settled is not None:
+                if index:
+                    print("{!r} does not offer {!r}; using {!r}. Add the "
+                          "option to have it recorded properly."
+                          .format(name, candidates[0], candidate))
+                break
         if settled is not None:
             values[name] = settled
     return values
